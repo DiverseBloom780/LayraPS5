@@ -2732,6 +2732,62 @@ void TestSimd() {
     }
 }
 
+void TestVptest() {
+    const uint64_t clearedFlags = kFlagOF | kFlagSF | kFlagAF | kFlagPF;
+    auto RunVptest = [&](uint64_t src1Low, uint64_t src1High,
+                         uint64_t src2Low, uint64_t src2High,
+                         bool expectZF, bool expectCF) {
+        Fixture f;
+        f.context.SetXmmRegister(0, src1Low, src1High);
+        f.context.SetXmmRegister(1, src2Low, src2High);
+        f.context.rflags = 0x202 | clearedFlags;
+        f.WriteCode({0xC4,0xE2,0x79,0x17,0xC1, 0xC3}); // vptest xmm0,xmm1; ret
+        f.Run();
+        const uint64_t flags = f.context.rflags;
+        Require(((flags & kFlagZF) != 0) == expectZF &&
+                ((flags & kFlagCF) != 0) == expectCF,
+                "VPTEST produced incorrect ZF/CF flags");
+        Require((flags & clearedFlags) == 0,
+                "VPTEST did not clear OF/SF/AF/PF");
+        uint64_t low = 0, high = 0;
+        f.context.GetXmmRegister(0, low, high);
+        Require(low == src1Low && high == src1High,
+                "VPTEST modified its first source register");
+    };
+    // Reached encoding: vptest xmm0, xmm0 (all zero sets ZF and CF).
+    {
+        Fixture f;
+        f.context.SetXmmRegister(0, 0, 0);
+        f.context.rflags = 0x202 | clearedFlags;
+        f.WriteCode({0xC4,0xE2,0x79,0x17,0xC0, 0xC3}); // vptest xmm0,xmm0; ret
+        f.Run();
+        Require((f.context.rflags & kFlagZF) != 0 &&
+                (f.context.rflags & kFlagCF) != 0 &&
+                (f.context.rflags & clearedFlags) == 0,
+                "VPTEST all-zero operands did not set ZF/CF and clear OF/SF/AF/PF");
+    }
+    RunVptest(UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX, false, true);
+    RunVptest(0xFF, 0, 0xFF00, 0, true, false);
+    RunVptest(0x0F, 0, 0x13, 0, false, false);
+    {
+        // Memory source form: vptest xmm0, [rax].
+        Fixture f;
+        const std::array<uint8_t, 16> source{0x0F, 0, 0, 0, 0, 0, 0, 0,
+                                             0, 0, 0, 0, 0, 0, 0, 0};
+        Require(f.memory->TryWrite(kData, source.data(), source.size()),
+                "could not write VPTEST memory source");
+        f.context.SetXmmRegister(0, 0x13, 0);
+        f.context.SetReg(CpuRegister::Rax, kData);
+        f.context.rflags = 0x202 | clearedFlags;
+        f.WriteCode({0xC4,0xE2,0x79,0x17,0x00, 0xC3}); // vptest xmm0,[rax]; ret
+        f.Run();
+        Require((f.context.rflags & kFlagZF) == 0 &&
+                (f.context.rflags & kFlagCF) == 0 &&
+                (f.context.rflags & clearedFlags) == 0,
+                "VPTEST memory source produced incorrect flags");
+    }
+}
+
 void TestVectorFault() {
     {
         Fixture f;
@@ -3987,6 +4043,7 @@ int main(int argc, char** argv) {
         else if (test == "indirect") TestIndirectBranches();
         else if (test == "hle") TestHleDispatch();
         else if (test == "simd") { TestSimd(); TestSimdExtensions(); }
+        else if (test == "vptest") TestVptest();
         else if (test == "simd_fault") TestVectorFault();
         else if (test == "sse_ext") TestSseExt();
         else if (test == "avx2") TestAvx2();
