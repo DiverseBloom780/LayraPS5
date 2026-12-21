@@ -1432,6 +1432,211 @@ void TestKernelProcParamAndThreadCallbacks() {
     std::filesystem::remove_all(root, ignored);
 }
 
+constexpr uint64_t kSanitizerTestHeapApiPointer = 0x0000000800000F00ULL;
+
+std::vector<uint8_t> MakeKernelSanitizerTestElf() {
+    using namespace Loader;
+    constexpr uint64_t imageSize = 0x1000;
+    constexpr uint64_t entryAddress = 0x200;
+    constexpr uint64_t dynamicAddress = 0x300;
+    constexpr uint64_t stringTableAddress = 0x400;
+    constexpr uint64_t symbolTableAddress = 0x500;
+    constexpr uint64_t relocationAddress = 0x700;
+    constexpr uint64_t gotAddress = 0x800;
+    constexpr uint64_t markerOffset = kProcParamTestMarkerOffset;
+    std::vector<uint8_t> image(imageSize);
+
+    ElfHeader elf{};
+    elf.ident[0] = 0x7f; elf.ident[1] = 'E'; elf.ident[2] = 'L'; elf.ident[3] = 'F';
+    elf.ident[4] = 2; elf.ident[5] = 1; elf.ident[8] = 2;
+    elf.type = 3; elf.machine = 0x3e; elf.version = 1; elf.entryPoint = entryAddress;
+    elf.programHeaderOffset = sizeof(ElfHeader); elf.headerSize = sizeof(ElfHeader);
+    elf.programHeaderEntrySize = sizeof(ProgramHeader); elf.programHeaderCount = 2;
+    Store(image, 0, elf);
+
+    ProgramHeader load{};
+    load.type = static_cast<uint32_t>(ProgramHeaderType::Load);
+    load.flags = static_cast<uint32_t>(ProgramHeaderFlags::Read |
+        ProgramHeaderFlags::Write | ProgramHeaderFlags::Execute);
+    load.fileSize = image.size(); load.memorySize = image.size(); load.alignment = 0x1000;
+    Store(image, sizeof(ElfHeader), load);
+
+    std::string strings(1, '\0');
+    std::vector<Elf64Sym> symbols(1);
+    const char* const nids[] = {
+        "py6L8jiVAN8", // sceKernelGetSanitizerMallocReplaceExternal
+        "bnZxYgAFeA0", // sceKernelGetSanitizerNewReplaceExternal
+        "p5EcQeEeJAE", // _sceKernelRtldSetApplicationHeapAPI
+    };
+    for (const char* nid : nids) {
+        Elf64Sym symbol{};
+        symbol.name = static_cast<uint32_t>(strings.size());
+        symbol.info = 0x12; // STB_GLOBAL | STT_FUNC, undefined import
+        strings += nid;
+        strings.push_back('\0');
+        symbols.push_back(symbol);
+    }
+
+    const ElfDynamicEntry dynamicEntries[] = {
+        {DT_STRTAB_TAG, stringTableAddress},
+        {DT_STRSZ_TAG, strings.size()},
+        {DT_SYMTAB_TAG, symbolTableAddress},
+        {DT_SCE_SYMTABSZ_TAG, symbols.size() * sizeof(Elf64Sym)},
+        {DT_JMPREL_TAG, relocationAddress},
+        {DT_PLTRELSZ_TAG, sizeof(nids) / sizeof(nids[0]) * sizeof(Elf64Rela)},
+        {DT_PLTREL_TAG, 7},
+        {DT_NULL_TAG, 0}
+    };
+    ProgramHeader dynamic{};
+    dynamic.type = static_cast<uint32_t>(ProgramHeaderType::Dynamic);
+    dynamic.flags = static_cast<uint32_t>(ProgramHeaderFlags::Read);
+    dynamic.virtualAddress = dynamicAddress;
+    dynamic.memorySize = sizeof(dynamicEntries);
+    Store(image, sizeof(ElfHeader) + sizeof(ProgramHeader), dynamic);
+
+    for (size_t index = 0; index < 3; ++index) {
+        const Elf64Rela relocation{gotAddress + index * sizeof(uint64_t),
+            (static_cast<uint64_t>(index + 1) << 32) | R_X86_64_JUMP_SLOT, 0};
+        Store(image, relocationAddress + index * sizeof(Elf64Rela), relocation);
+    }
+    std::memcpy(image.data() + stringTableAddress, strings.data(), strings.size());
+    std::memcpy(image.data() + symbolTableAddress, symbols.data(),
+                symbols.size() * sizeof(Elf64Sym));
+    std::memcpy(image.data() + dynamicAddress, dynamicEntries, sizeof(dynamicEntries));
+
+    std::vector<uint8_t> code;
+    auto append = [&](std::initializer_list<uint8_t> bytes) {
+        code.insert(code.end(), bytes);
+    };
+    auto append32 = [&](uint32_t value) {
+        const auto* raw = reinterpret_cast<const uint8_t*>(&value);
+        code.insert(code.end(), raw, raw + sizeof(value));
+    };
+    auto append64 = [&](uint64_t value) {
+        const auto* raw = reinterpret_cast<const uint8_t*>(&value);
+        code.insert(code.end(), raw, raw + sizeof(value));
+    };
+    auto callImport = [&](size_t importIndex, bool passArgument, uint64_t argument,
+                          uint64_t marker) {
+        if (passArgument) {
+            append({0x48, 0xBF}); // mov rdi, imm64
+            append64(argument);
+        } else {
+            append({0x31, 0xFF}); // xor edi, edi
+        }
+        const uint64_t instructionEnd = entryAddress + code.size() + 7;
+        const uint64_t got = gotAddress + importIndex * sizeof(uint64_t);
+        append({0x48, 0x8B, 0x05}); // mov rax, [rip + GOT slot]
+        append32(static_cast<uint32_t>(got - instructionEnd));
+        append({0xFF, 0xD0}); // call rax
+        append({0x49, 0xBA}); // mov r10, marker address
+        append64(kProcParamTestMainBase + marker);
+        append({0x49, 0x89, 0x02}); // mov [r10], rax
+    };
+    append({0x48, 0x83, 0xEC, 0x08}); // sub rsp, 8
+    callImport(0, false, 0, markerOffset + 0x00); // malloc table, call 1
+    callImport(0, false, 0, markerOffset + 0x08); // malloc table, call 2
+    callImport(1, false, 0, markerOffset + 0x10); // new table, call 1
+    callImport(1, false, 0, markerOffset + 0x18); // new table, call 2
+    callImport(2, true, kSanitizerTestHeapApiPointer, markerOffset + 0x20);
+    append({0x48, 0x83, 0xC4, 0x08}); // add rsp, 8
+    append({0x31, 0xC0}); // xor eax, eax
+    append({0xC3}); // ret
+    Require(code.size() <= dynamicAddress - entryAddress,
+        "synthetic sanitizer entry code overlaps the dynamic segment");
+    std::memcpy(image.data() + entryAddress, code.data(), code.size());
+    return image;
+}
+
+void TestKernelSanitizerTablesAndHeapApi() {
+    using Runtime::ExecutionOutcome;
+    using Layra::Libs::Kernel::KernelExports;
+    using Layra::HLE::HleDataSymbols;
+    const auto root = std::filesystem::current_path() / "layra_kernel_sanitizer";
+    std::error_code ignored;
+    std::filesystem::remove_all(root, ignored);
+    std::filesystem::create_directories(root);
+    constexpr uint64_t markerOffset = kProcParamTestMarkerOffset;
+    try {
+        const auto imagePath = root / "sanitizer.bin";
+        WriteMultiModuleFixture(imagePath, MakeKernelSanitizerTestElf());
+        auto runtime = Runtime::LayraRuntime::CreateDefault();
+        runtime->SetModuleSearchPaths({root.string()});
+        const auto result = runtime->RunDetailed(imagePath.string());
+        Require(result.outcome == ExecutionOutcome::GuestReturned,
+            "synthetic sanitizer fixture did not complete: " + result.diagnostic);
+        Require(result.guestResult == Layra::HLE::OrbisGen2Result::ORBIS_GEN2_OK,
+            "synthetic sanitizer fixture returned a guest failure");
+
+        auto memory = runtime->GetVirtualMemory();
+        uint64_t markers[5] = {};
+        for (size_t index = 0; index < 5; ++index) {
+            Require(memory->TryRead(kProcParamTestMainBase + markerOffset +
+                        index * sizeof(uint64_t),
+                    reinterpret_cast<uint8_t*>(&markers[index]), sizeof(uint64_t)),
+                "sanitizer fixture did not produce marker " + std::to_string(index));
+        }
+        const uint64_t mallocAddress = HleDataSymbols::SanitizerMallocReplaceTableAddress();
+        const uint64_t newAddress = HleDataSymbols::SanitizerNewReplaceTableAddress();
+        const uint64_t dataEnd = HleDataSymbols::kBaseAddress + HleDataSymbols::kDataRegionSize;
+        Require(mallocAddress >= HleDataSymbols::kBaseAddress &&
+                mallocAddress + HleDataSymbols::kSanitizerMallocReplaceTableSize <= dataEnd,
+            "sanitizer malloc-replace table address is not in guest HLE data memory");
+        Require(newAddress >= HleDataSymbols::kBaseAddress &&
+                newAddress + HleDataSymbols::kSanitizerNewReplaceTableSize <= dataEnd,
+            "sanitizer new-replace table address is not in guest HLE data memory");
+        Require(markerOffset + 5 * sizeof(uint64_t) <= 0x1000,
+            "sanitizer fixture markers exceed the mapped image");
+        Require(markers[0] == mallocAddress && markers[1] == mallocAddress,
+            "sanitizer malloc-replace address was not stable across calls");
+        Require(markers[2] == newAddress && markers[3] == newAddress,
+            "sanitizer new-replace address was not stable across calls");
+        Require(mallocAddress != 0 && newAddress != 0 &&
+                mallocAddress != 0xFFFFFFFF80020002ULL &&
+                newAddress != 0xFFFFFFFF80020002ULL,
+            "sanitizer getter returned an error code instead of a guest address");
+        Require(markers[4] == 0,
+            "application heap API setter did not return 0 after storing");
+
+        const auto readU64 = [&](uint64_t address) {
+            uint64_t value = 0;
+            Require(memory->TryRead(address, reinterpret_cast<uint8_t*>(&value), sizeof(value)),
+                "could not read guest memory at 0x" + std::to_string(address));
+            return value;
+        };
+        Require(readU64(markers[0]) == HleDataSymbols::kSanitizerMallocReplaceTableSize,
+            "sanitizer malloc-replace size field was not 0x70");
+        Require(readU64(markers[0] + 0x10) == 0,
+            "sanitizer malloc-replace entry at +0x10 was not null");
+        for (uint64_t offset = 8; offset < HleDataSymbols::kSanitizerMallocReplaceTableSize;
+             offset += sizeof(uint64_t)) {
+            Require(readU64(markers[0] + offset) == 0,
+                "sanitizer malloc-replace entry at +" + std::to_string(offset) + " was not null");
+        }
+        Require(readU64(markers[2]) == HleDataSymbols::kSanitizerNewReplaceTableSize,
+            "sanitizer new-replace size field was not 0xC0");
+        Require(readU64(markers[2] + 0x10) == 0,
+            "sanitizer new-replace entry at +0x10 was not null");
+        for (uint64_t offset = 8; offset < HleDataSymbols::kSanitizerNewReplaceTableSize;
+             offset += sizeof(uint64_t)) {
+            Require(readU64(markers[2] + offset) == 0,
+                "sanitizer new-replace entry at +" + std::to_string(offset) + " was not null");
+        }
+        const auto state = KernelExports::GetProcessState();
+        Require(state.applicationHeapApi == kSanitizerTestHeapApiPointer,
+            "application heap API pointer was not stored in runtime process state");
+        memory.reset();
+        runtime.reset();
+        RequireGuestImageReleased();
+    } catch (...) {
+        KernelExports::ResetProcessState();
+        std::filesystem::remove_all(root, ignored);
+        throw;
+    }
+    KernelExports::ResetProcessState();
+    std::filesystem::remove_all(root, ignored);
+}
+
 void TestObservedSceDependencyMetadata() {
     auto bytes = MakeGuestModuleElf({{"libobserved.sprx"}, {}, {}, false, 0, true});
     Loader::SelfLoader loader;
@@ -3336,6 +3541,11 @@ int main(int argc, char** argv) {
         if (argc > 1 && std::string(argv[1]) == "--kernel-proc-param") {
             TestKernelProcParamAndThreadCallbacks();
             std::cout << "LayraPS5 kernel proc_param and thread callback test passed.\n";
+            return 0;
+        }
+        if (argc > 1 && std::string(argv[1]) == "--kernel-sanitizer") {
+            TestKernelSanitizerTablesAndHeapApi();
+            std::cout << "LayraPS5 kernel sanitizer table and heap API test passed.\n";
             return 0;
         }
         if (argc > 1 && std::string(argv[1]) == "--module-init-cancel") {

@@ -45,6 +45,17 @@ public:
     static constexpr const char* kGetPtoLowerNid = "1uJgoVq3bQU";
     static constexpr const char* kGetPtoUpperNid = "rcQCUr0EaRU";
     static constexpr uint64_t kLibcCtypeTableEntries = 257;
+    // Sanitizer replacement tables requested by libc DT_INIT. The Kyty
+    // reference snapshot declares MallocReplace as 0x70 bytes (size plus 13
+    // function pointers) and NewReplace as 0x68 bytes (size plus 12 function
+    // pointers). Atlas libc (PPSA03390) compares the NewReplace size against
+    // 0xC0 and reads extended fields through +0xB8, so the new-replace table
+    // is sized to 0xC0; the Kyty pointers still fit inside it. No sanitizer
+    // replacement functions are registered, so every pointer entry stays null.
+    static constexpr const char* kSanitizerMallocReplaceNid = "py6L8jiVAN8";
+    static constexpr const char* kSanitizerNewReplaceNid = "bnZxYgAFeA0";
+    static constexpr uint64_t kSanitizerMallocReplaceTableSize = 0x70;
+    static constexpr uint64_t kSanitizerNewReplaceTableSize = 0xC0;
     static constexpr uint64_t kDataRegionSize = kPageSize * 3;
     static constexpr uint64_t kCodePageSize = kPageSize;
     // Guest-resident code stubs in the HLE code page. The zero stub returns 0;
@@ -102,6 +113,8 @@ public:
         writeU64(kGuardOffset + 8, kGuardValue);
         writeU32(kLibcNeedFlagOffset, 1);
         writeU32(kLibcInternalNeedFlagOffset, 1);
+        writeU64(kSanitizerMallocReplaceOffset, kSanitizerMallocReplaceTableSize);
+        writeU64(kSanitizerNewReplaceOffset, kSanitizerNewReplaceTableSize);
         SeedClassicLocale(page, writeU64);
         SeedLibcCtypeTables(page);
         nextImportDataOffset_ = kImportDataStartOffset;
@@ -303,6 +316,17 @@ public:
         return kBaseAddress + kGuardOffset;
     }
 
+    /// Guest addresses of the sanitizer replacement tables. Both tables are
+    /// seeded in the HLE data page with their size qword at +0; every function
+    /// pointer entry is zero.
+    static uint64_t SanitizerMallocReplaceTableAddress() {
+        return kBaseAddress + kSanitizerMallocReplaceOffset;
+    }
+
+    static uint64_t SanitizerNewReplaceTableAddress() {
+        return kBaseAddress + kSanitizerNewReplaceOffset;
+    }
+
 private:
     static constexpr uint64_t kGuardOffset = 0x00;
     static constexpr uint64_t kProgramNameBufferOffset = 0x40;
@@ -324,8 +348,10 @@ private:
     static constexpr uint64_t kLibcCtypeTableOffset = 0xA00;
     static constexpr uint64_t kLibcToLowerTableOffset = 0xC80;
     static constexpr uint64_t kLibcToUpperTableOffset = 0xF00;
+    static constexpr uint64_t kSanitizerMallocReplaceOffset = 0x1200;
+    static constexpr uint64_t kSanitizerNewReplaceOffset = 0x1280;
     static constexpr uint64_t kGuestCodeOffset = kDataRegionSize;
-    static constexpr uint64_t kImportDataStartOffset = 0x1200;
+    static constexpr uint64_t kImportDataStartOffset = 0x1400;
     static constexpr uint64_t kImportDataEndOffset = kDataRegionSize;
 
     /// Builds the guest-side data the Dinkumware std::locale implementation

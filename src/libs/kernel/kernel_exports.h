@@ -36,6 +36,10 @@ public:
         uint64_t threadDtors = 0;
         uint64_t threadAtexitCount = 0;
         uint64_t threadAtexitReport = 0;
+        // Application heap API pointer registered by libc. Rtld allocation
+        // still uses the emulator default heap; routing allocation through
+        // this API is deferred.
+        uint64_t applicationHeapApi = 0;
     };
 
     static void RegisterExports(HLE::ModuleManager& manager);
@@ -50,6 +54,9 @@ private:
     static int SetThreadAtexitCount(HLE::CpuContext& ctx);
     static int SetThreadAtexitReport(HLE::CpuContext& ctx);
     static int GetProcParam(HLE::CpuContext& ctx);
+    static int GetSanitizerMallocReplaceExternal(HLE::CpuContext& ctx);
+    static int GetSanitizerNewReplaceExternal(HLE::CpuContext& ctx);
+    static int RtldSetApplicationHeapAPI(HLE::CpuContext& ctx);
     static int CoredumpRegisterHandler(HLE::CpuContext& ctx);
     static int InstallExceptionHandler(HLE::CpuContext& ctx);
     static int RemoveExceptionHandler(HLE::CpuContext& ctx);

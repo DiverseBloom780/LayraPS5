@@ -3,6 +3,7 @@
 
 #include "kernel_exports.h"
 #include "../../hle/guest_thread_execution.h"
+#include "../../hle/hle_data_symbols.h"
 #include "../../hle/guest_exception_handlers.h"
 #include "../../hle/hle_diagnostics.h"
 #include "../../logging/log.h"
@@ -159,6 +160,9 @@ void KernelExports::RegisterExports(HLE::ModuleManager& manager) {
     manager.RegisterExport({"pB-yGZ2nQ9o", "_sceKernelSetThreadAtexitCount", "libKernel", Generation::Gen4 | Generation::Gen5, SetThreadAtexitCount});
     manager.RegisterExport({"WhCc1w3EhSI", "_sceKernelSetThreadAtexitReport", "libKernel", Generation::Gen4 | Generation::Gen5, SetThreadAtexitReport});
     manager.RegisterExport({"959qrazPIrg", "sceKernelGetProcParam", "libKernel", Generation::Gen4 | Generation::Gen5, GetProcParam});
+    manager.RegisterExport({"py6L8jiVAN8", "sceKernelGetSanitizerMallocReplaceExternal", "libKernel", Generation::Gen4 | Generation::Gen5, GetSanitizerMallocReplaceExternal});
+    manager.RegisterExport({"bnZxYgAFeA0", "sceKernelGetSanitizerNewReplaceExternal", "libKernel", Generation::Gen4 | Generation::Gen5, GetSanitizerNewReplaceExternal});
+    manager.RegisterExport({"p5EcQeEeJAE", "_sceKernelRtldSetApplicationHeapAPI", "libKernel", Generation::Gen4 | Generation::Gen5, RtldSetApplicationHeapAPI});
     manager.RegisterExport({"8zLSfEfW5AU", "sceCoredumpRegisterCoredumpHandler", "libSceCoredump", Generation::Gen4 | Generation::Gen5, CoredumpRegisterHandler});
     // SharpEmu-derived KernelExceptionCompatExports.cs NIDs. The handler ABI is
     // a Layra synthetic (signum, 0, 0) call, not a retail ucontext layout.
@@ -278,6 +282,35 @@ int KernelExports::GetProcParam(HLE::CpuContext& ctx) {
     // Return the loaded main image block itself; never fabricate a block in
     // emulator memory.
     ctx.SetReg(HLE::CpuRegister::Rax, address);
+    return 0;
+}
+
+int KernelExports::GetSanitizerMallocReplaceExternal(HLE::CpuContext& ctx) {
+    // The table is real HLE data in guest memory: size 0x70 per the Kyty
+    // reference, all replacement entries null, and one stable address per run.
+    ctx.SetReg(HLE::CpuRegister::Rax,
+        HLE::HleDataSymbols::SanitizerMallocReplaceTableAddress());
+    return 0;
+}
+
+int KernelExports::GetSanitizerNewReplaceExternal(HLE::CpuContext& ctx) {
+    // Kyty's NewReplace is 0x68 bytes, but Atlas libc requires at least 0xC0
+    // and reads extended pointers through +0xB8. The table is sized to 0xC0
+    // with no registered replacements, so all pointers remain null.
+    ctx.SetReg(HLE::CpuRegister::Rax,
+        HLE::HleDataSymbols::SanitizerNewReplaceTableAddress());
+    return 0;
+}
+
+int KernelExports::RtldSetApplicationHeapAPI(HLE::CpuContext& ctx) {
+    const uint64_t api = ctx[HLE::CpuRegister::Rdi];
+    {
+        std::lock_guard<std::mutex> lock(g_processStateMutex);
+        g_processState.applicationHeapApi = api;
+    }
+    // Rtld allocation continues on the default heap; routing rtld allocation
+    // through this application heap API is deferred.
+    ctx.SetReg(HLE::CpuRegister::Rax, 0);
     return 0;
 }
 
