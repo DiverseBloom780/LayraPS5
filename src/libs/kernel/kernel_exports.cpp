@@ -77,10 +77,58 @@ std::unordered_map<uint64_t, std::shared_ptr<HostSema>> g_semaphores;
 std::unordered_map<uint64_t, std::shared_ptr<HostEventFlag>> g_eventFlags;
 std::atomic<uint64_t> g_nextSyncHandle{1};
 
+constexpr uint64_t kMutexObjectSize = 0x40;
+constexpr uint64_t kMutexObjectAlignment = 0x40;
+constexpr uint64_t kMutexArenaBase = 0x00006FFE00000000ULL;
+constexpr uint64_t kMutexArenaLimit = 64ULL * 1024ULL * 1024ULL;
+constexpr uint64_t kMutexArenaChunk = 0x10000ULL;
+Core::Memory::IVirtualMemory* g_mutexArenaMemory = nullptr;
+uint64_t g_mutexArenaNextOffset = 0;
+uint64_t g_mutexArenaMappedBytes = 0;
+
 uint64_t AllocateSyncHandle() {
     uint64_t handle = g_nextSyncHandle.fetch_add(1, std::memory_order_relaxed);
     if (handle == 0) handle = g_nextSyncHandle.fetch_add(1, std::memory_order_relaxed);
     return handle;
+}
+
+bool AllocateMutexObject(HLE::CpuContext& ctx, uint64_t& objectAddress) {
+    uint64_t offset = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_syncMutex);
+        Core::Memory::IVirtualMemory& memory = ctx.Memory();
+        if (g_mutexArenaMemory != &memory) {
+            g_mutexArenaMemory = &memory;
+            g_mutexArenaNextOffset = 0;
+            g_mutexArenaMappedBytes = 0;
+            g_mutexes.clear();
+        }
+        offset = (g_mutexArenaNextOffset + kMutexObjectAlignment - 1) &
+            ~(kMutexObjectAlignment - 1);
+        if (offset > kMutexArenaLimit || kMutexObjectSize > kMutexArenaLimit - offset)
+            return false;
+        const uint64_t required = offset + kMutexObjectSize;
+        const uint64_t targetMapped =
+            (required + kMutexArenaChunk - 1) & ~(kMutexArenaChunk - 1);
+        if (targetMapped > kMutexArenaLimit) return false;
+        if (targetMapped > g_mutexArenaMappedBytes) {
+            try {
+                memory.Map(kMutexArenaBase + g_mutexArenaMappedBytes,
+                    targetMapped - g_mutexArenaMappedBytes, 0, nullptr, 0,
+                    Core::Loader::ProgramHeaderFlags::Read |
+                        Core::Loader::ProgramHeaderFlags::Write);
+            } catch (const std::exception&) {
+                return false;
+            }
+            g_mutexArenaMappedBytes = targetMapped;
+        }
+        g_mutexArenaNextOffset = required;
+        objectAddress = kMutexArenaBase + offset;
+    }
+    for (uint64_t cursor = 0; cursor < kMutexObjectSize; cursor += sizeof(uint64_t)) {
+        if (!ctx.TryWriteUInt64(objectAddress + cursor, 0)) return false;
+    }
+    return true;
 }
 
 uint64_t CurrentGuestThread() {
@@ -571,35 +619,39 @@ int KernelExports::PthreadYield(HLE::CpuContext& ctx) {
 int KernelExports::PthreadMutexInit(HLE::CpuContext& ctx) {
     const uint64_t address = ctx[HLE::CpuRegister::Rdi];
     if (address == 0) return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+    uint64_t objectAddress = 0;
+    if (!AllocateMutexObject(ctx, objectAddress))
+        return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
     auto mutex = std::make_shared<HostMutex>();
-    const uint64_t handle = AllocateSyncHandle();
     {
         std::lock_guard<std::mutex> lock(g_syncMutex);
-        g_mutexes[handle] = mutex;
+        g_mutexes[objectAddress] = mutex;
     }
-    if (!ctx.TryWriteUInt64(address, handle)) {
+    if (!ctx.TryWriteUInt64(address, objectAddress)) {
         std::lock_guard<std::mutex> lock(g_syncMutex);
-        g_mutexes.erase(handle);
+        g_mutexes.erase(objectAddress);
         return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
     }
     return ReturnOk(ctx);
 }
 
 int KernelExports::PthreadMutexDestroy(HLE::CpuContext& ctx) {
-    uint64_t handle = 0;
-    if (!ReadHandle(ctx, ctx[HLE::CpuRegister::Rdi], handle))
+    uint64_t objectAddress = 0;
+    if (!ReadHandle(ctx, ctx[HLE::CpuRegister::Rdi], objectAddress))
         return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
     std::lock_guard<std::mutex> lock(g_syncMutex);
-    if (g_mutexes.erase(handle) == 0)
+    // Existing destroy semantics leave the caller's storage bytes unchanged.
+    // Invalidating the object mapping makes any later lock return NOT_FOUND.
+    if (g_mutexes.erase(objectAddress) == 0)
         return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_FOUND);
     return ReturnOk(ctx);
 }
 
 int KernelExports::PthreadMutexLock(HLE::CpuContext& ctx) {
-    uint64_t handle = 0;
-    if (!ReadHandle(ctx, ctx[HLE::CpuRegister::Rdi], handle))
+    uint64_t objectAddress = 0;
+    if (!ReadHandle(ctx, ctx[HLE::CpuRegister::Rdi], objectAddress))
         return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
-    auto mutex = FindMutex(handle);
+    auto mutex = FindMutex(objectAddress);
     if (!mutex) return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_FOUND);
     while (!mutex->host.try_lock()) {
         if (ctx.IsCancellationRequested())
@@ -611,10 +663,10 @@ int KernelExports::PthreadMutexLock(HLE::CpuContext& ctx) {
 }
 
 int KernelExports::PthreadMutexTrylock(HLE::CpuContext& ctx) {
-    uint64_t handle = 0;
-    if (!ReadHandle(ctx, ctx[HLE::CpuRegister::Rdi], handle))
+    uint64_t objectAddress = 0;
+    if (!ReadHandle(ctx, ctx[HLE::CpuRegister::Rdi], objectAddress))
         return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
-    auto mutex = FindMutex(handle);
+    auto mutex = FindMutex(objectAddress);
     if (!mutex) return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_FOUND);
     if (!mutex->host.try_lock()) return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_BUSY);
     mutex->owner.store(CurrentGuestThread(), std::memory_order_release);
@@ -622,10 +674,10 @@ int KernelExports::PthreadMutexTrylock(HLE::CpuContext& ctx) {
 }
 
 int KernelExports::PthreadMutexUnlock(HLE::CpuContext& ctx) {
-    uint64_t handle = 0;
-    if (!ReadHandle(ctx, ctx[HLE::CpuRegister::Rdi], handle))
+    uint64_t objectAddress = 0;
+    if (!ReadHandle(ctx, ctx[HLE::CpuRegister::Rdi], objectAddress))
         return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
-    auto mutex = FindMutex(handle);
+    auto mutex = FindMutex(objectAddress);
     if (!mutex) return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_FOUND);
     if (mutex->owner.load(std::memory_order_acquire) != CurrentGuestThread())
         return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_PERMISSION_DENIED);
@@ -663,12 +715,12 @@ int KernelExports::PthreadCondDestroy(HLE::CpuContext& ctx) {
 
 int KernelExports::PthreadCondWait(HLE::CpuContext& ctx) {
     uint64_t conditionHandle = 0;
-    uint64_t mutexHandle = 0;
+    uint64_t mutexObject = 0;
     if (!ReadHandle(ctx, ctx[HLE::CpuRegister::Rdi], conditionHandle) ||
-        !ReadHandle(ctx, ctx[HLE::CpuRegister::Rsi], mutexHandle))
+        !ReadHandle(ctx, ctx[HLE::CpuRegister::Rsi], mutexObject))
         return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
     auto condition = FindCond(conditionHandle);
-    auto mutex = FindMutex(mutexHandle);
+    auto mutex = FindMutex(mutexObject);
     if (!condition || !mutex) return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_FOUND);
     std::unique_lock<std::mutex> conditionLock(condition->gate);
     const uint64_t observed = condition->sequence;

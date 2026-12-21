@@ -1485,18 +1485,21 @@ uint64_t InvokeSync(HLE::ModuleManager& manager, const char* nid,
 }
 
 void TestSyncWaitCancellation() {
-    auto memory = std::make_shared<TestMemory>();
-    memory->Map(TestMemory::kBase, 0x1000, 0, nullptr, 0, {});
+    auto memory = std::make_shared<Core::Memory::NativeVirtualMemory>();
+    constexpr uint64_t kSyncScratch = 0x0000600000000000ULL;
+    memory->Map(kSyncScratch, 0x1000, 0, nullptr, 0,
+        Core::Loader::ProgramHeaderFlags::Read |
+        Core::Loader::ProgramHeaderFlags::Write);
     HLE::ModuleManager manager;
     Libs::Kernel::KernelExports::RegisterExports(manager);
     auto token = std::make_shared<std::atomic_bool>(false);
     HLE::CpuContext context(*memory, HLE::Generation::Gen5, token);
-    constexpr uint64_t mutexSlot = 0x1000;
-    constexpr uint64_t condSlot = 0x1008;
-    constexpr uint64_t condMutexSlot = 0x1010;
-    constexpr uint64_t semaSlot = 0x1018;
-    constexpr uint64_t flagSlot = 0x1020;
-    constexpr uint64_t bitsSlot = 0x1028;
+    constexpr uint64_t mutexSlot = kSyncScratch + 0x00;
+    constexpr uint64_t condSlot = kSyncScratch + 0x08;
+    constexpr uint64_t condMutexSlot = kSyncScratch + 0x10;
+    constexpr uint64_t semaSlot = kSyncScratch + 0x18;
+    constexpr uint64_t flagSlot = kSyncScratch + 0x20;
+    constexpr uint64_t bitsSlot = kSyncScratch + 0x28;
     const uint64_t canceled = static_cast<uint64_t>(static_cast<int64_t>(
         HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_CANCELED));
 

@@ -1846,6 +1846,96 @@ void TestGuestThreads() {
     HLE::GuestThreadExecution::SetCurrentGuestThreadHandle(0);
 }
 
+void TestPthreadMutexObjectModel() {
+    auto memory = std::make_shared<NativeVirtualMemory>();
+    constexpr uint64_t kScratch = 0x0000600000000000ULL;
+    memory->Map(kScratch, 0x1000, 0, nullptr, 0,
+        Loader::ProgramHeaderFlags::Read | Loader::ProgramHeaderFlags::Write);
+    HLE::ModuleManager registry;
+    Libs::Kernel::KernelExports::RegisterExports(registry);
+    auto findExport = [&](const char* name) {
+        HLE::ExportedFunction function;
+        Require(registry.TryGetExportByName(name, function),
+            std::string("missing mutex export ") + name);
+        return function;
+    };
+    HLE::ExportedFunction mutexInit = findExport("pthread_mutex_init");
+    HLE::ExportedFunction mutexDestroy = findExport("pthread_mutex_destroy");
+    HLE::ExportedFunction mutexLock = findExport("pthread_mutex_lock");
+    HLE::ExportedFunction mutexTrylock = findExport("pthread_mutex_trylock");
+    HLE::ExportedFunction mutexUnlock = findExport("pthread_mutex_unlock");
+    HLE::CpuContext context(*memory, Generation::Gen5);
+    auto invoke = [&](const HLE::ExportedFunction& function, uint64_t address) {
+        context.SetReg(CpuRegister::Rdi, address);
+        (void)function.handler(context);
+        return context.GetReg(CpuRegister::Rax);
+    };
+    const uint64_t notFound = static_cast<uint64_t>(static_cast<int64_t>(
+        HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_FOUND));
+    const uint64_t busy = static_cast<uint64_t>(static_cast<int64_t>(
+        HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_BUSY));
+    const uint64_t memoryFault = static_cast<uint64_t>(static_cast<int64_t>(
+        HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT));
+
+    const uint64_t storage1 = kScratch + 0x100;
+    const uint64_t storage2 = kScratch + 0x120;
+    const uint64_t zeroStorage = kScratch + 0x140;
+    const uint64_t magicStorage = kScratch + 0x148;
+    Require(invoke(mutexInit, storage1) == 0, "mutex init failed");
+    uint64_t object1 = 0;
+    Require(memory->TryRead(storage1, reinterpret_cast<uint8_t*>(&object1), sizeof(object1)),
+        "mutex storage was not readable");
+    Require(object1 != 0 && object1 != storage1,
+        "mutex init did not store a distinct guest pointer");
+    uint64_t objectWord = 0;
+    uint32_t laneWord = 0;
+    Require(memory->TryRead(object1, reinterpret_cast<uint8_t*>(&objectWord), sizeof(objectWord)) &&
+            objectWord == 0 &&
+            memory->TryRead(object1 + 0x20, reinterpret_cast<uint8_t*>(&laneWord), sizeof(laneWord)) &&
+            laneWord == 0,
+        "mutex object was not zeroed guest memory");
+    const uint32_t marker = 0x100;
+    uint32_t tail = 0;
+    Require(memory->TryWrite(object1 + 0x20, reinterpret_cast<const uint8_t*>(&marker), sizeof(marker)) &&
+            memory->TryRead(object1 + 0x20, reinterpret_cast<uint8_t*>(&laneWord), sizeof(laneWord)) &&
+            laneWord == marker &&
+            memory->TryRead(object1 + 0x3C, reinterpret_cast<uint8_t*>(&tail), sizeof(tail)),
+        "mutex object at +0x20 was not readable/writable guest memory of at least 0x40 bytes");
+
+    Require(invoke(mutexLock, storage1) == 0, "mutex lock via pointer failed");
+    std::atomic<uint64_t> contenderResult{0};
+    std::thread contender([&] {
+        HLE::CpuContext other(*memory, Generation::Gen5);
+        other.SetReg(CpuRegister::Rdi, storage1);
+        (void)mutexTrylock.handler(other);
+        contenderResult.store(other.GetReg(CpuRegister::Rax), std::memory_order_release);
+    });
+    contender.join();
+    Require(contenderResult.load(std::memory_order_acquire) == busy,
+        "mutex trylock via pointer did not report busy while locked");
+    Require(invoke(mutexUnlock, storage1) == 0, "mutex unlock via pointer failed");
+    Require(invoke(mutexTrylock, storage1) == 0, "mutex trylock via pointer failed");
+    Require(invoke(mutexUnlock, storage1) == 0, "mutex unlock after trylock failed");
+
+    Require(invoke(mutexInit, storage2) == 0, "second mutex init failed");
+    uint64_t object2 = 0;
+    Require(memory->TryRead(storage2, reinterpret_cast<uint8_t*>(&object2), sizeof(object2)) &&
+            object2 != 0 && object2 != object1,
+        "two mutexes did not get distinct guest objects");
+    Require(invoke(mutexDestroy, storage1) == 0, "mutex destroy failed");
+    Require(invoke(mutexLock, storage1) == notFound,
+        "lock after destroy did not return the documented not-found error");
+    Require(invoke(mutexLock, zeroStorage) == notFound,
+        "lock on zero-initialized mutex did not return the documented not-found error");
+    const uint64_t magic = 0x4D757465784D7574ULL;
+    Require(memory->TryWrite(magicStorage, reinterpret_cast<const uint8_t*>(&magic), sizeof(magic)),
+        "magic mutex storage was not writable");
+    Require(invoke(mutexLock, magicStorage) == notFound,
+        "lock on magic-initialized mutex did not return the documented not-found error");
+    Require(invoke(mutexLock, kScratch + 0x2000) == memoryFault,
+        "lock on unreadable mutex storage did not return memory fault");
+}
+
 void TestAvx() {
     if (!HostSupportsAvx()) {
         std::cout << "SKIP: host CPU does not expose AVX/YMM state\n";
@@ -4511,6 +4601,7 @@ int main(int argc, char** argv) {
         else if (test == "avx2") TestAvx2();
         else if (test == "avx") TestAvx();
         else if (test == "threading") TestGuestThreads();
+        else if (test == "mutex") TestPthreadMutexObjectModel();
         else if (test == "cmov") TestCmov();
         else if (test == "bls") TestBls();
         else if (test == "high_byte") TestHighByteRegisters();
