@@ -3091,6 +3091,162 @@ void TestVpcmpistri() {
     }
 }
 
+void TestVpcmpestri() {
+    constexpr uint64_t kArithmetic = kFlagCF | kFlagPF | kFlagAF | kFlagZF | kFlagSF | kFlagOF;
+    auto MakeBytes = [](std::initializer_list<uint8_t> values) {
+        std::array<uint8_t, 16> result{};
+        size_t index = 0;
+        for (const uint8_t value : values) {
+            if (index < result.size()) result[index++] = value;
+        }
+        return result;
+    };
+    {
+        // Reached encoding: vpcmpestri xmm1, xmm2, 0x08.
+        Fixture f;
+        f.WriteCode({0xC4,0xE3,0x79,0x61,0xCA,0x08});
+        InstructionDecoder decoder;
+        DecodedInstruction ins;
+        std::string error;
+        Require(decoder.DecodeOne(*f.memory, kCode, ins, error), error);
+        Require(ins.opcode == GuestOpcode::VectorMisc && ins.vex &&
+                ins.vectorMisc == VectorMiscOp::Pcmpestri && ins.operandCount == 3 &&
+                ins.operands[0].kind == OperandKind::Xmm && ins.operands[0].reg == 1 &&
+                ins.operands[1].kind == OperandKind::Xmm && ins.operands[1].reg == 2 &&
+                ins.operands[2].immediate == 0x08,
+                "VPCMPESTRI 0x08 did not decode as xmm1, xmm2, 0x08");
+    }
+    auto RunRegister = [&](uint8_t src1Reg, uint8_t src2Reg,
+                           const std::array<uint8_t, 16>& src1,
+                           const std::array<uint8_t, 16>& src2,
+                           uint32_t eaxLength, uint32_t edxLength,
+                           uint8_t imm, uint64_t expectedIndex,
+                           bool expectCF, bool expectZF, bool expectSF, bool expectOF,
+                           const char* label) {
+        Fixture f;
+        SetXmmBytes(f.context, src1Reg, src1);
+        if (src1Reg != src2Reg) SetXmmBytes(f.context, src2Reg, src2);
+        // Set nonzero upper halves so the implementation must read EAX/EDX,
+        // not RAX/RDX.
+        f.context.SetReg(CpuRegister::Rax, 0x1234567800000000ULL | eaxLength);
+        f.context.SetReg(CpuRegister::Rdx, 0x9ABCDEF000000000ULL | edxLength);
+        f.context.SetReg(CpuRegister::Rcx, 0xFFFFFFFFDEADBEEFULL);
+        f.context.rflags = 0x202 | kArithmetic;
+        const uint8_t modrm = static_cast<uint8_t>(0xC0 | (src1Reg << 3) | src2Reg);
+        f.WriteCode({0xC4,0xE3,0x79,0x61,modrm,imm,0xC3});
+        f.Run();
+        Require(f.context.GetReg(CpuRegister::Rcx) == expectedIndex,
+                std::string("VPCMPESTRI ECX mismatch: ") + label);
+        const uint64_t expectedFlags = (expectCF ? kFlagCF : 0) |
+            (expectZF ? kFlagZF : 0) | (expectSF ? kFlagSF : 0) |
+            (expectOF ? kFlagOF : 0);
+        Require((f.context.rflags & kArithmetic) == expectedFlags,
+                std::string("VPCMPESTRI flags mismatch: ") + label);
+        Require((f.context.rflags & 0x202) == 0x202,
+                std::string("VPCMPESTRI changed non-arithmetic flags: ") + label);
+    };
+    const auto base = MakeBytes({1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16});
+    auto Different = [&](const std::array<uint8_t, 16>& src) {
+        auto out = src;
+        for (auto& byte : out) byte = static_cast<uint8_t>(byte + 1);
+        return out;
+    };
+    // Reached encoding with equal-each bytes (0x08): match at index 0 sets
+    // OF from IntRes2[0] and CF from the nonzero mask.
+    RunRegister(1, 2, base, base, 16, 16, 0x08, 0,
+                true, false, false, true, "match at index 0");
+    {
+        // A zero at index 2 in src2 must not terminate an explicit string;
+        // the match at index 5 remains valid.
+        auto src2 = Different(base);
+        src2[2] = 0;
+        src2[5] = base[5];
+        RunRegister(1, 2, base, src2, 16, 16, 0x08, 5,
+                    true, false, false, false, "match in middle");
+    }
+    {
+        const auto src2 = Different(base);
+        RunRegister(1, 2, base, src2, 16, 16, 0x08, 16,
+                    false, false, false, false, "no match");
+    }
+    {
+        // Negative EAX is interpreted as -(-4) = 4. The match at index 6 is
+        // beyond that length and invalid; SF reports src1 length below 16.
+        auto src2 = Different(base);
+        src2[1] = base[1];
+        src2[6] = base[6];
+        RunRegister(1, 2, base, src2, static_cast<uint32_t>(-4), 16, 0x08, 1,
+                    true, false, true, false, "negative src1 length");
+    }
+    {
+        // Negative EDX is interpreted as -(-3) = 3. The match at index 7 is
+        // beyond that length and invalid; ZF reports src2 length below 16.
+        auto src2 = Different(base);
+        src2[2] = base[2];
+        src2[7] = base[7];
+        RunRegister(1, 2, base, src2, 16, static_cast<uint32_t>(-3), 0x08, 2,
+                    true, true, false, false, "negative src2 length");
+    }
+    {
+        // Length above 16 saturates to 16: index 15 is valid.
+        auto src2 = Different(base);
+        src2[15] = base[15];
+        RunRegister(1, 2, base, src2, 100, 100, 0x08, 15,
+                    true, false, false, false, "length above 16");
+    }
+    {
+        // src1 length below 16: only indices 0..2 are valid; match at 2 sets
+        // SF, and a later match at 7 is invalid.
+        auto src2 = Different(base);
+        src2[2] = base[2];
+        src2[7] = base[7];
+        RunRegister(1, 2, base, src2, 3, 16, 0x08, 2,
+                    true, false, true, false, "src1 length below 16");
+    }
+    {
+        // src2 length below 16: only indices 0..4 are valid; match at 1 sets
+        // ZF, and a later match at 7 is invalid.
+        auto src2 = Different(base);
+        src2[1] = base[1];
+        src2[7] = base[7];
+        RunRegister(1, 2, base, src2, 16, 5, 0x08, 1,
+                    true, true, false, false, "src2 length below 16");
+    }
+    {
+        // Most-significant selection: imm8 bit 6 is set (0x48). Matches at
+        // indices 1, 3 and 15 select 15; IntRes2[0] is clear so OF is clear.
+        auto src2 = Different(base);
+        src2[1] = base[1];
+        src2[3] = base[3];
+        src2[15] = base[15];
+        RunRegister(1, 2, base, src2, 16, 16, 0x48, 15,
+                    true, false, false, false, "most-significant selection");
+    }
+    {
+        // Memory second source form: vpcmpestri xmm1, [rbx], 0x08. EAX/EDX
+        // hold the explicit lengths, so the address uses a different register.
+        Fixture f;
+        SetXmmBytes(f.context, 1, base);
+        auto memorySource = Different(base);
+        memorySource[4] = base[4];
+        Require(f.memory->TryWrite(kData, memorySource.data(), memorySource.size()),
+                "could not write VPCMPESTRI memory source");
+        f.context.SetReg(CpuRegister::Rbx, kData);
+        f.context.SetReg(CpuRegister::Rax, 16);
+        f.context.SetReg(CpuRegister::Rdx, 16);
+        f.context.SetReg(CpuRegister::Rcx, 0xFFFFFFFFDEADBEEFULL);
+        f.context.rflags = 0x202 | kArithmetic;
+        f.WriteCode({0xC4,0xE3,0x79,0x61,0x0B,0x08,0xC3}); // vpcmpestri xmm1,[rbx],0x08; ret
+        f.Run();
+        Require(f.context.GetReg(CpuRegister::Rcx) == 4,
+                "VPCMPESTRI memory source produced the wrong index");
+        Require((f.context.rflags & kArithmetic) == kFlagCF,
+                "VPCMPESTRI memory source produced the wrong flags");
+        Require((f.context.rflags & 0x202) == 0x202,
+                "VPCMPESTRI memory source changed non-arithmetic flags");
+    }
+}
+
 void TestVectorFault() {
     {
         Fixture f;
@@ -4349,6 +4505,7 @@ int main(int argc, char** argv) {
         else if (test == "vptest") TestVptest();
         else if (test == "vpcmpistrm") TestVpcmpistrm();
         else if (test == "vpcmpistri") TestVpcmpistri();
+        else if (test == "vpcmpestri") TestVpcmpestri();
         else if (test == "simd_fault") TestVectorFault();
         else if (test == "sse_ext") TestSseExt();
         else if (test == "avx2") TestAvx2();

@@ -140,7 +140,7 @@ void StoreIntegerLane(VectorBytes& bytes, size_t offset, uint8_t bits, uint64_t 
     }
 }
 
-struct ImplicitStringCompareResult {
+struct StringCompareResult {
     uint32_t intRes2 = 0;
     size_t elements = 0;
     size_t valid1 = 0;
@@ -148,29 +148,29 @@ struct ImplicitStringCompareResult {
     uint64_t flags = 0;
 };
 
-// Shared compare core for VPCMPISTRM/VPCMPISTRI. Both operands use implicit
-// lengths ending at the first null element (which is itself invalid).
-ImplicitStringCompareResult CompareImplicitLengthStrings(
-    const VectorBytes& a, const VectorBytes& b, uint32_t imm, uint64_t currentFlags) {
+size_t StringElementCount(uint32_t imm) {
+    return (imm & 1u) != 0 ? 8u : 16u;
+}
+
+// Shared compare core for VPCMPISTRM/VPCMPISTRI and VPCMPESTRI. valid1 and
+// valid2 are the counts of leading valid elements in each source; elements at
+// or beyond those counts are invalid. Aggregation, polarity, IntRes2 and
+// arithmetic flags follow Intel SDM Section 4.1 for both length forms.
+StringCompareResult CompareStringsWithValidity(
+    const VectorBytes& a, const VectorBytes& b, uint32_t imm,
+    size_t valid1, size_t valid2, uint64_t currentFlags) {
     const bool word = (imm & 1u) != 0;
     const bool signedElements = (imm & 2u) != 0;
     const unsigned aggregation = (imm >> 2) & 3u;
     const unsigned polarity = (imm >> 4) & 3u;
-    const size_t laneBytes = word ? 2u : 1u;
-    const size_t elements = 16u / laneBytes;
+    const size_t elements = StringElementCount(imm);
+    valid1 = (std::min)(valid1, elements);
+    valid2 = (std::min)(valid2, elements);
     const uint32_t allBits = (uint32_t{1} << elements) - 1u;
     auto rawValue = [&](const VectorBytes& bytes, size_t index) -> uint32_t {
         if (!word) return bytes[index];
         return LoadLane<uint16_t>(bytes, index * 2);
     };
-    auto firstNull = [&](const VectorBytes& bytes) -> size_t {
-        for (size_t i = 0; i < elements; ++i) {
-            if (rawValue(bytes, i) == 0) return i;
-        }
-        return elements;
-    };
-    const size_t valid1 = firstNull(a);
-    const size_t valid2 = firstNull(b);
     // Intel SDM Table 4-7: invalid pairs are forced per aggregation.
     auto overrideResult = [&](bool validElem1, bool validElem2,
                               bool comparison) -> bool {
@@ -254,13 +254,78 @@ ImplicitStringCompareResult CompareImplicitLengthStrings(
     if (valid2 < elements) flags |= kFlagZF;
     if (valid1 < elements) flags |= kFlagSF;
     if ((intRes2 & 1u) != 0) flags |= kFlagOF;
-    ImplicitStringCompareResult result;
+    StringCompareResult result;
     result.intRes2 = intRes2;
     result.elements = elements;
     result.valid1 = valid1;
     result.valid2 = valid2;
     result.flags = flags;
     return result;
+}
+
+// Implicit form: each operand ends at its first null element (which is itself
+// invalid).
+StringCompareResult CompareImplicitLengthStrings(
+    const VectorBytes& a, const VectorBytes& b, uint32_t imm, uint64_t currentFlags) {
+    const bool word = (imm & 1u) != 0;
+    const size_t elements = StringElementCount(imm);
+    auto rawValue = [&](const VectorBytes& bytes, size_t index) -> uint32_t {
+        if (!word) return bytes[index];
+        return LoadLane<uint16_t>(bytes, index * 2);
+    };
+    auto firstNull = [&](const VectorBytes& bytes) -> size_t {
+        for (size_t i = 0; i < elements; ++i) {
+            if (rawValue(bytes, i) == 0) return i;
+        }
+        return elements;
+    };
+    return CompareStringsWithValidity(a, b, imm, firstNull(a), firstNull(b), currentFlags);
+}
+
+// Explicit form: EAX/EDX hold signed element counts. The absolute value
+// saturates at the number of elements (16 bytes or 8 words); elements beyond
+// that count are invalid.
+size_t ExplicitStringLength(uint64_t lengthRegister, size_t elements) {
+    const int32_t signedLength = static_cast<int32_t>(static_cast<uint32_t>(lengthRegister));
+    const int64_t magnitude = signedLength < 0
+        ? -static_cast<int64_t>(signedLength)
+        : static_cast<int64_t>(signedLength);
+    return static_cast<size_t>((std::min)(magnitude, static_cast<int64_t>(elements)));
+}
+
+StringCompareResult CompareExplicitLengthStrings(
+    const VectorBytes& a, const VectorBytes& b, uint32_t imm,
+    uint64_t length1Register, uint64_t length2Register, uint64_t currentFlags) {
+    const size_t elements = StringElementCount(imm);
+    const size_t valid1 = ExplicitStringLength(length1Register, elements);
+    const size_t valid2 = ExplicitStringLength(length2Register, elements);
+    return CompareStringsWithValidity(a, b, imm, valid1, valid2, currentFlags);
+}
+
+void StoreStringIndexResult(ExecutionState* state, uint32_t imm,
+                            const StringCompareResult& compared) {
+    // ECX is the index of the least significant set bit of IntRes2, or the
+    // most significant set bit when imm8[6] is set. With no set bits, report
+    // 16 as VPCMPISTRI does.
+    uint32_t index = 16;
+    if (compared.intRes2 != 0) {
+        if ((imm & 0x40u) != 0) {
+            for (size_t i = compared.elements; i-- > 0;) {
+                if ((compared.intRes2 & (uint32_t{1} << i)) != 0) {
+                    index = static_cast<uint32_t>(i);
+                    break;
+                }
+            }
+        } else {
+            for (size_t i = 0; i < compared.elements; ++i) {
+                if ((compared.intRes2 & (uint32_t{1} << i)) != 0) {
+                    index = static_cast<uint32_t>(i);
+                    break;
+                }
+            }
+        }
+    }
+    state->gpr[1] = index; // ECX write zero-extends RCX.
 }
 
 bool ExecuteVectorMisc(ExecutionState* state, const DecodedInstruction* ins) {
@@ -664,6 +729,19 @@ bool ExecuteVectorMisc(ExecutionState* state, const DecodedInstruction* ins) {
         StoreIntegerLane(result, (imm % lanes) * (bits / 8), bits, value);
         break;
     }
+    case VectorMiscOp::Pcmpestri: {
+        // VPCMPESTRI xmm1, xmm2/m128, imm8 has two source operands and explicit
+        // signed EAX/EDX lengths. CompareExplicitLengthStrings supplies the
+        // shared compare, validity, and flags core.
+        if (ins->operandCount != 3 ||
+            !readSource(ins->operands[0], 16, a) ||
+            !readSource(ins->operands[1], 16, b)) return false;
+        const StringCompareResult compared = CompareExplicitLengthStrings(
+            a, b, imm, state->gpr[0], state->gpr[2], state->flags);
+        state->flags = compared.flags;
+        StoreStringIndexResult(state, imm, compared);
+        return true;
+    }
     case VectorMiscOp::Pcmpistrm:
     case VectorMiscOp::Pcmpistri: {
         // VPCMPISTRM/VPCMPISTRI xmm1, xmm2/m128, imm8 have two explicit
@@ -672,32 +750,11 @@ bool ExecuteVectorMisc(ExecutionState* state, const DecodedInstruction* ins) {
         if (ins->operandCount != 3 ||
             !readSource(ins->operands[0], 16, a) ||
             !readSource(ins->operands[1], 16, b)) return false;
-        const ImplicitStringCompareResult compared =
+        const StringCompareResult compared =
             CompareImplicitLengthStrings(a, b, imm, state->flags);
         state->flags = compared.flags;
         if (ins->vectorMisc == VectorMiscOp::Pcmpistri) {
-            // ECX is the index of the least significant set bit of IntRes2,
-            // or the most significant set bit when imm8[6] is set. With no
-            // set bits, report 16.
-            uint32_t index = 16;
-            if (compared.intRes2 != 0) {
-                if ((imm & 0x40u) != 0) {
-                    for (size_t i = compared.elements; i-- > 0;) {
-                        if ((compared.intRes2 & (uint32_t{1} << i)) != 0) {
-                            index = static_cast<uint32_t>(i);
-                            break;
-                        }
-                    }
-                } else {
-                    for (size_t i = 0; i < compared.elements; ++i) {
-                        if ((compared.intRes2 & (uint32_t{1} << i)) != 0) {
-                            index = static_cast<uint32_t>(i);
-                            break;
-                        }
-                    }
-                }
-            }
-            state->gpr[1] = index; // ECX write zero-extends RCX.
+            StoreStringIndexResult(state, imm, compared);
             return true;
         }
         const bool word = (imm & 1u) != 0;
