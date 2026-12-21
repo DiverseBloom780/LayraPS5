@@ -62,6 +62,10 @@ public:
         const std::vector<std::string>& dependencyScope) const;
     std::unordered_map<std::string, GuestTlsSymbol> TlsResolutionMap(
         const std::vector<std::string>& dependencyScope) const;
+    /// Combined HLE import stub map for every loaded module. Stub addresses are
+    /// process-unique, so binding all modules lets a callback in one module
+    /// dispatch an HLE import while another module's initializer is running.
+    std::unordered_map<uint64_t, std::string> ImportStubs() const;
 
 private:
     mutable std::shared_mutex mutex_;

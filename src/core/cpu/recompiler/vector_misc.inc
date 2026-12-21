@@ -541,6 +541,134 @@ bool ExecuteVectorMisc(ExecutionState* state, const DecodedInstruction* ins) {
         StoreIntegerLane(result, (imm % lanes) * (bits / 8), bits, value);
         break;
     }
+    case VectorMiscOp::Pcmpistrm: {
+        // VPCMPISTRM xmm1, xmm2/m128, imm8 has two explicit sources and an
+        // implicit XMM0 mask destination. Both operands use implicit lengths
+        // ending at the first null element (which is itself invalid).
+        if (ins->operandCount != 3 ||
+            !readSource(ins->operands[0], 16, a) ||
+            !readSource(ins->operands[1], 16, b)) return false;
+        const bool word = (imm & 1u) != 0;
+        const bool signedElements = (imm & 2u) != 0;
+        const unsigned aggregation = (imm >> 2) & 3u;
+        const unsigned polarity = (imm >> 4) & 3u;
+        const bool elementMask = (imm & 0x40u) != 0;
+        const size_t laneBytes = word ? 2u : 1u;
+        const size_t elements = 16u / laneBytes;
+        const uint32_t allBits = (uint32_t{1} << elements) - 1u;
+        auto rawValue = [&](const VectorBytes& bytes, size_t index) -> uint32_t {
+            if (!word) return bytes[index];
+            return LoadLane<uint16_t>(bytes, index * 2);
+        };
+        auto firstNull = [&](const VectorBytes& bytes) -> size_t {
+            for (size_t i = 0; i < elements; ++i) {
+                if (rawValue(bytes, i) == 0) return i;
+            }
+            return elements;
+        };
+        const size_t valid1 = firstNull(a);
+        const size_t valid2 = firstNull(b);
+        // Intel SDM Table 4-7: invalid pairs are forced per aggregation.
+        auto overrideResult = [&](bool validElem1, bool validElem2,
+                                  bool comparison) -> bool {
+            if (validElem1 && validElem2) return comparison;
+            if (aggregation == 2u) return !validElem1 && !validElem2;
+            if (aggregation == 3u) return !validElem1;
+            return false;
+        };
+        auto rangeCompare = [&](uint32_t value, uint32_t bound,
+                                size_t boundIndex) -> bool {
+            if (signedElements) {
+                const int32_t v = word ? static_cast<int16_t>(value)
+                                       : static_cast<int8_t>(value);
+                const int32_t limit = word ? static_cast<int16_t>(bound)
+                                           : static_cast<int8_t>(bound);
+                return (boundIndex % 2u) == 0 ? v >= limit : v <= limit;
+            }
+            return (boundIndex % 2u) == 0 ? value >= bound : value <= bound;
+        };
+        uint32_t intRes1 = 0;
+        switch (aggregation) {
+        case 0u: // equal any
+            for (size_t j = 0; j < elements; ++j) {
+                for (size_t i = 0; i < elements; ++i) {
+                    if (overrideResult(i < valid1, j < valid2,
+                            rawValue(a, i) == rawValue(b, j))) {
+                        intRes1 |= uint32_t{1} << j;
+                        break;
+                    }
+                }
+            }
+            break;
+        case 1u: // ranges: pairs of bounds from the first source
+            for (size_t j = 0; j < elements; ++j) {
+                for (size_t i = 0; i + 1 < elements; i += 2) {
+                    const bool lower = overrideResult(i < valid1, j < valid2,
+                        rangeCompare(rawValue(b, j), rawValue(a, i), i));
+                    const bool upper = overrideResult(i + 1 < valid1, j < valid2,
+                        rangeCompare(rawValue(b, j), rawValue(a, i + 1), i + 1));
+                    if (lower && upper) {
+                        intRes1 |= uint32_t{1} << j;
+                        break;
+                    }
+                }
+            }
+            break;
+        case 2u: // equal each
+            for (size_t i = 0; i < elements; ++i) {
+                if (overrideResult(i < valid1, i < valid2,
+                        rawValue(a, i) == rawValue(b, i))) {
+                    intRes1 |= uint32_t{1} << i;
+                }
+            }
+            break;
+        case 3u: // equal ordered: needle starts at each second-source index
+            for (size_t j = 0; j < elements; ++j) {
+                bool match = true;
+                for (size_t d = 0; d < elements - j; ++d) {
+                    if (!overrideResult(d < valid1, j + d < valid2,
+                            rawValue(a, d) == rawValue(b, j + d))) {
+                        match = false;
+                        break;
+                    }
+                }
+                if (match) intRes1 |= uint32_t{1} << j;
+            }
+            break;
+        default: break;
+        }
+        intRes1 &= allBits;
+        uint32_t intRes2 = intRes1;
+        if (polarity == 1u) {
+            intRes2 = (~intRes1) & allBits;
+        } else if (polarity == 3u) {
+            const uint32_t valid2Mask = (uint32_t{1} << valid2) - 1u;
+            intRes2 = (intRes1 ^ valid2Mask) & allBits;
+        }
+        // CF/ZF/SF/OF report comparison results; AF and PF are cleared.
+        uint64_t flags = state->flags & ~kArithmeticFlags;
+        if (intRes2 != 0) flags |= kFlagCF;
+        if (valid2 < elements) flags |= kFlagZF;
+        if (valid1 < elements) flags |= kFlagSF;
+        if ((intRes2 & 1u) != 0) flags |= kFlagOF;
+        state->flags = flags;
+        VectorBytes mask{};
+        if (elementMask) {
+            for (size_t i = 0; i < elements; ++i) {
+                if ((intRes2 & (uint32_t{1} << i)) == 0) continue;
+                for (size_t byte = 0; byte < laneBytes; ++byte) {
+                    mask[i * laneBytes + byte] = 0xFF;
+                }
+            }
+        } else {
+            for (size_t i = 0; i < elements; ++i) {
+                if ((intRes2 & (uint32_t{1} << i)) != 0) {
+                    mask[i / 8] |= static_cast<uint8_t>(1u << (i % 8));
+                }
+            }
+        }
+        return WriteVectorBytes(state, 0, 16, mask, ins->vex);
+    }
     case VectorMiscOp::Pcmpeqq:
     case VectorMiscOp::Pcmpgtq:
         if (ins->vex) {

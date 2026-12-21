@@ -260,4 +260,28 @@ std::unordered_map<std::string, GuestTlsSymbol> GuestModuleRegistry::TlsResoluti
     return selected;
 }
 
+std::unordered_map<uint64_t, std::string> GuestModuleRegistry::ImportStubs() const {
+    std::shared_lock lock(mutex_);
+    std::unordered_map<uint64_t, std::string> result;
+    std::vector<uint64_t> ids;
+    ids.reserve(modules_.size());
+    for (const auto& [id, module] : modules_) {
+        (void)module;
+        ids.push_back(id);
+    }
+    std::sort(ids.begin(), ids.end());
+    for (const auto id : ids) {
+        const auto& module = modules_.at(id);
+        if (!module.image) continue;
+        for (const auto& [address, nid] : module.image->ImportStubs()) {
+            const auto [existing, inserted] = result.emplace(address, nid);
+            if (!inserted && existing->second != nid) {
+                throw std::runtime_error(
+                    "Guest import stub address conflict between loaded modules.");
+            }
+        }
+    }
+    return result;
+}
+
 } // namespace Layra::Core::Loader

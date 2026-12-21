@@ -940,6 +940,10 @@ RuntimeExecutionResult LayraRuntime::ExecuteReserved(
             return result;
         }
         const auto guestModules = guestModules_.Modules();
+        // Bind every loaded module's HLE import stubs before any initializer
+        // runs. A dependency initializer can call a callback in another module
+        // that imports an HLE export, so an owner-scoped stub map is too small.
+        const auto boundImportStubs = guestModules_.ImportStubs();
         auto requiredUnresolved = std::make_shared<std::unordered_set<uint64_t>>();
         std::unordered_set<std::string> requiredNids;
         for (const auto& module : guestModules) {
@@ -1026,7 +1030,7 @@ RuntimeExecutionResult LayraRuntime::ExecuteReserved(
             ? HLE::Generation::Gen5 : HLE::Generation::Gen4;
         auto threadScheduler = std::make_shared<HLE::GuestThreadScheduler>(
             virtualMemory_, moduleManager_, &tlsManager, generation,
-            image->ImportStubs(), image->RuntimeSymbols(), cancellationToken,
+            boundImportStubs, image->RuntimeSymbols(), cancellationToken,
             executionRecorder);
         const uint64_t mainThreadHandle = threadScheduler->RegisterMainThread(nullptr);
         HLE::GuestThreadExecution::SetCurrentGuestThreadHandle(mainThreadHandle);
@@ -1054,7 +1058,7 @@ RuntimeExecutionResult LayraRuntime::ExecuteReserved(
             LOG_INFO("RUNTIME", "Running " + description + " at 0x" + std::to_string(address));
             EmitDiagnostic("initializer", "init", "dispatching initializer",
                 {{"description", description}, {"address", Hex(address)}});
-            const auto code = dispatcher.DispatchFunction(address, generation, owner->ImportStubs(),
+            const auto code = dispatcher.DispatchFunction(address, generation, boundImportStubs,
                 owner->RuntimeSymbols(), dispatchOptions());
             EmitDiagnostic("initializer", "init",
                 code == HLE::OrbisGen2Result::ORBIS_GEN2_OK
@@ -1208,7 +1212,7 @@ RuntimeExecutionResult LayraRuntime::ExecuteReserved(
             {"image", imageName.empty() ? "eboot.bin" : imageName},
         });
         const auto guestCode = dispatcher.DispatchEntry(image->EntryPoint(), generation,
-            image->ImportStubs(), image->RuntimeSymbols(),
+            boundImportStubs, image->RuntimeSymbols(),
             imageName.empty() ? "eboot.bin" : imageName, dispatchOptions());
         emitPhase("entry");
         // The guest entry has now had the opportunity to run its own CRT

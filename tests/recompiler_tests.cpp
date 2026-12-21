@@ -2788,6 +2788,172 @@ void TestVptest() {
     }
 }
 
+void TestVpcmpistrm() {
+    constexpr uint64_t kArithmetic = kFlagCF | kFlagPF | kFlagAF | kFlagZF | kFlagSF | kFlagOF;
+    auto MakeBytes = [](std::initializer_list<uint8_t> values) {
+        std::array<uint8_t, 16> result{};
+        size_t index = 0;
+        for (const uint8_t value : values) {
+            if (index < result.size()) result[index++] = value;
+        }
+        return result;
+    };
+    auto MakeWords = [](std::initializer_list<uint16_t> values) {
+        std::array<uint8_t, 16> result{};
+        size_t index = 0;
+        for (const uint16_t value : values) {
+            if (index < 8) std::memcpy(result.data() + index * 2, &value, 2);
+            ++index;
+        }
+        return result;
+    };
+    {
+        Fixture f;
+        f.WriteCode({0xC4,0xE3,0x79,0x62,0xD2,0x78}); // vpcmpistrm xmm2,xmm2,0x78
+        InstructionDecoder decoder;
+        DecodedInstruction ins;
+        std::string error;
+        Require(decoder.DecodeOne(*f.memory, kCode, ins, error), error);
+        Require(ins.opcode == GuestOpcode::VectorMisc && ins.vex &&
+                ins.vectorMisc == VectorMiscOp::Pcmpistrm && ins.operandCount == 3 &&
+                ins.operands[0].kind == OperandKind::Xmm &&
+                ins.operands[1].kind == OperandKind::Xmm &&
+                ins.operands[2].immediate == 0x78,
+                "VPCMPISTRM did not decode with two XMM sources and imm8");
+    }
+    auto RunRegister = [&](uint8_t src1Reg, uint8_t src2Reg,
+                           const std::array<uint8_t, 16>& src1,
+                           const std::array<uint8_t, 16>& src2,
+                           uint8_t imm, const std::array<uint8_t, 16>& expected,
+                           bool expectCF, bool expectZF, bool expectSF, bool expectOF,
+                           const char* label) {
+        Fixture f;
+        SetXmmBytes(f.context, 0, MakeBytes({0xAA,0xAA,0xAA,0xAA,0xAA,0xAA,0xAA,0xAA,
+                                             0xAA,0xAA,0xAA,0xAA,0xAA,0xAA,0xAA,0xAA}));
+        SetXmmBytes(f.context, src1Reg, src1);
+        if (src1Reg != src2Reg) SetXmmBytes(f.context, src2Reg, src2);
+        f.context.SetYmmUpper(0, 0x1111111111111111ULL, 0x2222222222222222ULL);
+        f.context.rflags = 0x202 | kArithmetic;
+        const uint8_t modrm = static_cast<uint8_t>(0xC0 | (src1Reg << 3) | src2Reg);
+        f.WriteCode({0xC4,0xE3,0x79,0x62,modrm,imm,0xC3});
+        f.Run();
+        Require(GetXmmBytes(f.context, 0) == expected,
+                std::string("VPCMPISTRM XMM0 mask mismatch: ") + label);
+        const uint64_t expectedFlags = (expectCF ? kFlagCF : 0) |
+            (expectZF ? kFlagZF : 0) | (expectSF ? kFlagSF : 0) |
+            (expectOF ? kFlagOF : 0);
+        Require((f.context.rflags & kArithmetic) == expectedFlags,
+                std::string("VPCMPISTRM flags mismatch: ") + label);
+        Require((f.context.rflags & 0x202) == 0x202,
+                "VPCMPISTRM changed non-arithmetic flags");
+        uint64_t upperLow = 0, upperHigh = 0;
+        f.context.GetYmmUpper(0, upperLow, upperHigh);
+        Require(upperLow == 0 && upperHigh == 0,
+                std::string("VPCMPISTRM did not clear the VEX upper lane: ") + label);
+    };
+    const auto pattern1 = MakeBytes({1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16});
+    const auto pattern2 = MakeBytes({1,9,3,8,5,6,7,8,9,10,11,12,13,14,15,99});
+    auto partialByteMask = MakeBytes({});
+    partialByteMask[1] = 0xFF;
+    partialByteMask[3] = 0xFF;
+    partialByteMask[15] = 0xFF;
+    // Equal-each bytes, masked-negative polarity, byte/word mask (imm 0x78).
+    RunRegister(2, 1, pattern1, pattern2, 0x78, partialByteMask,
+                true, false, false, false, "equal-each 0x78 byte mask");
+    // Same comparison with output selection bit clear: bit mask in low bits.
+    auto partialBitMask = MakeBytes({});
+    partialBitMask[0] = 0x0A; // bits 1, 3, 15 -> 0x800A
+    partialBitMask[1] = 0x80;
+    RunRegister(2, 1, pattern1, pattern2, 0x38, partialBitMask,
+                true, false, false, false, "equal-each 0x38 bit mask");
+    {
+        const auto src1 = MakeBytes({'a','b',0,'d','e','f','g','h','i','j','k','l','m','n','o','p'});
+        const auto src2 = MakeBytes({'a','X','c','d','e','f','g','h','i','j','k','l','m','n','o','p'});
+        auto expected = MakeBytes({});
+        for (size_t i = 1; i < 16; ++i) expected[i] = 0xFF;
+        RunRegister(2, 1, src1, src2, 0x78, expected,
+                    true, false, true, false, "zero in src1");
+    }
+    {
+        const auto src1 = MakeBytes({'a','b','c','d','e','f','g','h','i','j','k','l','m','n','o','p'});
+        const auto src2 = MakeBytes({'a','X',0,'d','e','f','g','h','i','j','k','l','m','n','o','p'});
+        auto expected = MakeBytes({});
+        expected[1] = 0xFF;
+        RunRegister(2, 1, src1, src2, 0x78, expected,
+                    true, true, false, false, "zero in src2");
+    }
+    {
+        const auto src1 = MakeBytes({1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16});
+        const auto src2 = MakeBytes({17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32});
+        auto expected = MakeBytes({});
+        for (auto& byte : expected) byte = 0xFF;
+        RunRegister(2, 1, src1, src2, 0x78, expected,
+                    true, false, false, true, "no match");
+    }
+    {
+        // Reached encoding: vpcmpistrm xmm2, xmm2, 0x78 with identical data.
+        RunRegister(2, 2, pattern1, pattern1, 0x78, MakeBytes({}),
+                    false, false, false, false, "full match");
+    }
+    {
+        // Equal-any bytes, positive polarity, bit-mask output (imm 0x00).
+        const auto src1 = MakeBytes({'a','e','i','o','u','x','x','x','x','x','x','x','x','x','x','x'});
+        const auto src2 = MakeBytes({'a','b','e','z','i','z','o','z','u','z','x','z','z','z','z','z'});
+        auto expected = MakeBytes({});
+        expected[0] = 0x55;
+        expected[1] = 0x05;
+        RunRegister(2, 1, src1, src2, 0x00, expected,
+                    true, false, false, true, "equal any");
+    }
+    {
+        // Ranges on signed words, positive polarity, bit-mask output (imm 0x07).
+        const auto src1 = MakeWords({static_cast<uint16_t>(-10), 5, 1, 2, 3, 4, 5, 6});
+        const auto src2 = MakeWords({static_cast<uint16_t>(-1), 3, 10,
+                                     static_cast<uint16_t>(-20), 7, 8, 9, 11});
+        auto expected = MakeBytes({});
+        expected[0] = 0x03;
+        RunRegister(2, 1, src1, src2, 0x07, expected,
+                    true, false, false, true, "signed word ranges");
+    }
+    {
+        // Ranges on unsigned words, positive polarity, bit-mask output (imm 0x05).
+        const auto src1 = MakeWords({10, 20, 30, 40, 50, 60, 70, 80});
+        const auto src2 = MakeWords({5, 10, 15, 20, 25, 30, 35, 40});
+        auto expected = MakeBytes({});
+        expected[0] = 0xEE;
+        RunRegister(2, 1, src1, src2, 0x05, expected,
+                    true, false, false, false, "unsigned word ranges");
+    }
+    {
+        // Equal-ordered bytes with an implicit length, byte mask (imm 0x4C).
+        const auto src1 = MakeBytes({'a','b','c',0});
+        const auto src2 = MakeBytes({'z','a','b','c','x','a','b','c','q',
+                                     'z','z','z','z','z','z','z'});
+        auto expected = MakeBytes({});
+        expected[1] = 0xFF;
+        expected[5] = 0xFF;
+        RunRegister(2, 1, src1, src2, 0x4C, expected,
+                    true, false, true, false, "equal ordered");
+    }
+    {
+        // Memory second source form: vpcmpistrm xmm2, [rax], 0x78.
+        Fixture f;
+        SetXmmBytes(f.context, 2, pattern1);
+        Require(f.memory->TryWrite(kData, pattern2.data(), pattern2.size()),
+                "could not write VPCMPISTRM memory source");
+        SetXmmBytes(f.context, 0, MakeBytes({0xAA,0xAA,0xAA,0xAA,0xAA,0xAA,0xAA,0xAA,
+                                             0xAA,0xAA,0xAA,0xAA,0xAA,0xAA,0xAA,0xAA}));
+        f.context.SetReg(CpuRegister::Rax, kData);
+        f.context.rflags = 0x202 | kArithmetic;
+        f.WriteCode({0xC4,0xE3,0x79,0x62,0x10,0x78,0xC3}); // vpcmpistrm xmm2,[rax],0x78; ret
+        f.Run();
+        Require(GetXmmBytes(f.context, 0) == partialByteMask,
+                "VPCMPISTRM memory source produced the wrong mask");
+        Require((f.context.rflags & kArithmetic) == kFlagCF,
+                "VPCMPISTRM memory source produced the wrong flags");
+    }
+}
+
 void TestVectorFault() {
     {
         Fixture f;
@@ -4044,6 +4210,7 @@ int main(int argc, char** argv) {
         else if (test == "hle") TestHleDispatch();
         else if (test == "simd") { TestSimd(); TestSimdExtensions(); }
         else if (test == "vptest") TestVptest();
+        else if (test == "vpcmpistrm") TestVpcmpistrm();
         else if (test == "simd_fault") TestVectorFault();
         else if (test == "sse_ext") TestSseExt();
         else if (test == "avx2") TestAvx2();

@@ -385,6 +385,8 @@ struct GuestModuleFixture {
     std::string externalTlsName;
     bool packSceMetadata = false;
     bool sceSymbolSuffix = false;
+    std::vector<uint8_t> customExportCode;
+    std::vector<uint8_t> customInitializerCode;
 };
 
 void WriteAppendMainValue(std::vector<uint8_t>& image, uint64_t offset, uint8_t digit) {
@@ -509,7 +511,7 @@ std::vector<uint8_t> MakeGuestModuleElf(const GuestModuleFixture& spec) {
     if (spec.mainImage) {
         dynamicEntries.push_back({DT_INIT_ARRAY_TAG, 0x400});
         dynamicEntries.push_back({DT_INIT_ARRAYSZ_TAG, sizeof(uint64_t)});
-    } else if (spec.initializerDigit != 0) {
+    } else if (spec.initializerDigit != 0 || !spec.customInitializerCode.empty()) {
         dynamicEntries.push_back({DT_INIT_TAG, 0x280});
     }
     dynamicEntries.push_back({DT_NULL_TAG, 0});
@@ -576,10 +578,24 @@ std::vector<uint8_t> MakeGuestModuleElf(const GuestModuleFixture& spec) {
     } else {
         image[0x240] = 0xC3;
         if (!spec.exportName.empty()) {
-            const uint8_t guestFunction[] = {0xB8, 0x07, 0x00, 0x00, 0x00, 0xC3};
-            std::memcpy(image.data() + 0x250, guestFunction, sizeof(guestFunction));
+            if (!spec.customExportCode.empty()) {
+                Require(spec.customExportCode.size() <= 0x280 - 0x250,
+                    "synthetic custom export code exceeds the export slot");
+                std::memcpy(image.data() + 0x250, spec.customExportCode.data(),
+                    spec.customExportCode.size());
+            } else {
+                const uint8_t guestFunction[] = {0xB8, 0x07, 0x00, 0x00, 0x00, 0xC3};
+                std::memcpy(image.data() + 0x250, guestFunction, sizeof(guestFunction));
+            }
         }
-        if (spec.initializerDigit != 0) WriteAppendMainValue(image, 0x280, spec.initializerDigit);
+        if (!spec.customInitializerCode.empty()) {
+            Require(spec.customInitializerCode.size() <= 0x300 - 0x280,
+                "synthetic custom initializer code exceeds the DT_INIT slot");
+            std::memcpy(image.data() + 0x280, spec.customInitializerCode.data(),
+                spec.customInitializerCode.size());
+        } else if (spec.initializerDigit != 0) {
+            WriteAppendMainValue(image, 0x280, spec.initializerDigit);
+        }
     }
     if (spec.mainImage) WriteAppendMainValue(image, 0x280, spec.initializerDigit);
     return image;
@@ -1079,6 +1095,98 @@ void TestMultiModuleGuestExecution() {
         throw;
     }
     std::error_code ignored;
+    std::filesystem::remove_all(root, ignored);
+}
+
+void TestModuleInitializerCrossModuleHleDispatch() {
+    using Runtime::ExecutionOutcome;
+    const auto root = std::filesystem::current_path() / "layra_module_init_cross_hle";
+    std::error_code ignored;
+    std::filesystem::remove_all(root, ignored);
+    std::filesystem::create_directories(root);
+    try {
+        // Module B exports callback_func, which calls its HLE import
+        // pO96TwzOm5E (sceKernelGetDirectMemorySize) through its GOT slot.
+        std::vector<uint8_t> callback = {
+            0x48, 0x83, 0xEC, 0x08,             // sub rsp, 8
+            0x48, 0x8B, 0x05, 0, 0, 0, 0,       // mov rax, [rip + GOT]
+            0xFF, 0xD0,                         // call rax
+            0x48, 0x83, 0xC4, 0x08,             // add rsp, 8
+            0xC3                                // ret
+        };
+        const int32_t gotDisplacement = static_cast<int32_t>(0x780 - (0x250 + 11));
+        std::memcpy(callback.data() + 7, &gotDisplacement, sizeof(gotDisplacement));
+        GuestModuleFixture moduleBSpec;
+        moduleBSpec.exportName = "callback_func";
+        moduleBSpec.imports = {"pO96TwzOm5E"};
+        moduleBSpec.customExportCode = callback;
+
+        // Module A's DT_INIT calls B's callback through its guest import GOT
+        // slot and stores the 64-bit HLE return value at A+0x900.
+        std::vector<uint8_t> initializer = {
+            0x48, 0x83, 0xEC, 0x08,             // sub rsp, 8
+            0x48, 0x8B, 0x05, 0, 0, 0, 0,       // mov rax, [rip + GOT]
+            0xFF, 0xD0,                         // call rax
+            0x48, 0x83, 0xC4, 0x08,             // add rsp, 8
+            0x48, 0x89, 0x05, 0, 0, 0, 0,       // mov [rip + result], rax
+            0xC3                                // ret
+        };
+        const int32_t callbackDisplacement = static_cast<int32_t>(0x780 - (0x280 + 11));
+        const int32_t resultDisplacement = static_cast<int32_t>(0x900 - (0x280 + 24));
+        std::memcpy(initializer.data() + 7, &callbackDisplacement, sizeof(callbackDisplacement));
+        std::memcpy(initializer.data() + 20, &resultDisplacement, sizeof(resultDisplacement));
+        GuestModuleFixture moduleASpec;
+        moduleASpec.dependencies = {"libb.so"};
+        moduleASpec.imports = {"callback_func"};
+        moduleASpec.customInitializerCode = initializer;
+
+        GuestModuleFixture mainSpec;
+        mainSpec.dependencies = {"liba.so"};
+        mainSpec.imports = {"pO96TwzOm5E", "WB66evu8bsU"};
+        mainSpec.mainImage = true;
+
+        WriteMultiModuleFixture(root / "libb.so", MakeGuestModuleElf(moduleBSpec));
+        WriteMultiModuleFixture(root / "liba.so", MakeGuestModuleElf(moduleASpec));
+        const auto mainPath = root / "eboot.bin";
+        WriteMultiModuleFixture(mainPath, MakeGuestModuleElf(mainSpec));
+
+        auto runtime = Runtime::LayraRuntime::CreateDefault();
+        runtime->SetModuleSearchPaths({root.string()});
+        const auto result = runtime->RunDetailed(mainPath.string());
+        Require(result.outcome == ExecutionOutcome::GuestReturned,
+            "module initializer cross-module HLE dispatch did not complete: " + result.diagnostic);
+        const auto modules = runtime->GuestModules();
+        const auto findModule = [&](const std::string& name) {
+            return std::find_if(modules.begin(), modules.end(),
+                [&](const auto& module) { return module.name == name; });
+        };
+        const auto moduleA = findModule("liba.so");
+        const auto moduleB = findModule("libb.so");
+        Require(moduleA != modules.end() &&
+                moduleA->state == Loader::GuestModuleState::Initialized,
+            "module A initializer did not complete while calling module B");
+        Require(moduleB != modules.end() &&
+                moduleB->state == Loader::GuestModuleState::Initialized &&
+                moduleB->imports.size() == 1 &&
+                moduleB->imports[0].symbolName == "pO96TwzOm5E" &&
+                moduleB->imports[0].resolution == Loader::ImportResolutionKind::HleExport &&
+                moduleB->imports[0].libraryName == "libKernel",
+            "module B HLE import was not bound to libKernel's GetSize export");
+        uint64_t returned = 0;
+        auto memory = runtime->GetVirtualMemory();
+        Require(memory->TryRead(moduleA->loadBias + 0x900,
+                    reinterpret_cast<uint8_t*>(&returned), sizeof(returned)),
+            "could not read the cross-module HLE return value");
+        constexpr uint64_t kDirectMemoryBytes = 16ULL * 1024ULL * 1024ULL * 1024ULL;
+        Require(returned == kDirectMemoryBytes,
+            "sceKernelGetDirectMemorySize did not return the 16 GiB direct memory size");
+        memory.reset();
+        runtime.reset();
+        RequireGuestImageReleased();
+    } catch (...) {
+        std::filesystem::remove_all(root, ignored);
+        throw;
+    }
     std::filesystem::remove_all(root, ignored);
 }
 
@@ -3528,6 +3636,7 @@ int main(int argc, char** argv) {
             TestMainImageReservationPreventsModuleOverlap();
             TestSceSymbolSuffixResolution();
             TestMultiModuleGuestExecution();
+            TestModuleInitializerCrossModuleHleDispatch();
             TestDependencyFailureRollback();
             TestRepeatedRuntimeTlsStartupAndTeardown();
             std::cout << "LayraPS5 synthetic multi-module guest tests passed.\n";
