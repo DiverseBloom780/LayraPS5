@@ -1,0 +1,255 @@
+// LayraPS5 - PS5 Emulator
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#include "core/memory/virtual_memory.h"
+#include "hle/cpu_context.h"
+#include "hle/hle_dispatch.h"
+#include "hle/module_manager.h"
+#include "libs/kernel/guest_filesystem.h"
+#include "libs/kernel/kernel_file_exports.h"
+
+#include <cerrno>
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace Layra;
+using Layra::Libs::Kernel::GuestFileSystem;
+using Layra::Libs::Kernel::GuestStat;
+
+constexpr uint64_t kBase = 0x1000;
+constexpr size_t kMemorySize = 0x10000;
+constexpr uint64_t kTls = 0x3000;
+constexpr uint64_t kStrings = 0x4000;
+constexpr uint64_t kBuffer = 0x4800;
+constexpr uint64_t kStat = 0x4900;
+constexpr uint64_t kUnmapped = 0x900000;
+
+void Require(bool condition, const std::string& message) {
+    if (!condition) throw std::runtime_error(message);
+}
+
+class GuestMemory final : public Core::Memory::IVirtualMemory {
+public:
+    GuestMemory() : bytes_(kMemorySize, 0), mapped_(true) {}
+
+    void Clear() override {
+        std::fill(bytes_.begin(), bytes_.end(), uint8_t{0});
+        mapped_ = false;
+    }
+    void Map(uint64_t address, uint64_t size, uint64_t, const uint8_t* data,
+             size_t dataSize, Core::Loader::ProgramHeaderFlags) override {
+        Require(address == kBase && size == kMemorySize, "unexpected test mapping");
+        Require(dataSize <= size && (dataSize == 0 || data != nullptr), "invalid test mapping data");
+        if (dataSize) std::memcpy(bytes_.data(), data, dataSize);
+        mapped_ = true;
+    }
+    std::vector<Core::Memory::VirtualMemoryRegion> SnapshotRegions() const override { return {}; }
+    bool TryRead(uint64_t address, uint8_t* destination, size_t size) const override {
+        if (!mapped_ || (size && !destination) || !Contains(address, size)) return false;
+        if (size) std::memcpy(destination, bytes_.data() + (address - kBase), size);
+        return true;
+    }
+    bool TryWrite(uint64_t address, const uint8_t* source, size_t size) override {
+        if (!mapped_ || (size && !source) || !Contains(address, size)) return false;
+        if (size) std::memcpy(bytes_.data() + (address - kBase), source, size);
+        return true;
+    }
+
+private:
+    bool Contains(uint64_t address, size_t size) const {
+        return address >= kBase && address - kBase <= bytes_.size() &&
+            size <= bytes_.size() - static_cast<size_t>(address - kBase);
+    }
+
+    std::vector<uint8_t> bytes_;
+    bool mapped_;
+};
+
+void WriteString(GuestMemory& memory, uint64_t address, const std::string& value) {
+    Require(memory.TryWrite(address, reinterpret_cast<const uint8_t*>(value.c_str()),
+                            value.size() + 1), "could not write guest string");
+}
+
+int32_t GuestErrno(GuestMemory& memory) {
+    int32_t value = 0;
+    Require(memory.TryRead(kTls + 0x40, reinterpret_cast<uint8_t*>(&value), sizeof(value)),
+            "guest errno slot is unreadable");
+    return value;
+}
+
+HLE::HleInvocationResult Invoke(HLE::ModuleManager& manager, const char* nid,
+                                HLE::CpuContext& context) {
+    HLE::ExportedFunction function;
+    Require(manager.TryGetExport(nid, HLE::Generation::Gen5, function),
+            std::string("missing registered NID ") + nid);
+    Require(function.libraryName == "libKernel", std::string("wrong library for ") + nid);
+    return HLE::InvokeHleHandler(function, context);
+}
+
+void SetArgs(HLE::CpuContext& context, uint64_t rdi, uint64_t rsi = 0,
+             uint64_t rdx = 0) {
+    context.SetReg(HLE::CpuRegister::Rdi, rdi);
+    context.SetReg(HLE::CpuRegister::Rsi, rsi);
+    context.SetReg(HLE::CpuRegister::Rdx, rdx);
+}
+
+void TestGuestFileExports() {
+    const auto base = std::filesystem::temp_directory_path() / "layra-kernel-guest-fs";
+    const auto content = base / "content";
+    const auto saves = base / "saves";
+    const auto temp = base / "temp";
+    std::error_code ec;
+    std::filesystem::remove_all(base, ec);
+    std::filesystem::create_directories(content, ec);
+    std::filesystem::create_directories(saves, ec);
+    std::filesystem::create_directories(temp, ec);
+    Require(!ec, "could not create guest fs test roots");
+    {
+        std::ofstream asset(content / "asset.bin", std::ios::binary);
+        asset << "asset-data";
+    }
+
+    auto files = std::make_shared<GuestFileSystem>();
+    std::string mountError;
+    Require(files->ConfigureMounts({
+        {"/app0", content, true},
+        {"/savedata0", saves, false},
+        {"/temp0", temp, false},
+    }, mountError), "could not configure guest mounts: " + mountError);
+
+    HLE::ModuleManager manager;
+    Libs::Kernel::KernelFileExports::RegisterExports(manager, files);
+
+    const char* nidOpen = "1G3lF1Gg1k8";
+    const char* nidClose = "UK2Tl2DWUns";
+    const char* nidStat = "eV9wAD2riIA";
+    const char* nidFstat = "kBwCPsYX-m4";
+    const char* nidRead = "Cg4srZ6TKbU";
+    const char* nidLseek = "oib76F-12fk";
+    const char* nidWrite = "4wSze92BhLI";
+    for (const char* nid : {nidOpen, nidClose, nidStat, nidFstat, nidRead, nidLseek, nidWrite}) {
+        HLE::ExportedFunction function;
+        Require(manager.TryGetExport(nid, HLE::Generation::Gen5, function),
+                std::string("unregistered file NID ") + nid);
+        HLE::ExportedFunction gen4;
+        Require(manager.TryGetExport(nid, HLE::Generation::Gen4, gen4),
+                std::string("file export is not Gen4-capable: ") + nid);
+    }
+    HLE::ExportedFunction unsupported;
+    Require(!manager.TryGetExport("ioctlNid", HLE::Generation::Gen5, unsupported),
+            "unverified ioctl export was registered");
+
+    GuestMemory memory;
+    HLE::CpuContext context(memory, HLE::Generation::Gen5);
+    context.fsBase = kTls;
+
+    WriteString(memory, kStrings, "/savedata0/slot.bin");
+    SetArgs(context, kStrings, Libs::Kernel::kGuestOReadWrite |
+        Libs::Kernel::kGuestOCreate | Libs::Kernel::kGuestOTruncate, 0644);
+    auto result = Invoke(manager, nidOpen, context);
+    Require(!result.threw, "open handler threw: " + result.error);
+    const uint64_t fd = result.guestRax;
+    Require(fd > 0 && fd < 0x1000, "open did not return a guest descriptor");
+
+    Require(memory.TryWrite(kBuffer, reinterpret_cast<const uint8_t*>("save"), 4),
+            "could not prepare guest write buffer");
+    SetArgs(context, fd, kBuffer, 4);
+    result = Invoke(manager, nidWrite, context);
+    Require(!result.threw && result.guestRax == 4, "write did not report four bytes");
+
+    SetArgs(context, fd, 0, 0);
+    result = Invoke(manager, nidLseek, context);
+    Require(!result.threw && result.guestRax == 0, "lseek to start failed");
+
+    SetArgs(context, fd, kBuffer, 4);
+    Require(memory.TryWrite(kBuffer, reinterpret_cast<const uint8_t*>("xxxx"), 4),
+            "could not clear the guest read buffer");
+    result = Invoke(manager, nidRead, context);
+    Require(!result.threw && result.guestRax == 4, "read did not report four bytes");
+    uint8_t readBack[4]{};
+    Require(memory.TryRead(kBuffer, readBack, 4) && std::memcmp(readBack, "save", 4) == 0,
+            "read did not return the written bytes");
+
+    SetArgs(context, fd, kStat);
+    result = Invoke(manager, nidFstat, context);
+    Require(!result.threw && result.guestRax == 0, "fstat failed");
+    GuestStat stat{};
+    Require(memory.TryRead(kStat, reinterpret_cast<uint8_t*>(&stat), sizeof(stat)),
+            "fstat did not write the guest stat structure");
+    Require(stat.st_size == 4, "fstat reported the wrong size");
+
+    SetArgs(context, fd);
+    result = Invoke(manager, nidClose, context);
+    Require(!result.threw && result.guestRax == 0, "close failed");
+    Require(files->OpenHandleCount() == 0, "close leaked a guest descriptor");
+
+    SetArgs(context, fd, kBuffer, 1);
+    result = Invoke(manager, nidRead, context);
+    Require(!result.threw && result.guestRax == static_cast<uint64_t>(-1),
+            "read on a closed descriptor unexpectedly succeeded");
+    Require(GuestErrno(memory) == EBADF, "closed-descriptor errno was not EBADF");
+
+    WriteString(memory, kStrings, "/app0/asset.bin");
+    SetArgs(context, kStrings, Libs::Kernel::kGuestOReadWrite, 0);
+    result = Invoke(manager, nidOpen, context);
+    Require(!result.threw && result.guestRax == static_cast<uint64_t>(-1) &&
+                GuestErrno(memory) == EACCES,
+            "read-only content mount accepted a write open through HLE");
+
+    WriteString(memory, kStrings, "/app0/missing.bin");
+    SetArgs(context, kStrings, Libs::Kernel::kGuestOReadOnly, 0);
+    result = Invoke(manager, nidOpen, context);
+    Require(!result.threw && result.guestRax == static_cast<uint64_t>(-1) &&
+                GuestErrno(memory) == ENOENT,
+            "missing file did not report ENOENT through HLE");
+
+    WriteString(memory, kStrings, "/app0/asset.bin");
+    SetArgs(context, kStrings, Libs::Kernel::kGuestOReadOnly, 0);
+    result = Invoke(manager, nidOpen, context);
+    Require(!result.threw && result.guestRax > 0, "read-only content open failed");
+    const uint64_t assetFd = result.guestRax;
+    SetArgs(context, assetFd, kUnmapped, 1);
+    result = Invoke(manager, nidRead, context);
+    Require(!result.threw && result.guestRax == static_cast<uint64_t>(-1) &&
+                GuestErrno(memory) == EFAULT,
+            "unmapped guest read buffer did not report EFAULT");
+    SetArgs(context, assetFd, 0, 0);
+    result = Invoke(manager, nidLseek, context);
+    Require(!result.threw && result.guestRax == 0,
+            "failed guest read consumed file data without rolling back the offset");
+    SetArgs(context, assetFd);
+    result = Invoke(manager, nidClose, context);
+    Require(!result.threw && result.guestRax == 0, "asset close failed");
+
+    WriteString(memory, kStrings, "/app0/asset.bin");
+    SetArgs(context, kStrings, kUnmapped);
+    result = Invoke(manager, nidStat, context);
+    Require(!result.threw && result.guestRax == static_cast<uint64_t>(-1) &&
+                GuestErrno(memory) == EFAULT,
+            "unmapped stat destination did not report EFAULT");
+
+    files->Reset();
+    std::filesystem::remove_all(base, ec);
+}
+
+} // namespace
+
+int main() {
+    try {
+        TestGuestFileExports();
+        std::cout << "PASS: kernel file NIDs, guest ABI, errno, and mounted descriptors\n";
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "FAIL: kernel guest filesystem ABI: " << error.what() << '\n';
+        return 1;
+    }
+}

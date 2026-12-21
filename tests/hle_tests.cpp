@@ -1,0 +1,1663 @@
+// LayraPS5 - PS5 Emulator
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#include "hle/module_manager.h"
+#include "hle/hle_dispatch.h"
+#include "hle/hle_data_symbols.h"
+#include "core/memory/virtual_memory.h"
+#include "libs/kernel/kernel_exports.h"
+#include "libs/kernel/runtime_compat_exports.h"
+#include "libs/libc_internal/libc_internal_exports.h"
+#include "libs/stubs/game_service_stubs.h"
+#include "libs/video_out/video_out_exports.h"
+#ifdef _WIN32
+#include "core/cpu/cpu_dispatcher.h"
+#include "core/cpu/direct_execution_backend.h"
+#include "core/cpu/cpu_execution_options.h"
+#include "core/cpu/recompiler/recompiler_backend.h"
+#endif
+#include <array>
+#include <cmath>
+#include <cstring>
+#include <iostream>
+#include <stdexcept>
+#include <atomic>
+#include <chrono>
+#include <thread>
+
+namespace {
+using namespace Layra;
+
+void Require(bool condition, const std::string& message) {
+    if (!condition) throw std::runtime_error(message);
+}
+
+class TestMemory final : public Core::Memory::IVirtualMemory {
+public:
+    void Clear() override { bytes_.fill(0); mapped_ = false; }
+    void Map(uint64_t address, uint64_t size, uint64_t, const uint8_t* data,
+        size_t dataSize, Core::Loader::ProgramHeaderFlags) override {
+        if (mapped_ || address != kBase || size > bytes_.size() || dataSize > size ||
+            (dataSize && data == nullptr)) throw std::invalid_argument("invalid test mapping");
+        if (dataSize) std::memcpy(bytes_.data(), data, dataSize);
+        mapped_ = true;
+    }
+    std::vector<Core::Memory::VirtualMemoryRegion> SnapshotRegions() const override { return {}; }
+    bool TryRead(uint64_t address, uint8_t* dest, size_t size) const override {
+        if (!Contains(address, size) || (size && !dest)) return false;
+        if (size) std::memcpy(dest, bytes_.data() + (address - kBase), size);
+        return true;
+    }
+    bool TryWrite(uint64_t address, const uint8_t* src, size_t size) override {
+        if (!Contains(address, size) || (size && !src)) return false;
+        if (size) std::memcpy(bytes_.data() + (address - kBase), src, size);
+        return true;
+    }
+    static constexpr uint64_t kBase = 0x1000;
+private:
+    bool Contains(uint64_t address, size_t size) const {
+        return mapped_ && address >= kBase && address - kBase <= bytes_.size() &&
+            size <= bytes_.size() - static_cast<size_t>(address - kBase);
+    }
+    std::array<uint8_t, 0x1000> bytes_{};
+    bool mapped_ = false;
+};
+
+void TestRegistry() {
+    HLE::ModuleManager manager;
+    const HLE::ExportedFunction exportFunction{
+        "testNid", "testExport", "libTest", HLE::Generation::Gen5,
+        [](HLE::CpuContext& ctx) { return ctx.SetReturn(23); }};
+    Require(manager.RegisterExport(exportFunction), "first export registration failed");
+    Require(!manager.RegisterExport(exportFunction), "duplicate NID was accepted");
+    Require(manager.Count() == 1, "duplicate changed export count");
+    Require(manager.RegistrationIssues().size() == 1, "duplicate was not diagnosed");
+    HLE::ExportedFunction found;
+    Require(manager.TryGetExport("testNid", HLE::Generation::Gen5, found), "Gen5 export lookup failed");
+    Require(!manager.TryGetExport("testNid", HLE::Generation::Gen4, found), "wrong generation resolved");
+    Require(!manager.TryGetExport("missing", found), "unknown NID resolved");
+    Require(found.libraryName == "libTest", "library identity was lost");
+    manager.Freeze();
+    Require(manager.IsFrozen(), "registry did not freeze");
+
+    HLE::ModuleManager nameCollisions;
+    Require(nameCollisions.RegisterExport({"nameNid1", "sameName", "libA", HLE::Generation::Gen5,
+        [](HLE::CpuContext&) { return 0; }}), "first named export registration failed");
+    Require(nameCollisions.RegisterExport({"nameNid2", "sameName", "libB", HLE::Generation::Gen5,
+        [](HLE::CpuContext&) { return 0; }}), "distinct NID registration should succeed despite name collision");
+    Require(nameCollisions.RegistrationIssues().size() == 1, "ambiguous name was not diagnosed");
+    Require(nameCollisions.TryGetExportByName("sameName", found) && found.nid == "nameNid1",
+        "ambiguous name lookup did not deterministically retain the first export");
+}
+
+void TestRegisteredExports() {
+    HLE::ModuleManager manager;
+    Libs::Kernel::KernelExports::RegisterExports(manager);
+    Libs::Kernel::RuntimeCompat::Register(manager);
+    Libs::LibcInternal::LibcInternalExports::RegisterExports(manager);
+    Libs::Stubs::GameServiceStubs::RegisterExports(manager);
+    HLE::ExportedFunction sdkVersion;
+    Require(manager.TryGetExport("WB66evu8bsU", HLE::Generation::Gen5, sdkVersion),
+        "verified kernel SDK export was not registered");
+    TestMemory memory;
+    HLE::CpuContext context(memory, HLE::Generation::Gen5);
+    auto result = HLE::InvokeHleHandler(sdkVersion, context);
+    Require(!result.threw && result.guestRax == 0, "representative functional kernel export failed");
+
+    HLE::ExportedFunction unsupported;
+    Require(manager.TryGetExport("jqb7HntFQFc", HLE::Generation::Gen5, unsupported),
+        "verified game-service NID was not registered");
+    result = HLE::InvokeHleHandler(unsupported, context);
+    Require(!result.threw && static_cast<int32_t>(result.guestRax) ==
+        static_cast<int32_t>(HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_IMPLEMENTED),
+        "unsupported game service did not return an explicit error");
+
+    // The compatibility libc exports read guest memory directly; map a page and
+    // verify the formatted length, wide length and direct-memory size contracts.
+    memory.Map(TestMemory::kBase, 0x1000, 0, nullptr, 0,
+               Core::Loader::ProgramHeaderFlags::Read |
+                   Core::Loader::ProgramHeaderFlags::Write);
+    const char format[] = "value=%d";
+    Require(memory.TryWrite(TestMemory::kBase,
+                            reinterpret_cast<const uint8_t*>(format),
+                            sizeof(format) - 1),
+            "printf format string was not writable");
+    HLE::ExportedFunction printfExport;
+    Require(manager.TryGetExport("hcuQgD53UxM", HLE::Generation::Gen5, printfExport),
+            "printf compatibility export was not registered");
+    context.SetReg(HLE::CpuRegister::Rdi, TestMemory::kBase);
+    context.SetReg(HLE::CpuRegister::Rsi, 42);
+    result = HLE::InvokeHleHandler(printfExport, context);
+    Require(!result.threw && result.guestRax == 8,
+            "printf did not return the formatted character count");
+
+    const char16_t wide[] = u"abc";
+    Require(memory.TryWrite(TestMemory::kBase + 0x100,
+                            reinterpret_cast<const uint8_t*>(wide), sizeof(wide)),
+            "wide string was not writable");
+    HLE::ExportedFunction wcslenExport;
+    Require(manager.TryGetExport("WkkeywLJcgU", HLE::Generation::Gen5, wcslenExport),
+            "wcslen compatibility export was not registered");
+    context.SetReg(HLE::CpuRegister::Rdi, TestMemory::kBase + 0x100);
+    result = HLE::InvokeHleHandler(wcslenExport, context);
+    Require(!result.threw && result.guestRax == 3,
+            "wcslen did not count wide characters");
+
+    HLE::ExportedFunction directSizeExport;
+    Require(manager.TryGetExport("pO96TwzOm5E", HLE::Generation::Gen5,
+                                 directSizeExport),
+            "sceKernelGetDirectMemorySize compatibility export was not registered");
+    result = HLE::InvokeHleHandler(directSizeExport, context);
+    Require(!result.threw && result.guestRax == 16ull * 1024ull * 1024ull * 1024ull,
+            "direct memory size did not report the 16 GiB reference window");
+}
+
+void TestHleDataSymbols() {
+    auto memory = std::make_shared<Core::Memory::NativeVirtualMemory>();
+    HLE::HleDataSymbols symbols;
+    std::string error;
+    Require(symbols.Initialize(*memory, "eboot.bin", error), "HLE data page init failed: " + error);
+
+    uint64_t guard = 0;
+    Require(symbols.TryGetAddress(HLE::HleDataSymbols::kStackGuardNid, guard),
+        "stack guard symbol was not registered");
+    uint64_t guardLow = 0, guardHigh = 0;
+    Require(memory->TryRead(guard, reinterpret_cast<uint8_t*>(&guardLow), sizeof(guardLow)),
+        "guard low word unreadable");
+    Require(memory->TryRead(guard + 8, reinterpret_cast<uint8_t*>(&guardHigh), sizeof(guardHigh)),
+        "guard high word unreadable");
+    Require(guardLow == HLE::HleDataSymbols::kGuardValue &&
+        guardHigh == HLE::HleDataSymbols::kGuardValue, "stack guard object words were not seeded");
+
+    uint64_t locale = 0;
+    Require(symbols.TryGetAddress(HLE::HleDataSymbols::kClassicLocaleNid, locale),
+        "classic locale object was not registered");
+    uint64_t impl = 0;
+    Require(memory->TryRead(locale, reinterpret_cast<uint8_t*>(&impl), sizeof(impl)) && impl != 0,
+        "classic locale did not point at a guest _Impl");
+    uint64_t vtable = 0, facets = 0, facetCount = 0;
+    Require(memory->TryRead(impl, reinterpret_cast<uint8_t*>(&vtable), sizeof(vtable)) && vtable != 0,
+        "classic locale _Impl has no guest vtable");
+    Require(memory->TryRead(impl + 0x10, reinterpret_cast<uint8_t*>(&facets), sizeof(facets)) && facets != 0,
+        "classic locale _Impl has no facet vector");
+    Require(memory->TryRead(impl + 0x18, reinterpret_cast<uint8_t*>(&facetCount), sizeof(facetCount)) &&
+        facetCount >= 0x20, "classic locale _Impl facet vector is too small");
+    uint64_t facet = 0, facetVtable = 0, ctypeTable = 0;
+    Require(memory->TryRead(facets, reinterpret_cast<uint8_t*>(&facet), sizeof(facet)) && facet != 0,
+        "classic locale facet slot was not seeded");
+    Require(memory->TryRead(facet, reinterpret_cast<uint8_t*>(&facetVtable), sizeof(facetVtable)) &&
+        facetVtable != 0, "classic locale facet has no vtable");
+    Require(memory->TryRead(facet + 0x10, reinterpret_cast<uint8_t*>(&ctypeTable), sizeof(ctypeTable)) &&
+        ctypeTable != 0, "ctype facet has no widen table");
+    uint16_t wide = 0;
+    Require(memory->TryRead(ctypeTable + ('A' * 2), reinterpret_cast<uint8_t*>(&wide), sizeof(wide)) &&
+        wide == 'A', "ctype widen table is not the identity mapping");
+
+    uint64_t increfAddress = 0, decrefAddress = 0;
+    Require(memory->TryRead(vtable, reinterpret_cast<uint8_t*>(&increfAddress), sizeof(increfAddress)) &&
+            memory->TryRead(vtable + 8, reinterpret_cast<uint8_t*>(&decrefAddress), sizeof(decrefAddress)),
+            "classic locale vtable slots are unreadable");
+    const uint64_t codeBase = HLE::HleDataSymbols::kBaseAddress +
+        HLE::HleDataSymbols::kDataRegionSize;
+    Require(increfAddress == codeBase + HLE::HleDataSymbols::kGuestIncrefCodeOffset &&
+            decrefAddress == codeBase + HLE::HleDataSymbols::kGuestDecrefCodeOffset,
+            "classic locale vtable did not point at the guest incref/decref code");
+    uint8_t increfBytes[6] = {};
+    uint8_t decrefBytes[12] = {};
+    Require(memory->TryRead(increfAddress, increfBytes, sizeof(increfBytes)) &&
+            increfBytes[0] == 0x48 && increfBytes[1] == 0x83 && increfBytes[2] == 0x47 &&
+            increfBytes[3] == 0x08 && increfBytes[4] == 0x01 && increfBytes[5] == 0xC3,
+            "guest incref stub bytes are not the modelled refcount increment");
+    Require(memory->TryRead(decrefAddress, decrefBytes, sizeof(decrefBytes)) &&
+            decrefBytes[0] == 0x48 && decrefBytes[1] == 0x83 && decrefBytes[2] == 0x6F &&
+            decrefBytes[3] == 0x08 && decrefBytes[4] == 0x01 && decrefBytes[11] == 0xC3,
+            "guest decref stub bytes are not the modelled refcount decrement");
+
+#ifdef _WIN32
+    constexpr uint64_t kReturnToHost = 0x7FFDC0000000ULL;
+    constexpr uint64_t stackBase = 0x00007F1000000000ULL;
+    memory->Map(stackBase, 0x1000, 0, nullptr, 0,
+        Core::Loader::ProgramHeaderFlags::Read | Core::Loader::ProgramHeaderFlags::Write);
+    Require(memory->TryWrite(stackBase + 0x800,
+        reinterpret_cast<const uint8_t*>(&kReturnToHost), sizeof(kReturnToHost)),
+        "could not seed the locale stub return address");
+    const auto runStub = [&](uint64_t entry, uint64_t& rax) {
+        HLE::CpuContext context(*memory, HLE::Generation::Gen5);
+        context.rip = entry;
+        context.SetReg(HLE::CpuRegister::Rsp, stackBase + 0x800);
+        context.SetReg(HLE::CpuRegister::Rdi, impl);
+        Core::Cpu::Recompiler::RecompilerBackend backend;
+        Core::Cpu::CpuExecutionOptions options;
+        options.instructionBudget = 64;
+        HLE::OrbisGen2Result result{};
+        Require(backend.TryExecute(context, entry, HLE::Generation::Gen5, {}, {}, options, result),
+                "locale vtable stub failed: " + backend.LastError());
+        Require(result == HLE::OrbisGen2Result::ORBIS_GEN2_OK,
+                "locale vtable stub did not return to the host");
+        rax = context.GetReg(HLE::CpuRegister::Rax);
+    };
+    uint64_t refcount = 0;
+    Require(memory->TryRead(impl + 8, reinterpret_cast<uint8_t*>(&refcount), sizeof(refcount)) &&
+            refcount == 1, "classic locale _Impl did not start with one reference");
+    uint64_t rax = 0;
+    runStub(increfAddress, rax);
+    Require(memory->TryRead(impl + 8, reinterpret_cast<uint8_t*>(&refcount), sizeof(refcount)) &&
+            refcount == 2, "guest incref stub did not raise the _Impl reference count");
+    runStub(decrefAddress, rax);
+    Require(memory->TryRead(impl + 8, reinterpret_cast<uint8_t*>(&refcount), sizeof(refcount)) &&
+            refcount == 1 && rax == 0, "guest decref stub did not lower the reference count");
+    runStub(decrefAddress, rax);
+    Require(memory->TryRead(impl + 8, reinterpret_cast<uint8_t*>(&refcount), sizeof(refcount)) &&
+            refcount == 0 && rax == 1, "guest decref stub did not report the final release");
+#endif
+
+    constexpr uint64_t fsBase = 0x200000;
+    const auto flags = Core::Loader::ProgramHeaderFlags::Read | Core::Loader::ProgramHeaderFlags::Write;
+    memory->Map(fsBase, 0x1000, 0, nullptr, 0, flags);
+    Require(HLE::HleDataSymbols::SeedThreadTcb(*memory, fsBase), "per-thread TCB guard seed failed");
+    uint64_t tcbGuard = 0;
+    Require(memory->TryRead(fsBase + 0x28, reinterpret_cast<uint8_t*>(&tcbGuard), sizeof(tcbGuard)) &&
+        tcbGuard == HLE::HleDataSymbols::kGuardValue, "fs:0x28 guard was not seeded");
+    constexpr uint64_t secondFsBase = 0x201000;
+    memory->Map(secondFsBase, 0x1000, 0, nullptr, 0, flags);
+    Require(HLE::HleDataSymbols::SeedThreadTcb(*memory, secondFsBase),
+        "second thread TCB guard seed failed");
+    uint64_t secondTcbGuard = 0;
+    Require(memory->TryRead(secondFsBase + 0x28, reinterpret_cast<uint8_t*>(&secondTcbGuard),
+                sizeof(secondTcbGuard)) &&
+        secondTcbGuard == HLE::HleDataSymbols::kGuardValue,
+        "second thread fs:0x28 guard was not seeded");
+
+    uint64_t first = 0, second = 0;
+    Require(symbols.EnsureDataObject("test-object", 24, first), "zero-filled object allocation failed");
+    Require(symbols.EnsureDataObject("test-object", 24, second) && second == first,
+        "repeated object import was not stable");
+    uint8_t zero = 1;
+    Require(memory->TryRead(first, &zero, 1) && zero == 0, "new data object was not zero-filled");
+
+    // Lifetime: shutdown must drop every address, and a fresh process load must
+    // seed a new page instead of reusing the old objects.
+    symbols.Shutdown();
+    uint64_t stale = 0;
+    Require(!symbols.TryGetAddress(HLE::HleDataSymbols::kStackGuardNid, stale),
+        "shutdown left a stale data-symbol address");
+    memory.reset();
+    auto freshMemory = std::make_shared<Core::Memory::NativeVirtualMemory>();
+    HLE::HleDataSymbols fresh;
+    Require(fresh.Initialize(*freshMemory, "eboot.bin", error),
+        "reinitializing the data page failed: " + error);
+    uint64_t freshGuard = 0, freshObject = 0;
+    Require(fresh.TryGetAddress(HLE::HleDataSymbols::kStackGuardNid, freshGuard) &&
+        freshGuard == HLE::HleDataSymbols::kBaseAddress,
+        "reinitialized data page did not seed the guard at the base");
+    Require(fresh.EnsureDataObject("test-object", 24, freshObject) &&
+        freshObject >= HLE::HleDataSymbols::kBaseAddress + 0xA00,
+        "reinitialized data page did not allocate a fresh object");
+}
+
+void TestLibcInternalServices() {
+    auto memory = std::make_shared<Core::Memory::NativeVirtualMemory>();
+    HLE::HleDataSymbols symbols;
+    std::string error;
+    Require(symbols.Initialize(*memory, "eboot.bin", error),
+        "libc-internal test data page init failed: " + error);
+    HLE::HleDataSymbols::SetActive(&symbols);
+    HLE::ModuleManager manager;
+    Libs::LibcInternal::LibcInternalExports::RegisterExports(manager);
+    Libs::Kernel::RuntimeCompat::Register(manager);
+    Libs::Kernel::KernelExports::RegisterExports(manager);
+
+    HLE::CpuContext context(*memory, HLE::Generation::Gen5);
+    const auto invoke = [&](const char* nid) {
+        HLE::ExportedFunction function;
+        Require(manager.TryGetExport(nid, HLE::Generation::Gen5, function),
+            std::string("missing export ") + nid);
+        const auto result = HLE::InvokeHleHandler(function, context);
+        Require(!result.threw, std::string("export threw: ") + nid);
+        return result.guestRax;
+    };
+    const auto read16 = [&](uint64_t address) {
+        int16_t value = 0;
+        Require(memory->TryRead(address, reinterpret_cast<uint8_t*>(&value), sizeof(value)),
+            "ctype table entry unreadable");
+        return value;
+    };
+
+    const uint64_t ctype = invoke(HLE::HleDataSymbols::kGetPctypeNid);
+    const uint64_t tolowerTable = invoke(HLE::HleDataSymbols::kGetPtoLowerNid);
+    const uint64_t toupperTable = invoke(HLE::HleDataSymbols::kGetPtoUpperNid);
+    const uint64_t tableBase = HLE::HleDataSymbols::kBaseAddress;
+    Require(ctype >= tableBase && ctype < tableBase + HLE::HleDataSymbols::kDataRegionSize &&
+            tolowerTable >= tableBase && tolowerTable < tableBase + HLE::HleDataSymbols::kDataRegionSize &&
+            toupperTable >= tableBase && toupperTable < tableBase + HLE::HleDataSymbols::kDataRegionSize,
+            "ctype accessors did not return guest-resident table addresses");
+    Require(read16(ctype - 2) == 0, "ctype EOF entry is not zero");
+    Require(read16(tolowerTable - 2) == -1 && read16(toupperTable - 2) == -1,
+        "case-table EOF entries are not -1");
+    Require(read16(tolowerTable + ('A' * 2)) == 'a' &&
+            read16(toupperTable + ('a' * 2)) == 'A',
+        "case tables do not map ASCII letters");
+    Require((read16(ctype + ('A' * 2)) & 0x002) != 0 &&
+            (read16(ctype + ('a' * 2)) & 0x010) != 0 &&
+            (read16(ctype + ('0' * 2)) & 0x020) != 0 &&
+            (read16(ctype + (' ' * 2)) & 0x004) != 0,
+        "ctype flags are not the verified C-locale masks");
+    Require(read16(tolowerTable + (0xFF * 2)) == 0xFF,
+        "case table changed a non-letter byte");
+
+    // Cross-check the table against every byte, not only the sampled ones.
+    for (int byte = 0; byte < 256; ++byte) {
+        const int16_t lower = read16(tolowerTable + static_cast<uint64_t>(byte) * 2);
+        const int16_t upper = read16(toupperTable + static_cast<uint64_t>(byte) * 2);
+        const int16_t expectedLower = (byte >= 'A' && byte <= 'Z') ? byte + 32 : byte;
+        const int16_t expectedUpper = (byte >= 'a' && byte <= 'z') ? byte - 32 : byte;
+        Require(lower == expectedLower && upper == expectedUpper,
+            "case table mismatch at byte " + std::to_string(byte));
+    }
+
+    // C11 condition variable over the guest handle table.
+    constexpr uint64_t scratch = 0x22000000;
+    const auto flags = Core::Loader::ProgramHeaderFlags::Read |
+        Core::Loader::ProgramHeaderFlags::Write;
+    memory->Map(scratch, 0x1000, 0, nullptr, 0, flags);
+    const uint64_t mutexSlot = scratch + 0x100;
+    const uint64_t condSlot = scratch + 0x108;
+    context.SetReg(HLE::CpuRegister::Rdi, mutexSlot);
+    context.SetReg(HLE::CpuRegister::Rsi, 0);
+    Require(invoke("YaHc3GS7y7g") == 0, "_Mtx_init failed");
+    context.SetReg(HLE::CpuRegister::Rdi, condSlot);
+    Require(invoke("SreZybSRWpU") == 0, "_Cnd_init failed");
+    std::atomic_bool waiterStarted{false};
+    std::atomic<int> waiterResult{1};
+    std::thread waiter([&] {
+        HLE::CpuContext waiterContext(*memory, HLE::Generation::Gen5);
+        HLE::ExportedFunction lockExport;
+        HLE::ExportedFunction waitExport;
+        HLE::ExportedFunction unlockExport;
+        if (!manager.TryGetExport("iS4aWbUonl0", HLE::Generation::Gen5, lockExport) ||
+            !manager.TryGetExport("vEaqE-7IZYc", HLE::Generation::Gen5, waitExport) ||
+            !manager.TryGetExport("gTuXQwP9rrs", HLE::Generation::Gen5, unlockExport)) {
+            return;
+        }
+        waiterContext.SetReg(HLE::CpuRegister::Rdi, mutexSlot);
+        (void)HLE::InvokeHleHandler(lockExport, waiterContext);
+        waiterContext.SetReg(HLE::CpuRegister::Rdi, condSlot);
+        waiterContext.SetReg(HLE::CpuRegister::Rsi, mutexSlot);
+        waiterStarted.store(true, std::memory_order_release);
+        const auto result = HLE::InvokeHleHandler(waitExport, waiterContext);
+        waiterResult.store(result.threw ? 2 : static_cast<int>(result.guestRax),
+            std::memory_order_release);
+        waiterContext.SetReg(HLE::CpuRegister::Rdi, mutexSlot);
+        (void)HLE::InvokeHleHandler(unlockExport, waiterContext);
+    });
+    while (!waiterStarted.load(std::memory_order_acquire)) std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    context.SetReg(HLE::CpuRegister::Rdi, condSlot);
+    Require(invoke("0uuqgRz9qfo") == 0, "_Cnd_signal failed");
+    waiter.join();
+    Require(waiterResult.load(std::memory_order_acquire) == 0,
+        "_Cnd_wait did not return success after the signal");
+    context.SetReg(HLE::CpuRegister::Rdi, condSlot);
+    Require(invoke("7yMFgcS8EPA") == 0, "_Cnd_destroy failed");
+    context.SetReg(HLE::CpuRegister::Rdi, mutexSlot);
+    Require(invoke("5Lf51jvohTQ") == 0, "_Mtx_destroy failed");
+
+    context.guestThreadId = 0x1234;
+    Require(invoke("np6xXcXEnXE") == 0x1234, "_Thrd_id did not return the guest identity");
+    context.guestThreadId = 0;
+
+    const char string[] = "hello world";
+    const char reject[] = " wo";
+    const uint64_t stringAddress = scratch + 0x200;
+    const uint64_t rejectAddress = scratch + 0x300;
+    Require(memory->TryWrite(stringAddress, reinterpret_cast<const uint8_t*>(string), sizeof(string)),
+        "strcspn input unreadable");
+    Require(memory->TryWrite(rejectAddress, reinterpret_cast<const uint8_t*>(reject), sizeof(reject)),
+        "strcspn reject set unreadable");
+    context.SetReg(HLE::CpuRegister::Rdi, stringAddress);
+    context.SetReg(HLE::CpuRegister::Rsi, rejectAddress);
+    // sprintf reads the SysV varargs registers and writes a checked guest
+    // buffer. The format covers the startup/logging conversions.
+    const char format[] = "%s %d %x";
+    const char argument[] = "abc";
+    const uint64_t formatAddress = scratch + 0x500;
+    const uint64_t argumentAddress = scratch + 0x540;
+    const uint64_t outputAddress = scratch + 0x580;
+    Require(memory->TryWrite(formatAddress, reinterpret_cast<const uint8_t*>(format),
+                sizeof(format)) &&
+            memory->TryWrite(argumentAddress, reinterpret_cast<const uint8_t*>(argument),
+                sizeof(argument)),
+        "sprintf inputs were not writable");
+    context.SetReg(HLE::CpuRegister::Rdi, outputAddress);
+    context.SetReg(HLE::CpuRegister::Rsi, formatAddress);
+    context.SetReg(HLE::CpuRegister::Rdx, argumentAddress);
+    context.SetReg(HLE::CpuRegister::Rcx, 42);
+    context.SetReg(HLE::CpuRegister::R8, 0x123);
+    const uint64_t formattedLength = invoke("tcVi5SivF7Q");
+    std::string formatted;
+    Require(formattedLength == 10, "sprintf returned the wrong length");
+    for (uint64_t index = 0; index < formattedLength; ++index) {
+        uint8_t byte = 0;
+        Require(memory->TryRead(outputAddress + index, &byte, 1),
+            "sprintf output was not readable");
+        formatted.push_back(static_cast<char>(byte));
+    }
+    Require(formatted == "abc 42 123", "sprintf output was '" + formatted + "'");
+
+    // vsprintf_s reads a guest SysV va_list and enforces the destination size.
+    const uint64_t vaListAddress = scratch + 0x600;
+    const uint64_t registerSaveArea = scratch + 0x680;
+    const uint64_t overflowArea = scratch + 0x700;
+    const uint64_t vaOutputAddress = scratch + 0x780;
+    const uint64_t vaFormatAddress = scratch + 0x7C0;
+    const char vaFormat[] = "%s %d %x";
+    Require(memory->TryWrite(vaFormatAddress, reinterpret_cast<const uint8_t*>(vaFormat),
+                sizeof(vaFormat)),
+        "vsprintf_s format was not writable");
+    uint32_t gpOffset = 24;
+    uint32_t fpOffset = 48;
+    const uint64_t vaWords[] = {
+        0, 0, 0, argumentAddress, 42, 0x123,
+    };
+    Require(memory->TryWrite(registerSaveArea, reinterpret_cast<const uint8_t*>(vaWords),
+                sizeof(vaWords)),
+        "vsprintf_s register save area was not writable");
+    uint8_t tag[24]{};
+    std::memcpy(tag + 0, &gpOffset, sizeof(gpOffset));
+    std::memcpy(tag + 4, &fpOffset, sizeof(fpOffset));
+    std::memcpy(tag + 8, &overflowArea, sizeof(overflowArea));
+    std::memcpy(tag + 16, &registerSaveArea, sizeof(registerSaveArea));
+    Require(memory->TryWrite(vaListAddress, tag, sizeof(tag)),
+        "vsprintf_s va_list tag was not writable");
+    context.SetReg(HLE::CpuRegister::Rdi, vaOutputAddress);
+    context.SetReg(HLE::CpuRegister::Rsi, 64);
+    context.SetReg(HLE::CpuRegister::Rdx, vaFormatAddress);
+    context.SetReg(HLE::CpuRegister::Rcx, vaListAddress);
+    const uint64_t vaLength = invoke("+qitMEbkSWk");
+    std::string vaFormatted;
+    for (uint64_t index = 0; index < vaLength; ++index) {
+        uint8_t byte = 0;
+        Require(memory->TryRead(vaOutputAddress + index, &byte, 1),
+            "vsprintf_s output was not readable");
+        vaFormatted.push_back(static_cast<char>(byte));
+    }
+    Require(vaLength == 10 && vaFormatted == "abc 42 123",
+        "vsprintf_s output was '" + vaFormatted + "'");
+    context.SetReg(HLE::CpuRegister::Rsi, 5);
+    const int32_t truncated = static_cast<int32_t>(invoke("+qitMEbkSWk"));
+    uint8_t truncatedFirst = 1;
+    Require(truncated == -1 && memory->TryRead(vaOutputAddress, &truncatedFirst, 1) &&
+            truncatedFirst == 0,
+        "vsprintf_s did not reject an undersized destination");
+
+    // libc++ guard protocol: acquire marks the word pending (0x100), release
+    // marks it complete (1), and a second acquire reports completion. Writing
+    // complete during construction makes the guest skip the constructor.
+    const uint64_t guardAddress = scratch + 0x800;
+    const uint64_t guardZero = 0;
+    Require(memory->TryWrite(guardAddress, reinterpret_cast<const uint8_t*>(&guardZero), 8),
+        "guard word was not writable");
+    context.SetReg(HLE::CpuRegister::Rdi, guardAddress);
+    Require(invoke("3GPpjQdAMTw") == 1, "guard acquire did not claim a fresh guard");
+    uint64_t guardValue = 0;
+    Require(memory->TryRead(guardAddress, reinterpret_cast<uint8_t*>(&guardValue), 8) &&
+            guardValue == 0x100, "guard acquire did not write the pending state");
+    Require(invoke("9rAeANT2tyE") == 0, "guard release failed");
+    Require(memory->TryRead(guardAddress, reinterpret_cast<uint8_t*>(&guardValue), 8) &&
+            guardValue == 1, "guard release did not write the complete state");
+    Require(invoke("3GPpjQdAMTw") == 0, "guard reacquire did not report completion");
+    // A pending word owned by this thread is re-entrant and must not report
+    // completion for a constructor that has not run yet.
+    Require(memory->TryWrite(guardAddress, reinterpret_cast<const uint8_t*>(&guardZero), 8),
+        "guard word was not resettable");
+    Require(invoke("3GPpjQdAMTw") == 1, "guard acquire did not claim the reset guard");
+    Require(invoke("3GPpjQdAMTw") == 0, "same-thread pending guard was not re-entrant");
+    Require(memory->TryRead(guardAddress, reinterpret_cast<uint8_t*>(&guardValue), 8) &&
+            guardValue == 0x100, "pending guard was reported complete");
+    Require(invoke("9rAeANT2tyE") == 0, "pending guard release failed");
+    // Abort must clear both the guard word and its owner atomically, so the
+    // next acquire can claim a fresh construction.
+    Require(memory->TryWrite(guardAddress, reinterpret_cast<const uint8_t*>(&guardZero), 8),
+        "guard word was not resettable for abort");
+    Require(invoke("3GPpjQdAMTw") == 1, "guard acquire did not claim before abort");
+    Require(invoke("2emaaluWzUw") == 0, "guard abort failed");
+    Require(memory->TryRead(guardAddress, reinterpret_cast<uint8_t*>(&guardValue), 8) &&
+            guardValue == 0, "guard abort did not clear the state");
+    Require(invoke("3GPpjQdAMTw") == 1, "guard reacquire after abort did not claim");
+    Require(invoke("9rAeANT2tyE") == 0, "guard release after abort failed");
+
+    context.SetReg(HLE::CpuRegister::Rdi, stringAddress);
+    context.SetReg(HLE::CpuRegister::Rsi, rejectAddress);
+    const uint64_t strcspnLength = invoke("q0F6yS-rCms");
+    // 'o' at index 4 is in the reject set, so the prefix is "hell".
+    Require(strcspnLength == 4, "strcspn returned " + std::to_string(strcspnLength) +
+        " instead of 4");
+
+    // Direct memory: allocate a real pool offset and map it at a guest address.
+    const uint64_t physicalSlot = scratch + 0x400;
+    const uint64_t mappedSlot = scratch + 0x408;
+    const uint64_t zeroValue = 0;
+    Require(memory->TryWrite(physicalSlot, reinterpret_cast<const uint8_t*>(&zeroValue), 8),
+        "direct-memory output slot unreadable");
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    context.SetReg(HLE::CpuRegister::Rsi, 16ull * 1024ull * 1024ull);
+    context.SetReg(HLE::CpuRegister::Rdx, 0x8000);
+    context.SetReg(HLE::CpuRegister::Rcx, 0x4000);
+    context.SetReg(HLE::CpuRegister::R8, 3); // pool memory type
+    context.SetReg(HLE::CpuRegister::R9, physicalSlot);
+    Require(invoke("rTXw65xmLIA") == 0, "sceKernelAllocateDirectMemory failed");
+    int64_t physical = -1;
+    Require(memory->TryRead(physicalSlot, reinterpret_cast<uint8_t*>(&physical), sizeof(physical)) &&
+            physical >= 0, "direct-memory allocation returned an invalid pool offset");
+    const uint64_t zeroAddress = 0;
+    Require(memory->TryWrite(mappedSlot, reinterpret_cast<const uint8_t*>(&zeroAddress), 8),
+        "direct-memory mapped slot unreadable");
+    context.SetReg(HLE::CpuRegister::Rdi, mappedSlot);
+    context.SetReg(HLE::CpuRegister::Rsi, 0x8000);
+    context.SetReg(HLE::CpuRegister::Rdx, 3);
+    context.SetReg(HLE::CpuRegister::Rcx, 0);
+    context.SetReg(HLE::CpuRegister::R8, physical);
+    context.SetReg(HLE::CpuRegister::R9, 0x4000);
+    context.SetReg(HLE::CpuRegister::Rsp, scratch + 0xF00);
+    Require(memory->TryWrite(scratch + 0xF08, reinterpret_cast<const uint8_t*>(&zeroValue), 8),
+        "direct-memory name slot unreadable");
+    Require(invoke("NcaWUxfMNIQ") == 0, "sceKernelMapNamedDirectMemory failed");
+    uint64_t mappedAddress = 0;
+    Require(memory->TryRead(mappedSlot, reinterpret_cast<uint8_t*>(&mappedAddress), sizeof(mappedAddress)) &&
+            mappedAddress != 0, "direct memory was not mapped into guest space");
+    const uint8_t marker = 0x5A;
+    Require(memory->TryWrite(mappedAddress, &marker, 1), "direct-memory mapping is not writable");
+    uint8_t readBack = 0;
+    Require(memory->TryRead(mappedAddress, &readBack, 1) && readBack == marker,
+        "direct-memory mapping did not retain its data");
+
+    // sceKernelVirtualQuery returns the complete Gen5 72-byte descriptor for
+    // the containing range. A direct view reports its pool offset, protection
+    // and committed state; an address outside every range returns ACCESS_DENIED.
+    const uint64_t queryInfo = scratch + 0x480;
+    context.SetReg(HLE::CpuRegister::Rdi, mappedAddress);
+    context.SetReg(HLE::CpuRegister::Rsi, 0);
+    context.SetReg(HLE::CpuRegister::Rdx, queryInfo);
+    context.SetReg(HLE::CpuRegister::Rcx, 72);
+    Require(invoke("rVjRvHJ0X6c") == 0, "sceKernelVirtualQuery failed");
+    uint64_t queryStart = 0, queryEnd = 0, queryOffset = 0;
+    int32_t queryProtection = 0, queryType = -1;
+    uint8_t queryState = 0;
+    Require(memory->TryRead(queryInfo + 0, reinterpret_cast<uint8_t*>(&queryStart), 8) &&
+            memory->TryRead(queryInfo + 8, reinterpret_cast<uint8_t*>(&queryEnd), 8) &&
+            memory->TryRead(queryInfo + 16, reinterpret_cast<uint8_t*>(&queryOffset), 8) &&
+            memory->TryRead(queryInfo + 24, reinterpret_cast<uint8_t*>(&queryProtection), 4) &&
+            memory->TryRead(queryInfo + 28, reinterpret_cast<uint8_t*>(&queryType), 4) &&
+            memory->TryRead(queryInfo + 32, &queryState, 1),
+        "sceKernelVirtualQuery descriptor was not readable");
+    Require(queryStart == mappedAddress && queryEnd == mappedAddress + 0x8000,
+        "sceKernelVirtualQuery returned the wrong range");
+    Require(queryOffset == static_cast<uint64_t>(physical),
+        "sceKernelVirtualQuery lost the direct-memory offset");
+    Require(queryProtection == 3, "sceKernelVirtualQuery returned the wrong protection");
+    Require(queryType == 3,
+        "named direct map did not inherit the allocation memory type");
+    Require((queryState & 0x12) == 0x12,
+        "sceKernelVirtualQuery did not report a committed direct view");
+    context.SetReg(HLE::CpuRegister::Rcx, 40);
+    Require(invoke("rVjRvHJ0X6c") == 0x80020016ull,
+        "sceKernelVirtualQuery accepted an undersized descriptor");
+    context.SetReg(HLE::CpuRegister::Rdi, 0x600000000000ull);
+    context.SetReg(HLE::CpuRegister::Rcx, 72);
+    Require(invoke("rVjRvHJ0X6c") == 0x8002000Dull,
+        "sceKernelVirtualQuery accepted an unbacked address");
+
+    // A reservation has no host pages: it reports protection 0, no direct or
+    // committed state, and the full reserved extent.
+    const uint64_t reserveAddress = 0x700000000000ull;
+    Require(memory->TryWrite(physicalSlot, reinterpret_cast<const uint8_t*>(&reserveAddress), 8),
+        "reserve slot was not writable");
+    context.SetReg(HLE::CpuRegister::Rdi, physicalSlot);
+    context.SetReg(HLE::CpuRegister::Rsi, 0x4000);
+    context.SetReg(HLE::CpuRegister::Rdx, 0x10);
+    context.SetReg(HLE::CpuRegister::Rcx, 0x4000);
+    Require(invoke("7oxv3PPCumo") == 0, "sceKernelReserveVirtualRange failed in the query test");
+    context.SetReg(HLE::CpuRegister::Rdi, reserveAddress);
+    context.SetReg(HLE::CpuRegister::Rsi, 0);
+    context.SetReg(HLE::CpuRegister::Rdx, queryInfo);
+    context.SetReg(HLE::CpuRegister::Rcx, 72);
+    Require(invoke("rVjRvHJ0X6c") == 0, "sceKernelVirtualQuery rejected a reservation");
+    Require(memory->TryRead(queryInfo + 0, reinterpret_cast<uint8_t*>(&queryStart), 8) &&
+            memory->TryRead(queryInfo + 8, reinterpret_cast<uint8_t*>(&queryEnd), 8) &&
+            memory->TryRead(queryInfo + 24, reinterpret_cast<uint8_t*>(&queryProtection), 4) &&
+            memory->TryRead(queryInfo + 32, &queryState, 1),
+        "reservation descriptor was not readable");
+    Require(queryStart == reserveAddress && queryEnd == reserveAddress + 0x4000 &&
+            queryProtection == 0 && (queryState & 0x10) == 0,
+        "reservation descriptor did not report uncommitted protection 0");
+
+    // A fixed map without NO_OVERWRITE replaces the overlap, as MAP_FIXED
+    // does. With NO_OVERWRITE (0x80) the same map must fail instead of
+    // silently replacing a live view.
+    const uint64_t fixedSlot = scratch + 0x410;
+    const uint64_t existingGuestAddress = mappedAddress;
+    Require(memory->TryWrite(fixedSlot, reinterpret_cast<const uint8_t*>(&existingGuestAddress), 8),
+        "fixed-map slot was not writable");
+    context.SetReg(HLE::CpuRegister::Rdi, fixedSlot);
+    context.SetReg(HLE::CpuRegister::Rsi, 0x8000);
+    context.SetReg(HLE::CpuRegister::Rdx, 3);
+    context.SetReg(HLE::CpuRegister::Rcx, 0x10);
+    context.SetReg(HLE::CpuRegister::R8, physical);
+    context.SetReg(HLE::CpuRegister::R9, 0);
+    Require(invoke("L-Q3LEjIbgA") == 0,
+        "fixed direct map did not replace an overlapping view");
+    Require(memory->TryRead(mappedAddress, &readBack, 1) && readBack == marker,
+        "replacement fixed map lost the backing contents");
+    context.SetReg(HLE::CpuRegister::Rcx, 0x90);
+    Require(invoke("L-Q3LEjIbgA") != 0,
+        "fixed NO_OVERWRITE map replaced a live view");
+
+    // sceKernelMapDirectMemory2 has a distinct seven-argument ABI; the
+    // alignment comes from the stack, not R9.
+    const uint64_t map2Address = 0x600000000000ull;
+    const uint64_t map2Alignment = 0x4000;
+    Require(memory->TryWrite(fixedSlot, reinterpret_cast<const uint8_t*>(&map2Address), 8),
+        "MapDirectMemory2 address slot was not writable");
+    Require(memory->TryWrite(scratch + 0xF08,
+        reinterpret_cast<const uint8_t*>(&map2Alignment), 8),
+        "MapDirectMemory2 alignment slot was not writable");
+    context.SetReg(HLE::CpuRegister::Rdi, fixedSlot);
+    context.SetReg(HLE::CpuRegister::Rsi, 0x4000);
+    context.SetReg(HLE::CpuRegister::Rdx, 5); // pool memory type
+    context.SetReg(HLE::CpuRegister::Rcx, 3);
+    context.SetReg(HLE::CpuRegister::R8, 0x10);
+    context.SetReg(HLE::CpuRegister::R9, physical);
+    context.SetReg(HLE::CpuRegister::Rsp, scratch + 0xF00);
+    const uint64_t map2Result = invoke("BQQniolj9tQ");
+    Require(map2Result == 0, "sceKernelMapDirectMemory2 failed with " +
+        std::to_string(map2Result));
+    Require(memory->TryWrite(map2Address, &marker, 1),
+        "MapDirectMemory2 mapping was not writable");
+    Require(memory->TryRead(map2Address, &readBack, 1) && readBack == marker,
+        "MapDirectMemory2 mapping did not retain its data");
+    context.SetReg(HLE::CpuRegister::Rdi, map2Address);
+    context.SetReg(HLE::CpuRegister::Rsi, 0);
+    context.SetReg(HLE::CpuRegister::Rdx, queryInfo);
+    context.SetReg(HLE::CpuRegister::Rcx, 72);
+    Require(invoke("rVjRvHJ0X6c") == 0, "VirtualQuery rejected the Map2 view");
+    Require(memory->TryRead(queryInfo + 28, reinterpret_cast<uint8_t*>(&queryType), 4) &&
+            queryType == 5, "MapDirectMemory2 lost its pool memory type");
+
+    context.SetReg(HLE::CpuRegister::Rdi, physical);
+    context.SetReg(HLE::CpuRegister::Rsi, 0x8000);
+    Require(invoke("hwVSPCmp5tM") == 0, "checked direct-memory release failed");
+    Require(memory->TryRead(mappedAddress, &readBack, 1) && readBack == marker,
+        "direct-memory release unmapped a live named view");
+    Require(memory->TryRead(map2Address, &readBack, 1) && readBack == marker,
+        "direct-memory release unmapped a live Map2 view");
+    context.SetReg(HLE::CpuRegister::Rdi, mappedAddress);
+    context.SetReg(HLE::CpuRegister::Rsi, 0);
+    context.SetReg(HLE::CpuRegister::Rdx, queryInfo);
+    context.SetReg(HLE::CpuRegister::Rcx, 72);
+    Require(invoke("rVjRvHJ0X6c") == 0,
+        "sceKernelVirtualQuery failed after direct-memory release");
+    Require(memory->TryRead(queryInfo + 16, reinterpret_cast<uint8_t*>(&queryOffset), 8) &&
+            memory->TryRead(queryInfo + 32, &queryState, 1),
+        "released-view descriptor was not readable");
+    Require(queryOffset == 0 && (queryState & 0x12) == 0x10,
+        "released direct view still reported live direct tracking");
+    context.SetReg(HLE::CpuRegister::Rdi, physical);
+    context.SetReg(HLE::CpuRegister::Rsi, 0x8000);
+    Require(invoke("hwVSPCmp5tM") != 0,
+        "checked direct-memory release accepted an already released allocation");
+
+    symbols.Shutdown();
+    HLE::HleDataSymbols::SetActive(nullptr);
+}
+
+void TestKernelCompatAdditions() {
+    auto memory = std::make_shared<Core::Memory::NativeVirtualMemory>();
+    HLE::ModuleManager manager;
+    Libs::Kernel::RuntimeCompat::Register(manager);
+    HLE::CpuContext context(*memory, HLE::Generation::Gen5);
+    const auto invoke = [&](const char* nid) {
+        HLE::ExportedFunction function;
+        Require(manager.TryGetExport(nid, HLE::Generation::Gen5, function),
+            std::string("missing export ") + nid);
+        const auto result = HLE::InvokeHleHandler(function, context);
+        Require(!result.threw, std::string("export threw: ") + nid);
+        return result.guestRax;
+    };
+    constexpr uint64_t scratch = 0x23000000;
+    constexpr uint64_t fsScratch = 0x24000000;
+    const auto flags = Core::Loader::ProgramHeaderFlags::Read |
+        Core::Loader::ProgramHeaderFlags::Write;
+    memory->Map(scratch, 0x4000, 0, nullptr, 0, flags);
+    memory->Map(fsScratch, 0x4000, 0, nullptr, 0, flags);
+
+    // __error returns the TLS errno slot at fsBase + 0x40.
+    context.fsBase = fsScratch;
+    Require(invoke("9BcDykPmo1I") == fsScratch + 0x40,
+        "__error did not return fsBase + 0x40");
+    context.fsBase = 0;
+
+    // sincosf: x in XMM0, results through checked guest pointers.
+    const uint64_t sinfAddress = scratch + 0x100;
+    const uint64_t cosfAddress = scratch + 0x104;
+    const float xf = 0.5f;
+    uint32_t xfBits = 0;
+    std::memcpy(&xfBits, &xf, sizeof(xfBits));
+    context.SetXmmRegister(0, xfBits, 0);
+    context.SetReg(HLE::CpuRegister::Rdi, sinfAddress);
+    context.SetReg(HLE::CpuRegister::Rsi, cosfAddress);
+    Require(invoke("pztV4AF18iI") == 0, "sincosf failed");
+    float sinfValue = 0.0f, cosfValue = 0.0f;
+    Require(memory->TryRead(sinfAddress, reinterpret_cast<uint8_t*>(&sinfValue), sizeof(sinfValue)) &&
+            memory->TryRead(cosfAddress, reinterpret_cast<uint8_t*>(&cosfValue), sizeof(cosfValue)),
+        "sincosf outputs were not readable");
+    const float expectedSinf = std::sin(0.5f);
+    const float expectedCosf = std::cos(0.5f);
+    Require(std::memcmp(&sinfValue, &expectedSinf, sizeof(float)) == 0 &&
+            std::memcmp(&cosfValue, &expectedCosf, sizeof(float)) == 0,
+        "sincosf outputs do not match sinf/cosf");
+    // A null cosine pointer is allowed and must not fault.
+    const uint64_t sinfOnlyAddress = scratch + 0x108;
+    context.SetReg(HLE::CpuRegister::Rdi, sinfOnlyAddress);
+    context.SetReg(HLE::CpuRegister::Rsi, 0);
+    Require(invoke("pztV4AF18iI") == 0, "sincosf rejected a null cosine pointer");
+    float sinfOnly = 0.0f;
+    Require(memory->TryRead(sinfOnlyAddress, reinterpret_cast<uint8_t*>(&sinfOnly), sizeof(sinfOnly)) &&
+            std::memcmp(&sinfOnly, &expectedSinf, sizeof(float)) == 0,
+        "sincosf with a null cosine pointer wrote the wrong sine");
+
+    // sincos uses the low 64 bits of XMM0 and writes doubles.
+    const uint64_t sinAddress = scratch + 0x110;
+    const uint64_t cosAddress = scratch + 0x118;
+    const double xd = 0.75;
+    uint64_t xdBits = 0;
+    std::memcpy(&xdBits, &xd, sizeof(xdBits));
+    context.SetXmmRegister(0, xdBits, 0);
+    context.SetReg(HLE::CpuRegister::Rdi, sinAddress);
+    context.SetReg(HLE::CpuRegister::Rsi, cosAddress);
+    Require(invoke("jMB7EFyu30Y") == 0, "sincos failed");
+    double sinValue = 0.0, cosValue = 0.0;
+    Require(memory->TryRead(sinAddress, reinterpret_cast<uint8_t*>(&sinValue), sizeof(sinValue)) &&
+            memory->TryRead(cosAddress, reinterpret_cast<uint8_t*>(&cosValue), sizeof(cosValue)),
+        "sincos outputs were not readable");
+    const double expectedSin = std::sin(0.75);
+    const double expectedCos = std::cos(0.75);
+    Require(std::memcmp(&sinValue, &expectedSin, sizeof(double)) == 0 &&
+            std::memcmp(&cosValue, &expectedCos, sizeof(double)) == 0,
+        "sincos outputs do not match sin/cos");
+
+    // wcscpy copies 16-bit units and the terminator; a null source yields an
+    // empty destination instead of a fault.
+    const uint64_t wideSource = scratch + 0x200;
+    const uint64_t wideDestination = scratch + 0x240;
+    const uint16_t wideInput[] = {u'P', u'S', u'5', 0};
+    Require(memory->TryWrite(wideSource, reinterpret_cast<const uint8_t*>(wideInput), sizeof(wideInput)),
+        "wcscpy source was not writable");
+    const uint16_t poison[] = {0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF};
+    Require(memory->TryWrite(wideDestination, reinterpret_cast<const uint8_t*>(poison), sizeof(poison)),
+        "wcscpy destination was not writable");
+    context.SetReg(HLE::CpuRegister::Rdi, wideDestination);
+    context.SetReg(HLE::CpuRegister::Rsi, wideSource);
+    Require(invoke("FM5NPnLqBc8") == wideDestination, "wcscpy did not return the destination");
+    uint16_t wideOutput[4]{};
+    Require(memory->TryRead(wideDestination, reinterpret_cast<uint8_t*>(wideOutput), sizeof(wideOutput)) &&
+            wideOutput[0] == u'P' && wideOutput[1] == u'S' && wideOutput[2] == u'5' && wideOutput[3] == 0,
+        "wcscpy copied the wrong wide units");
+    const uint64_t nullDestination = scratch + 0x280;
+    Require(memory->TryWrite(nullDestination, reinterpret_cast<const uint8_t*>(poison), sizeof(poison)),
+        "wcscpy null-source destination was not writable");
+    context.SetReg(HLE::CpuRegister::Rdi, nullDestination);
+    context.SetReg(HLE::CpuRegister::Rsi, 0);
+    Require(invoke("FM5NPnLqBc8") == nullDestination, "wcscpy null source failed");
+    uint16_t nullOutput[2]{};
+    Require(memory->TryRead(nullDestination, reinterpret_cast<uint8_t*>(nullOutput), sizeof(nullOutput)) &&
+            nullOutput[0] == 0 && nullOutput[1] == 0,
+        "wcscpy null source did not write only a terminator");
+
+    // sceKernelSetVirtualRangeName validates the name and target range.
+    const uint64_t nameAddress = scratch + 0x300;
+    const char rangeName[] = "pool";
+    Require(memory->TryWrite(nameAddress, reinterpret_cast<const uint8_t*>(rangeName), sizeof(rangeName)),
+        "range name was not writable");
+    context.SetReg(HLE::CpuRegister::Rdi, scratch + 0x1000);
+    context.SetReg(HLE::CpuRegister::Rsi, 0x100);
+    context.SetReg(HLE::CpuRegister::Rdx, nameAddress);
+    Require(invoke("DGMG3JshrZU") == 0, "sceKernelSetVirtualRangeName rejected a mapped range");
+    context.SetReg(HLE::CpuRegister::Rsi, 0);
+    Require(invoke("DGMG3JshrZU") == 0, "sceKernelSetVirtualRangeName rejected a zero length");
+}
+
+void TestAbiAndGuestMemory() {
+    TestMemory memory;
+    const std::array<uint8_t, 1> initial{0};
+    memory.Map(TestMemory::kBase, 0x1000, 0, initial.data(), initial.size(),
+        Core::Loader::ProgramHeaderFlags::Read | Core::Loader::ProgramHeaderFlags::Write);
+    HLE::CpuContext context(memory, HLE::Generation::Gen5);
+    context.SetReg(HLE::CpuRegister::Rdi, 0x1234);
+    context.SetReg(HLE::CpuRegister::Rsi, 0x1008);
+    context.SetReg(HLE::CpuRegister::Rdx, 0xAABBCCDD);
+    context.SetReg(HLE::CpuRegister::Rcx, 0x11223344);
+    context.SetReg(HLE::CpuRegister::R8, 0x55667788);
+    context.SetReg(HLE::CpuRegister::R9, 0x99AABBCC);
+    context.SetXmmRegister(0, 0x3FF0000000000000ULL, 0x1122334455667788ULL);
+    context.mxcsr = 0x1F80;
+
+    HLE::ExportedFunction wideReturn{
+        "abiNid", "abiExport", "libTest", HLE::Generation::Gen5,
+        [](HLE::CpuContext& guest) {
+            Require(guest[HLE::CpuRegister::Rdi] == 0x1234, "RDI guest argument was lost");
+            Require(guest[HLE::CpuRegister::Rsi] == 0x1008, "RSI guest argument was lost");
+            Require(guest[HLE::CpuRegister::Rdx] == 0xAABBCCDD, "RDX guest argument was lost");
+            Require(guest[HLE::CpuRegister::Rcx] == 0x11223344, "RCX guest argument was lost");
+            Require(guest[HLE::CpuRegister::R8] == 0x55667788, "R8 guest argument was lost");
+            Require(guest[HLE::CpuRegister::R9] == 0x99AABBCC, "R9 guest argument was lost");
+            uint64_t low = 0, high = 0;
+            guest.GetXmmRegister(0, low, high);
+            Require(low == 0x3FF0000000000000ULL && high == 0x1122334455667788ULL,
+                "floating point argument state was lost");
+            Require(guest.TryWriteUInt64(0x1008, 0xDEADBEEFCAFEBABEULL), "valid guest pointer write failed");
+            guest.SetReg(HLE::CpuRegister::Rax, 0xFEDCBA9876543210ULL);
+            return -1;
+        }};
+    auto invocation = HLE::InvokeHleHandler(wideReturn, context);
+    Require(!invocation.threw, "handler unexpectedly threw");
+    Require(invocation.guestRax == 0xFEDCBA9876543210ULL, "explicit 64-bit RAX was overwritten");
+    uint64_t stored = 0;
+    Require(context.TryReadUInt64(0x1008, stored) && stored == 0xDEADBEEFCAFEBABEULL,
+        "guest pointer write did not reach guest memory");
+    Require(!context.TryWriteUInt64(0x90000000, 1), "invalid guest pointer write succeeded");
+
+    HLE::ExportedFunction fallback{
+        "fallback", "fallback", "libTest", HLE::Generation::Gen5,
+        [](HLE::CpuContext&) { return -7; }};
+    invocation = HLE::InvokeHleHandler(fallback, context);
+    Require(invocation.guestRax == static_cast<uint64_t>(static_cast<int64_t>(-7)),
+        "legacy handler return fallback was not sign-extended");
+
+    HLE::ExportedFunction throwing{
+        "throwing", "throwing", "libTest", HLE::Generation::Gen5,
+        [](HLE::CpuContext&) -> int { throw std::runtime_error("synthetic failure"); }};
+    invocation = HLE::InvokeHleHandler(throwing, context);
+    Require(invocation.threw, "handler exception was not contained");
+    Require(static_cast<int32_t>(invocation.guestRax) ==
+        static_cast<int32_t>(HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_IMPLEMENTED),
+        "handler exception did not return explicit unsupported error");
+}
+
+void TestVideoOutRegistry() {
+    HLE::ModuleManager manager;
+    Libs::VideoOut::VideoOutExports::RegisterExports(manager);
+    const std::array<const char*, 9> nids{
+        "Up36PTk687E", "uquVH4-Du78", "CBiu4mCE1DA", "w3BY+tAEiQY",
+        "rKBUtgRrtbk", "N5KDtkIjjJ4", "U46NwOiJpys", "SbU3dwp80lQ",
+        "6kPnj51T62Y"};
+    for (const char* nid : nids) {
+        HLE::ExportedFunction function;
+        Require(manager.TryGetExport(nid, HLE::Generation::Gen5, function),
+            std::string("VideoOut NID was not registered: ") + nid);
+        Require(function.libraryName == "libSceVideoOut",
+            std::string("wrong library for VideoOut NID ") + nid);
+        Require(static_cast<bool>(function.handler),
+            std::string("VideoOut NID has no handler: ") + nid);
+    }
+    Require(manager.Count() == nids.size(), "unexpected VideoOut export count");
+    HLE::ExportedFunction gen4;
+    Require(!manager.TryGetExport("Up36PTk687E", HLE::Generation::Gen4, gen4),
+        "VideoOut must not advertise Gen4 with Gen5-only status layouts");
+}
+
+#ifdef _WIN32
+namespace {
+constexpr int32_t kVideoOutInvalidValue = static_cast<int32_t>(0x80290001);
+constexpr int32_t kVideoOutInvalidAddress = static_cast<int32_t>(0x80290002);
+constexpr int32_t kVideoOutBusy = static_cast<int32_t>(0x80290009);
+constexpr int32_t kVideoOutSlotOccupied = static_cast<int32_t>(0x80290010);
+constexpr int32_t kVideoOutInvalidIndex = static_cast<int32_t>(0x8029000A);
+constexpr int32_t kVideoOutInvalidHandle = static_cast<int32_t>(0x8029000B);
+constexpr int32_t kVideoOutMemoryFault = static_cast<int32_t>(0x80020101);
+
+void WriteLe32(uint8_t* dest, uint32_t value) { std::memcpy(dest, &value, 4); }
+void WriteLe64(uint8_t* dest, uint64_t value) { std::memcpy(dest, &value, 8); }
+
+void SetVideoOutArgs(HLE::CpuContext& ctx, uint64_t rdi, uint64_t rsi = 0,
+                     uint64_t rdx = 0, uint64_t rcx = 0, uint64_t r8 = 0) {
+    ctx.SetReg(HLE::CpuRegister::Rdi, rdi);
+    ctx.SetReg(HLE::CpuRegister::Rsi, rsi);
+    ctx.SetReg(HLE::CpuRegister::Rdx, rdx);
+    ctx.SetReg(HLE::CpuRegister::Rcx, rcx);
+    ctx.SetReg(HLE::CpuRegister::R8, r8);
+}
+
+void FillVideoOutAttribute(uint8_t* attribute, uint32_t pixelFormat,
+                           uint32_t tiling, uint32_t width, uint32_t height,
+                           uint32_t pitch) {
+    std::memset(attribute, 0, 0x20);
+    WriteLe32(attribute + 0x00, pixelFormat);
+    WriteLe32(attribute + 0x04, tiling);
+    WriteLe32(attribute + 0x0C, width);
+    WriteLe32(attribute + 0x10, height);
+    WriteLe32(attribute + 0x14, pitch);
+}
+
+// sceVideoOutRegisterBuffers2 attribute: tiling/width/height plus the 64-bit
+// pixel format at +0x20 and option at +0x18. There is no pitch field.
+void FillVideoOutAttribute2(uint8_t* attribute, uint64_t pixelFormat,
+                            uint32_t tiling, uint32_t width, uint32_t height) {
+    std::memset(attribute, 0, 0x28);
+    WriteLe32(attribute + 0x04, tiling);
+    WriteLe32(attribute + 0x0C, width);
+    WriteLe32(attribute + 0x10, height);
+    WriteLe64(attribute + 0x20, pixelFormat);
+}
+} // namespace
+
+void TestVideoOutHandlers() {
+    using namespace Layra::Libs::VideoOut;
+    constexpr uint64_t kFramebuffer = 0x140000000ULL;
+    constexpr uint64_t kStructs = 0x141000000ULL;
+    const auto flags = Core::Loader::ProgramHeaderFlags::Read |
+        Core::Loader::ProgramHeaderFlags::Write;
+    auto memory = std::make_shared<Core::Memory::NativeVirtualMemory>();
+    memory->Map(kFramebuffer, 0x1000, 0, nullptr, 0, flags);
+    memory->Map(kStructs, 0x2000, 0, nullptr, 0, flags);
+    HLE::CpuContext ctx(*memory, HLE::Generation::Gen5);
+    VideoOutService::Instance().Reset();
+
+    const uint64_t attributeAddress = kStructs + 0x100;
+    const uint64_t addressesAddress = kStructs + 0x200;
+    const uint64_t resolutionAddress = kStructs + 0x300;
+    const uint64_t statusAddress = kStructs + 0x400;
+
+    // 4x2 BGRA frame with an 8-pixel row pitch, so row copies must honour stride.
+    std::array<uint8_t, 0x20> attribute{};
+    FillVideoOutAttribute(attribute.data(), 0x80000000u, 0, 4, 2, 8);
+    Require(memory->TryWrite(attributeAddress, attribute.data(), attribute.size()),
+        "could not stage the buffer attribute");
+    const std::array<uint64_t, 1> addresses{kFramebuffer};
+    Require(memory->TryWrite(addressesAddress,
+        reinterpret_cast<const uint8_t*>(addresses.data()), sizeof(uint64_t)),
+        "could not stage the buffer address array");
+    for (uint32_t row = 0; row < 2; ++row) {
+        for (uint32_t column = 0; column < 4; ++column) {
+            const uint8_t pixel[4] = {
+                static_cast<uint8_t>(1 + row * 4 + column),
+                static_cast<uint8_t>(2 + row * 4 + column),
+                static_cast<uint8_t>(3 + row * 4 + column),
+                static_cast<uint8_t>(4 + row * 4 + column)};
+            Require(memory->TryWrite(kFramebuffer + row * 8 * 4 + column * 4, pixel, 4),
+                "could not stage guest framebuffer pixels");
+        }
+    }
+
+    SetVideoOutArgs(ctx, 7);
+    Require(VideoOutExports::VideoOutOpen(ctx) == kVideoOutInvalidValue,
+        "Open accepted an invalid user id");
+    SetVideoOutArgs(ctx, 0, 1);
+    Require(VideoOutExports::VideoOutOpen(ctx) == kVideoOutInvalidValue,
+        "Open accepted a non-main bus type");
+    SetVideoOutArgs(ctx, 0);
+    const int handle = VideoOutExports::VideoOutOpen(ctx);
+    Require(handle > 0, "Open did not return a usable handle");
+
+    SetVideoOutArgs(ctx, static_cast<uint64_t>(handle), 3);
+    Require(VideoOutExports::VideoOutSetFlipRate(ctx) == kVideoOutInvalidValue,
+        "SetFlipRate accepted an out-of-range rate");
+    SetVideoOutArgs(ctx, 999, 0);
+    Require(VideoOutExports::VideoOutSetFlipRate(ctx) == kVideoOutInvalidHandle,
+        "SetFlipRate accepted an unknown handle");
+
+    SetVideoOutArgs(ctx, static_cast<uint64_t>(handle), 0, addressesAddress, 1, attributeAddress);
+    Require(VideoOutExports::VideoOutRegisterBuffers(ctx) == 0,
+        "RegisterBuffers rejected a valid attribute or did not return group 0");
+
+    // The same slots are now owned by group 0; a second registration must be
+    // reported as busy instead of silently replacing them.
+    SetVideoOutArgs(ctx, static_cast<uint64_t>(handle), 0, addressesAddress, 1, attributeAddress);
+    Require(VideoOutExports::VideoOutRegisterBuffers(ctx) == kVideoOutSlotOccupied,
+        "RegisterBuffers overwrote an occupied buffer slot");
+
+    // A second registration at unused slots is auto-assigned the next group.
+    SetVideoOutArgs(ctx, static_cast<uint64_t>(handle), 4, addressesAddress, 1, attributeAddress);
+    Require(VideoOutExports::VideoOutRegisterBuffers(ctx) == 0,
+        "RegisterBuffers failed to auto-select a free group");
+
+    std::array<uint8_t, 0x20> badAttribute{};
+    FillVideoOutAttribute(badAttribute.data(), 0x12345678u, 0, 4, 2, 4);
+    Require(memory->TryWrite(attributeAddress, badAttribute.data(), badAttribute.size()),
+        "could not stage the invalid attribute");
+    SetVideoOutArgs(ctx, static_cast<uint64_t>(handle), 8, addressesAddress, 1, attributeAddress);
+    Require(VideoOutExports::VideoOutRegisterBuffers(ctx) == kVideoOutInvalidValue,
+        "RegisterBuffers accepted an unknown pixel format");
+
+    FillVideoOutAttribute(badAttribute.data(), 0x80000000u, 0, 4, 2, 4);
+    Require(memory->TryWrite(attributeAddress, badAttribute.data(), badAttribute.size()),
+        "could not restage a valid attribute");
+    const std::array<uint64_t, 1> unmapped{kFramebuffer + 0x40000000ULL};
+    Require(memory->TryWrite(addressesAddress,
+        reinterpret_cast<const uint8_t*>(unmapped.data()), sizeof(uint64_t)),
+        "could not stage an unmapped buffer address");
+    SetVideoOutArgs(ctx, static_cast<uint64_t>(handle), 8, addressesAddress, 1, attributeAddress);
+    Require(VideoOutExports::VideoOutRegisterBuffers(ctx) == kVideoOutMemoryFault,
+        "RegisterBuffers accepted an unmapped framebuffer");
+
+    // sceVideoOutRegisterBuffers2: 64-bit attribute, 16-byte entries and stack
+    // category/option, registered into an explicit group.
+    const uint64_t attribute2Address = kStructs + 0x500;
+    const uint64_t entries2Address = kStructs + 0x600;
+    const uint64_t stackAddress = kStructs + 0x800;
+    std::array<uint8_t, 0x28> attribute2{};
+    FillVideoOutAttribute2(attribute2.data(), 0x8000000000000000ULL, 0, 4, 2);
+    Require(memory->TryWrite(attribute2Address, attribute2.data(), attribute2.size()),
+        "could not stage the Buffers2 attribute");
+    std::array<uint8_t, 0x20> entry2{};
+    WriteLe64(entry2.data(), kFramebuffer);
+    WriteLe64(entry2.data() + 0x08, 0);
+    WriteLe64(entry2.data() + 0x10, kFramebuffer + 0x100);
+    WriteLe64(entry2.data() + 0x18, 0);
+    Require(memory->TryWrite(entries2Address, entry2.data(), entry2.size()),
+        "could not stage the Buffers2 entry array");
+    std::array<uint8_t, 0x18> stackArgs{};
+    Require(memory->TryWrite(stackAddress, stackArgs.data(), stackArgs.size()),
+        "could not stage the Buffers2 stack arguments");
+    ctx.SetReg(HLE::CpuRegister::Rsp, stackAddress);
+    SetVideoOutArgs(ctx, static_cast<uint64_t>(handle), 2, 8, entries2Address, 2);
+    ctx.SetReg(HLE::CpuRegister::R9, attribute2Address);
+    Require(VideoOutExports::VideoOutRegisterBuffers2(ctx) == 0,
+        "RegisterBuffers2 did not return success for a free group");
+    SetVideoOutArgs(ctx, static_cast<uint64_t>(handle), 2, 0, addressesAddress, 1);
+    ctx.SetReg(HLE::CpuRegister::R9, attribute2Address);
+    const int32_t reRegister2 = VideoOutExports::VideoOutRegisterBuffers2(ctx);
+    Require(reRegister2 == kVideoOutInvalidIndex,
+        "RegisterBuffers2 overwrote an occupied set (got " +
+        std::to_string(reRegister2) + ")");
+
+    // The option that matters is the 64-bit attribute's at +0x18; only 0 and 8
+    // are valid. A nonzero stack option is tolerated (measured titles pass it).
+    WriteLe64(attribute2.data() + 0x18, 3);
+    Require(memory->TryWrite(attribute2Address, attribute2.data(), attribute2.size()),
+        "could not stage the unsupported attribute option");
+    SetVideoOutArgs(ctx, static_cast<uint64_t>(handle), 3, 12, entries2Address, 1);
+    ctx.SetReg(HLE::CpuRegister::R9, attribute2Address);
+    Require(VideoOutExports::VideoOutRegisterBuffers2(ctx) == kVideoOutInvalidValue,
+        "RegisterBuffers2 accepted an unsupported attribute option");
+
+    WriteLe64(attribute2.data() + 0x18, 8);
+    Require(memory->TryWrite(attribute2Address, attribute2.data(), attribute2.size()),
+        "could not stage option 8");
+    std::array<uint8_t, 8> stackOption{};
+    WriteLe64(stackOption.data(), 7);
+    Require(memory->TryWrite(stackAddress + 0x10, stackOption.data(), stackOption.size()),
+        "could not stage the nonzero stack option");
+    Require(VideoOutExports::VideoOutRegisterBuffers2(ctx) == 0,
+        "RegisterBuffers2 rejected a title's nonzero stack option");
+    WriteLe64(stackOption.data(), 0);
+    Require(memory->TryWrite(stackAddress + 0x10, stackOption.data(), stackOption.size()),
+        "could not restore the stack option");
+    WriteLe64(attribute2.data() + 0x18, 0);
+    Require(memory->TryWrite(attribute2Address, attribute2.data(), attribute2.size()),
+        "could not restore the attribute option");
+    SetVideoOutArgs(ctx, static_cast<uint64_t>(handle), 3);
+    Require(VideoOutExports::VideoOutUnregisterBuffers(ctx) == 0,
+        "could not release the option-test group");
+
+    SetVideoOutArgs(ctx, static_cast<uint64_t>(handle), resolutionAddress);
+    Require(VideoOutExports::VideoOutGetResolutionStatus(ctx) == 0,
+        "GetResolutionStatus failed for a live port");
+    std::array<uint8_t, 0x30> resolution{};
+    Require(memory->TryRead(resolutionAddress, resolution.data(), resolution.size()),
+        "could not read the resolution status");
+    int32_t resolutionClass = 0;
+    uint64_t refreshCode = 0;
+    std::memcpy(&resolutionClass, resolution.data(), 4);
+    std::memcpy(&refreshCode, resolution.data() + 0x08, 8);
+    Require(resolutionClass == 1 && refreshCode == 3,
+        "resolution status did not report 1080p at the 59.94 Hz code");
+    SetVideoOutArgs(ctx, 999, resolutionAddress);
+    Require(VideoOutExports::VideoOutGetResolutionStatus(ctx) == kVideoOutInvalidHandle,
+        "GetResolutionStatus accepted an unknown handle");
+    SetVideoOutArgs(ctx, static_cast<uint64_t>(handle), 0);
+    Require(VideoOutExports::VideoOutGetResolutionStatus(ctx) == kVideoOutInvalidAddress,
+        "GetResolutionStatus accepted a null destination");
+    SetVideoOutArgs(ctx, static_cast<uint64_t>(handle), 0x1);
+    Require(VideoOutExports::VideoOutGetResolutionStatus(ctx) == kVideoOutInvalidAddress,
+        "GetResolutionStatus reported the wrong error for an unwritable destination");
+
+    std::array<uint8_t, 0x80> status{};
+    uint64_t flipCount = 0;
+    int64_t flipArg = 0;
+    int32_t currentBuffer = -1;
+    SetVideoOutArgs(ctx, static_cast<uint64_t>(handle), statusAddress);
+    Require(VideoOutExports::VideoOutGetFlipStatus(ctx) == 0,
+        "GetFlipStatus failed before the first flip");
+    Require(memory->TryRead(statusAddress, status.data(), status.size()),
+        "could not read the initial flip status");
+    std::memcpy(&flipCount, status.data(), 8);
+    std::memcpy(&flipArg, status.data() + 0x18, 8);
+    std::memcpy(&currentBuffer, status.data() + 0x38, 4);
+    Require(flipCount == 0 && flipArg == -1 && currentBuffer == -1,
+        "a fresh port did not report zero flips, arg -1 and no current buffer");
+
+    SetVideoOutArgs(ctx, static_cast<uint64_t>(handle), 1);
+    Require(VideoOutExports::VideoOutSubmitFlip(ctx) == kVideoOutInvalidIndex,
+        "SubmitFlip accepted an unregistered buffer index");
+    SetVideoOutArgs(ctx, static_cast<uint64_t>(handle), static_cast<uint64_t>(-2), 0, 0);
+    Require(VideoOutExports::VideoOutSubmitFlip(ctx) == kVideoOutInvalidIndex,
+        "SubmitFlip accepted a buffer index below -1");
+    SetVideoOutArgs(ctx, static_cast<uint64_t>(handle), 16, 0, 0);
+    Require(VideoOutExports::VideoOutSubmitFlip(ctx) == kVideoOutInvalidIndex,
+        "SubmitFlip accepted a buffer index above 15");
+    SetVideoOutArgs(ctx, static_cast<uint64_t>(handle), 0, 0, 0x1234);
+    Require(VideoOutExports::VideoOutSubmitFlip(ctx) == 0,
+        "SubmitFlip rejected a registered buffer");
+
+    const auto frame = VideoOutService::Instance().LatestFrame();
+    Require(frame && frame->width == 4 && frame->height == 2 && frame->sourceIsBgra,
+        "the presented frame has the wrong geometry or format");
+    Require(frame->pixels.size() == 32 && frame->pixels[0] == 1 && frame->pixels[1] == 2 &&
+            frame->pixels[2] == 3 && frame->pixels[3] == 4,
+        "the first presented pixel does not match guest memory");
+    Require(frame->pixels[16] == 5 && frame->pixels[19] == 8,
+        "the second row was not gathered with the guest pitch (stride)");
+    Require(frame->flipCount == 1 && frame->flipArg == 0x1234,
+        "the frame snapshot did not record the flip counter and argument");
+
+    SetVideoOutArgs(ctx, static_cast<uint64_t>(handle), statusAddress);
+    Require(VideoOutExports::VideoOutGetFlipStatus(ctx) == 0,
+        "GetFlipStatus failed for a live port");
+    Require(memory->TryRead(statusAddress, status.data(), status.size()),
+        "could not read the flip status");
+    std::memcpy(&flipCount, status.data(), 8);
+    std::memcpy(&flipArg, status.data() + 0x18, 8);
+    std::memcpy(&currentBuffer, status.data() + 0x38, 4);
+    Require(flipCount == 1 && flipArg == 0x1234 && currentBuffer == 0,
+        "flip status fields did not match the submitted frame");
+    SetVideoOutArgs(ctx, static_cast<uint64_t>(handle), 0);
+    Require(VideoOutExports::VideoOutUnregisterBuffers(ctx) == kVideoOutBusy,
+        "UnregisterBuffers released the set holding the on-screen buffer");
+    SetVideoOutArgs(ctx, 999, statusAddress);
+    Require(VideoOutExports::VideoOutGetFlipStatus(ctx) == kVideoOutInvalidHandle,
+        "GetFlipStatus accepted an unknown handle");
+    SetVideoOutArgs(ctx, static_cast<uint64_t>(handle), 0);
+    Require(VideoOutExports::VideoOutGetFlipStatus(ctx) == kVideoOutInvalidAddress,
+        "GetFlipStatus accepted a null destination");
+
+    // A -1 buffer index is a buffer-less flip: it advances the flip counter and
+    // argument without publishing a new frame, and any flip mode is accepted.
+    SetVideoOutArgs(ctx, static_cast<uint64_t>(handle), static_cast<uint64_t>(-1), 7, 0x777);
+    Require(VideoOutExports::VideoOutSubmitFlip(ctx) == 0,
+        "SubmitFlip rejected a buffer-less (-1) flip or a valid flip mode");
+    SetVideoOutArgs(ctx, static_cast<uint64_t>(handle), statusAddress);
+    Require(VideoOutExports::VideoOutGetFlipStatus(ctx) == 0,
+        "GetFlipStatus failed after a buffer-less flip");
+    Require(memory->TryRead(statusAddress, status.data(), status.size()),
+        "could not re-read the flip status");
+    std::memcpy(&flipCount, status.data(), 8);
+    std::memcpy(&flipArg, status.data() + 0x18, 8);
+    std::memcpy(&currentBuffer, status.data() + 0x38, 4);
+    Require(flipCount == 2 && flipArg == 0x777 && currentBuffer == -1,
+        "a buffer-less flip did not update the flip status correctly");
+    Require(VideoOutService::Instance().LatestFrame()->flipCount == 1,
+        "a buffer-less flip replaced the presented frame");
+
+    SetVideoOutArgs(ctx, static_cast<uint64_t>(handle));
+    Require(VideoOutExports::VideoOutUnregisterBuffers(ctx) == 0,
+        "UnregisterBuffers failed for the first group");
+    SetVideoOutArgs(ctx, static_cast<uint64_t>(handle));
+    Require(VideoOutExports::VideoOutUnregisterBuffers(ctx) == kVideoOutInvalidValue,
+        "UnregisterBuffers accepted an already released group");
+
+    // Slot 9 lives in the Buffers2 set; its address is the second 16-byte entry.
+    SetVideoOutArgs(ctx, static_cast<uint64_t>(handle), 9, 0, 0x9);
+    Require(VideoOutExports::VideoOutSubmitFlip(ctx) == 0,
+        "SubmitFlip rejected the second Buffers2 entry (16-byte stride)");
+    Require(VideoOutService::Instance().LatestFrame()->flipCount == 3,
+        "the Buffers2 frame snapshot has the wrong flip count");
+    SetVideoOutArgs(ctx, static_cast<uint64_t>(handle), static_cast<uint64_t>(-1), 0, 0xA);
+    Require(VideoOutExports::VideoOutSubmitFlip(ctx) == 0,
+        "could not clear the on-screen buffer before unregistering its set");
+    SetVideoOutArgs(ctx, static_cast<uint64_t>(handle), 2);
+    Require(VideoOutExports::VideoOutUnregisterBuffers(ctx) == 0,
+        "UnregisterBuffers failed for the Buffers2 group");
+    SetVideoOutArgs(ctx, static_cast<uint64_t>(handle), 8);
+    Require(VideoOutExports::VideoOutSubmitFlip(ctx) == kVideoOutInvalidIndex,
+        "SubmitFlip still accepted a slot from an unregistered group");
+    SetVideoOutArgs(ctx, static_cast<uint64_t>(handle), 3);
+    Require(VideoOutExports::VideoOutUnregisterBuffers(ctx) == kVideoOutInvalidValue,
+        "UnregisterBuffers accepted a never-registered group");
+    SetVideoOutArgs(ctx, static_cast<uint64_t>(handle), 0, 0, 0);
+    Require(VideoOutExports::VideoOutSubmitFlip(ctx) == kVideoOutInvalidIndex,
+        "SubmitFlip still accepted a buffer after unregistration");
+
+    // The RGBA format path must mark the snapshot as RGBA (ABGR texture) so the
+    // frontend does not swap red and blue.
+    Require(memory->TryWrite(addressesAddress,
+        reinterpret_cast<const uint8_t*>(addresses.data()), sizeof(uint64_t)),
+        "could not restage the buffer address array");
+    FillVideoOutAttribute(badAttribute.data(), 0x80002200u, 0, 4, 2, 8);
+    Require(memory->TryWrite(attributeAddress, badAttribute.data(), badAttribute.size()),
+        "could not stage the RGBA attribute");
+    SetVideoOutArgs(ctx, static_cast<uint64_t>(handle), 0, addressesAddress, 1, attributeAddress);
+    Require(VideoOutExports::VideoOutRegisterBuffers(ctx) == 0,
+        "RegisterBuffers rejected an RGBA buffer");
+    SetVideoOutArgs(ctx, static_cast<uint64_t>(handle), 0, 0, 0x55);
+    Require(VideoOutExports::VideoOutSubmitFlip(ctx) == 0,
+        "SubmitFlip rejected a registered RGBA buffer");
+    Require(VideoOutService::Instance().LatestFrame()->sourceIsBgra == false,
+        "an RGBA buffer was reported as BGRA");
+
+    SetVideoOutArgs(ctx, static_cast<uint64_t>(handle));
+    Require(VideoOutExports::VideoOutClose(ctx) == 0, "Close failed");
+    SetVideoOutArgs(ctx, static_cast<uint64_t>(handle), 0);
+    Require(VideoOutExports::VideoOutSetFlipRate(ctx) == kVideoOutInvalidHandle,
+        "SetFlipRate accepted a closed handle");
+
+    // Port count is capped at the reference's four open ports.
+    for (int i = 0; i < 4; ++i) {
+        SetVideoOutArgs(ctx, 0);
+        Require(VideoOutExports::VideoOutOpen(ctx) > 0, "Open failed below the port cap");
+    }
+    SetVideoOutArgs(ctx, 0);
+    Require(VideoOutExports::VideoOutOpen(ctx) == kVideoOutBusy,
+        "Open ignored the port cap");
+
+    VideoOutService::Instance().Reset();
+}
+
+void TestVideoOutGuestFrame() {
+    using namespace Layra::Libs::VideoOut;
+    constexpr uint64_t kCode = 0x160000000ULL;
+    constexpr uint64_t kData = 0x161000000ULL;
+    constexpr uint64_t kFrameBuffer = 0x162000000ULL;
+    constexpr uint64_t kImports = 0x163000000ULL;
+    const auto rw = Core::Loader::ProgramHeaderFlags::Read |
+        Core::Loader::ProgramHeaderFlags::Write;
+    const auto rwx = rw | Core::Loader::ProgramHeaderFlags::Execute;
+
+    auto memory = std::make_shared<Core::Memory::NativeVirtualMemory>();
+    memory->Map(kCode, 0x2000, 0, nullptr, 0, rwx);
+    memory->Map(kData, 0x1000, 0, nullptr, 0, rw);
+    memory->Map(kFrameBuffer, 0x1000, 0, nullptr, 0, rw);
+
+    const std::array<const char*, 5> nids{
+        "Up36PTk687E", "w3BY+tAEiQY", "U46NwOiJpys",
+        "SbU3dwp80lQ", "6kPnj51T62Y"};
+    std::array<uint64_t, 5> importAddresses{};
+    auto modules = std::make_shared<HLE::ModuleManager>();
+    Libs::VideoOut::VideoOutExports::RegisterExports(*modules);
+    modules->Freeze();
+    const std::array<uint8_t, 2> trap{0x0F, 0x0B};
+    for (size_t i = 0; i < nids.size(); ++i) {
+        importAddresses[i] = kImports + i * 0x1000;
+        memory->Map(importAddresses[i], 0x1000, 0, nullptr, 0, rwx);
+        Require(memory->TryWrite(importAddresses[i], trap.data(), trap.size()),
+            "could not install an import trap");
+    }
+
+    const uint64_t handleSlot = kData + 0x000;
+    const uint64_t statusSlot = kData + 0x100;
+    const uint64_t attributeSlot = kData + 0x200;
+    const uint64_t addressesSlot = kData + 0x300;
+    const uint64_t resolutionSlot = kData + 0x400;
+
+    std::array<uint8_t, 0x20> attribute{};
+    FillVideoOutAttribute(attribute.data(), 0x80000000u, 0, 4, 2, 4);
+    Require(memory->TryWrite(attributeSlot, attribute.data(), attribute.size()),
+        "could not stage the guest attribute");
+    const std::array<uint64_t, 1> addresses{kFrameBuffer};
+    Require(memory->TryWrite(addressesSlot,
+        reinterpret_cast<const uint8_t*>(addresses.data()), sizeof(uint64_t)),
+        "could not stage the guest address array");
+    for (uint32_t row = 0; row < 2; ++row) {
+        for (uint32_t column = 0; column < 4; ++column) {
+            const uint8_t pixel[4] = {
+                static_cast<uint8_t>(0x10 + row * 4 + column),
+                static_cast<uint8_t>(0x30 + row * 4 + column),
+                static_cast<uint8_t>(0x50 + row * 4 + column),
+                static_cast<uint8_t>(0x70 + row * 4 + column)};
+            Require(memory->TryWrite(kFrameBuffer + row * 4 * 4 + column * 4, pixel, 4),
+                "could not stage the guest framebuffer");
+        }
+    }
+
+    std::vector<uint8_t> code;
+    auto emit = [&](std::initializer_list<uint8_t> bytes) {
+        code.insert(code.end(), bytes.begin(), bytes.end());
+    };
+    auto emit32 = [&](uint32_t value) {
+        const auto* p = reinterpret_cast<const uint8_t*>(&value);
+        code.insert(code.end(), p, p + 4);
+    };
+    auto emit64 = [&](uint64_t value) {
+        const auto* p = reinterpret_cast<const uint8_t*>(&value);
+        code.insert(code.end(), p, p + 8);
+    };
+    auto movEdi = [&](uint32_t v) { emit({0xBF}); emit32(v); };
+    auto movEsi = [&](uint32_t v) { emit({0xBE}); emit32(v); };
+    auto movEdx = [&](uint32_t v) { emit({0xBA}); emit32(v); };
+    auto movEcx = [&](uint32_t v) { emit({0xB9}); emit32(v); };
+    auto movR8Abs = [&](uint64_t v) { emit({0x49, 0xB8}); emit64(v); };
+    auto movRaxAbs = [&](uint64_t v) { emit({0x48, 0xB8}); emit64(v); };
+    auto movRsiAbs = [&](uint64_t v) { emit({0x48, 0xBE}); emit64(v); };
+    auto movR11Abs = [&](uint64_t v) { emit({0x49, 0xBB}); emit64(v); };
+    auto alignedCallRax = [&]() {
+        emit({0x48, 0x83, 0xEC, 0x08, 0xFF, 0xD0, 0x48, 0x83, 0xC4, 0x08});
+    };
+
+    movEdi(0); movEsi(0); movEdx(0); movEcx(0);
+    movRaxAbs(importAddresses[0]);
+    alignedCallRax();
+    movR11Abs(handleSlot);
+    emit({0x49, 0x89, 0x03}); // mov [r11], rax
+
+    emit({0x41, 0x8B, 0x3B}); // mov edi, [r11]
+    movEsi(0);
+    emit({0x48, 0xBA}); emit64(addressesSlot);
+    movEcx(1);
+    movR8Abs(attributeSlot);
+    movRaxAbs(importAddresses[1]);
+    alignedCallRax();
+
+    emit({0x41, 0x8B, 0x3B});
+    movEsi(0); movEdx(0); movEcx(0x1234);
+    movRaxAbs(importAddresses[2]);
+    alignedCallRax();
+
+    emit({0x41, 0x8B, 0x3B});
+    movRsiAbs(statusSlot);
+    movRaxAbs(importAddresses[3]);
+    alignedCallRax();
+
+    emit({0x41, 0x8B, 0x3B});
+    movRsiAbs(resolutionSlot);
+    movRaxAbs(importAddresses[4]);
+    alignedCallRax();
+    emit({0xC3});
+
+    Require(memory->TryWrite(kCode, code.data(), code.size()),
+        "could not write the synthetic guest program");
+
+    VideoOutService::Instance().Reset();
+    // VideoOut handler contracts are exercised through the production
+    // recompiler so SIMD/HLE transitions are covered end to end.
+    Core::Cpu::CpuDispatcher dispatcher(memory, modules);
+    std::unordered_map<uint64_t, std::string> imports;
+    for (size_t i = 0; i < nids.size(); ++i) {
+        imports.emplace(importAddresses[i], nids[i]);
+    }
+    const auto result = dispatcher.DispatchFunction(kCode, HLE::Generation::Gen5, imports, {});
+    Require(result == HLE::OrbisGen2Result::ORBIS_GEN2_OK,
+        "synthetic VideoOut guest did not return cleanly: " + dispatcher.LastError());
+
+    uint64_t handle = 0;
+    Require(memory->TryRead(handleSlot, reinterpret_cast<uint8_t*>(&handle), sizeof(handle)) &&
+            handle != 0, "guest Open did not produce a handle");
+
+    const auto frame = VideoOutService::Instance().LatestFrame();
+    Require(frame && frame->width == 4 && frame->height == 2,
+        "guest SubmitFlip did not publish a frame");
+    Require(frame->pixels.size() == 32 &&
+            frame->pixels[0] == 0x10 && frame->pixels[1] == 0x30 &&
+            frame->pixels[2] == 0x50 && frame->pixels[3] == 0x70 &&
+            frame->pixels[16] == 0x14 && frame->pixels[31] == 0x77,
+        "guest framebuffer bytes did not survive registration, flip and capture");
+
+    std::array<uint8_t, 0x40> status{};
+    Require(memory->TryRead(statusSlot, status.data(), status.size()),
+        "guest did not receive flip status");
+    uint64_t flipCount = 0;
+    int64_t flipArg = 0;
+    std::memcpy(&flipCount, status.data(), 8);
+    std::memcpy(&flipArg, status.data() + 0x18, 8);
+    Require(flipCount == 1 && flipArg == 0x1234,
+        "guest-visible flip status did not match the submitted flip");
+
+    std::array<uint8_t, 0x30> resolution{};
+    Require(memory->TryRead(resolutionSlot, resolution.data(), resolution.size()),
+        "guest did not receive resolution status");
+    int32_t resolutionClass = 0;
+    std::memcpy(&resolutionClass, resolution.data(), 4);
+    Require(resolutionClass == 1, "guest resolution status was not 1080p class");
+
+    const auto diagnostics = VideoOutService::Instance().GetDiagnostics();
+    Require(diagnostics.flips >= 1, "VideoOut diagnostics did not record the flip");
+    VideoOutService::Instance().Reset();
+}
+
+void TestSyntheticGuestImport() {
+    constexpr uint64_t codeAddress = 0x10000000;
+    constexpr uint64_t importAddress = 0x11000000;
+    auto memory = std::make_shared<Core::Memory::NativeVirtualMemory>();
+
+    std::vector<uint8_t> code{0xBF, 0x34, 0x12, 0x00, 0x00, 0x48, 0xB8}; // mov edi,0x1234; movabs rax,1.0
+    const uint64_t oneBits = 0x3FF0000000000000ULL;
+    const auto appendU64 = [&code](uint64_t value) {
+        const auto* bytes = reinterpret_cast<const uint8_t*>(&value);
+        code.insert(code.end(), bytes, bytes + sizeof(value));
+    };
+    appendU64(oneBits);
+    code.insert(code.end(), {0x66, 0x48, 0x0F, 0x6E, 0xC0, 0x48, 0xB8}); // movq xmm0,rax; movabs rax,import
+    appendU64(importAddress);
+    code.insert(code.end(), {0x48, 0x83, 0xEC, 0x08, 0xFF, 0xD0,
+        0x48, 0x83, 0xC4, 0x08, 0x48, 0x89, 0x05}); // align, call import, restore, store RAX
+    constexpr uint64_t resultAddress = codeAddress + 0x800;
+    const int32_t resultDisplacement = static_cast<int32_t>(resultAddress -
+        (codeAddress + code.size() + sizeof(int32_t)));
+    const auto* displacementBytes = reinterpret_cast<const uint8_t*>(&resultDisplacement);
+    code.insert(code.end(), displacementBytes, displacementBytes + sizeof(resultDisplacement));
+    code.push_back(0xC3);
+    const std::array<uint8_t, 2> trap{0x0F, 0x0B};
+    const auto flags = Core::Loader::ProgramHeaderFlags::Read |
+        Core::Loader::ProgramHeaderFlags::Write | Core::Loader::ProgramHeaderFlags::Execute;
+    memory->Map(codeAddress, 0x1000, 0, code.data(), code.size(), flags);
+    memory->Map(importAddress, 0x1000, 0, trap.data(), trap.size(), flags);
+
+    auto modules = std::make_shared<HLE::ModuleManager>();
+    modules->RegisterExport({"syntheticNid", "syntheticImport", "libSynthetic", HLE::Generation::Gen5,
+        [](HLE::CpuContext& ctx) {
+            if (ctx[HLE::CpuRegister::Rdi] != 0x1234) return ctx.SetReturn(HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+            uint64_t low = 0, high = 0;
+            ctx.GetXmmRegister(0, low, high);
+            if (low != 0x3FF0000000000000ULL) return ctx.SetReturn(HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+            ctx.SetReg(HLE::CpuRegister::Rax, 0xFEDCBA9876543210ULL);
+            return 0;
+        }});
+    modules->Freeze();
+
+    // Production recompiler path: guest code is translated and the HLE import
+    // boundary runs through the same DLL-loaded stub resolution as the runtime.
+    Core::Cpu::CpuDispatcher dispatcher(memory, modules);
+    const auto result = dispatcher.DispatchFunction(codeAddress, HLE::Generation::Gen5,
+        {{importAddress, "syntheticNid"}}, {});
+    Require(result == HLE::OrbisGen2Result::ORBIS_GEN2_OK, "synthetic guest did not return to host cleanly");
+    uint64_t guestRax = 0;
+    Require(memory->TryRead(resultAddress, reinterpret_cast<uint8_t*>(&guestRax), sizeof(guestRax)) &&
+        guestRax == 0xFEDCBA9876543210ULL, "synthetic guest lost the HLE 64-bit return value: " +
+        std::to_string(guestRax));
+}
+
+uint64_t InvokeSync(HLE::ModuleManager& manager, const char* nid,
+                    HLE::CpuContext& context) {
+    HLE::ExportedFunction function;
+    Require(manager.TryGetExport(nid, HLE::Generation::Gen5, function),
+        std::string("missing kernel export ") + nid);
+    const auto result = HLE::InvokeHleHandler(function, context);
+    Require(!result.threw, std::string("kernel export threw: ") + result.error);
+    return result.guestRax;
+}
+
+void TestSyncWaitCancellation() {
+    auto memory = std::make_shared<TestMemory>();
+    memory->Map(TestMemory::kBase, 0x1000, 0, nullptr, 0, {});
+    HLE::ModuleManager manager;
+    Libs::Kernel::KernelExports::RegisterExports(manager);
+    auto token = std::make_shared<std::atomic_bool>(false);
+    HLE::CpuContext context(*memory, HLE::Generation::Gen5, token);
+    constexpr uint64_t mutexSlot = 0x1000;
+    constexpr uint64_t condSlot = 0x1008;
+    constexpr uint64_t condMutexSlot = 0x1010;
+    constexpr uint64_t semaSlot = 0x1018;
+    constexpr uint64_t flagSlot = 0x1020;
+    constexpr uint64_t bitsSlot = 0x1028;
+    const uint64_t canceled = static_cast<uint64_t>(static_cast<int64_t>(
+        HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_CANCELED));
+
+    // A contended mutex wait must observe cancellation instead of spinning forever.
+    context.SetReg(HLE::CpuRegister::Rdi, mutexSlot);
+    Require(InvokeSync(manager, "ttHNfU+qDBU", context) == 0, "mutex init failed");
+    context.SetReg(HLE::CpuRegister::Rdi, mutexSlot);
+    Require(InvokeSync(manager, "7H0iTOciTLo", context) == 0, "mutex lock failed");
+    uint64_t mutexResult = 0;
+    std::thread mutexWaiter([&] {
+        HLE::CpuContext waiter(*memory, HLE::Generation::Gen5, token);
+        waiter.SetReg(HLE::CpuRegister::Rdi, mutexSlot);
+        mutexResult = InvokeSync(manager, "7H0iTOciTLo", waiter);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    token->store(true, std::memory_order_release);
+    mutexWaiter.join();
+    Require(mutexResult == canceled, "contended mutex wait was not canceled");
+    token->store(false, std::memory_order_release);
+    context.SetReg(HLE::CpuRegister::Rdi, mutexSlot);
+    Require(InvokeSync(manager, "2Z+PpY6CaJg", context) == 0, "mutex unlock failed");
+
+    // Condition wait must return CANCELED and reacquire the guest mutex so its
+    // owner can still unlock it during cleanup.
+    context.SetReg(HLE::CpuRegister::Rdi, condMutexSlot);
+    Require(InvokeSync(manager, "ttHNfU+qDBU", context) == 0, "cond mutex init failed");
+    context.SetReg(HLE::CpuRegister::Rdi, condSlot);
+    Require(InvokeSync(manager, "2Tb92quprl0", context) == 0, "cond init failed");
+    uint64_t condResult = 0;
+    std::atomic_bool condUnlocked{false};
+    std::thread condWaiter([&] {
+        HLE::CpuContext waiter(*memory, HLE::Generation::Gen5, token);
+        waiter.SetReg(HLE::CpuRegister::Rdi, condMutexSlot);
+        Require(InvokeSync(manager, "7H0iTOciTLo", waiter) == 0,
+            "cond waiter could not lock its mutex");
+        waiter.SetReg(HLE::CpuRegister::Rdi, condSlot);
+        waiter.SetReg(HLE::CpuRegister::Rsi, condMutexSlot);
+        condResult = InvokeSync(manager, "Op8TBGY5KHg", waiter);
+        waiter.SetReg(HLE::CpuRegister::Rdi, condMutexSlot);
+        condUnlocked.store(InvokeSync(manager, "2Z+PpY6CaJg", waiter) == 0,
+            std::memory_order_release);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    token->store(true, std::memory_order_release);
+    condWaiter.join();
+    Require(condResult == canceled, "condition wait was not canceled");
+    Require(condUnlocked.load(std::memory_order_acquire),
+        "cond waiter could not unlock after cancellation");
+    token->store(false, std::memory_order_release);
+
+    context.SetReg(HLE::CpuRegister::Rdi, semaSlot);
+    context.SetReg(HLE::CpuRegister::Rcx, 0);
+    context.SetReg(HLE::CpuRegister::R8, 1);
+    Require(InvokeSync(manager, "188x57JYp0g", context) == 0, "sema create failed");
+    token->store(true, std::memory_order_release);
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    uint64_t semaHandle = 0;
+    Require(memory->TryRead(semaSlot, reinterpret_cast<uint8_t*>(&semaHandle),
+                            sizeof(semaHandle)), "sema handle read failed");
+    context.SetReg(HLE::CpuRegister::Rdi, semaHandle);
+    context.SetReg(HLE::CpuRegister::Rsi, 1);
+    Require(InvokeSync(manager, "Zxa0VhQVTsk", context) == canceled,
+        "semaphore wait was not canceled");
+
+    context.SetReg(HLE::CpuRegister::Rdi, flagSlot);
+    context.SetReg(HLE::CpuRegister::Rcx, 0);
+    Require(InvokeSync(manager, "BpFoboUJoZU", context) == 0, "event flag create failed");
+    uint64_t flagHandle = 0;
+    Require(memory->TryRead(flagSlot, reinterpret_cast<uint8_t*>(&flagHandle),
+                            sizeof(flagHandle)), "event flag handle read failed");
+    context.SetReg(HLE::CpuRegister::Rdi, flagHandle);
+    context.SetReg(HLE::CpuRegister::Rsi, 1);
+    context.SetReg(HLE::CpuRegister::Rdx, 1);
+    context.SetReg(HLE::CpuRegister::Rcx, bitsSlot);
+    Require(InvokeSync(manager, "JTvBflhYazQ", context) == canceled,
+        "event flag wait was not canceled");
+}
+
+void TestCooperativeHleCancellation() {
+    constexpr uint64_t codeAddress = 0x12000000;
+    constexpr uint64_t importAddress = 0x13000000;
+    auto memory = std::make_shared<Core::Memory::NativeVirtualMemory>();
+    const auto flags = Core::Loader::ProgramHeaderFlags::Read |
+        Core::Loader::ProgramHeaderFlags::Write | Core::Loader::ProgramHeaderFlags::Execute;
+    std::vector<uint8_t> code{0x48, 0x83, 0xEC, 0x08, 0x48, 0xB8}; // align guest stack; movabs rax, import
+    const auto* importBytes = reinterpret_cast<const uint8_t*>(&importAddress);
+    code.insert(code.end(), importBytes, importBytes + sizeof(importAddress));
+    code.insert(code.end(), {0xFF, 0xD0, 0x48, 0x83, 0xC4, 0x08, 0xC3});
+    const std::array<uint8_t, 2> trap{0x0F, 0x0B};
+    memory->Map(codeAddress, 0x1000, 0, code.data(), code.size(), flags);
+    memory->Map(importAddress, 0x1000, 0, trap.data(), trap.size(), flags);
+
+    auto modules = std::make_shared<HLE::ModuleManager>();
+    std::atomic_bool handlerEntered{false};
+    Require(modules->RegisterExport({"cancelNid", "cancelBoundary", "libTest", HLE::Generation::Gen5,
+        [&handlerEntered](HLE::CpuContext& context) {
+            handlerEntered.store(true, std::memory_order_release);
+            while (!context.IsCancellationRequested()) std::this_thread::yield();
+            return context.SetReturn(HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_CANCELED);
+        }}), "could not register cooperative cancellation test HLE");
+    modules->Freeze();
+
+    auto cancellationToken = std::make_shared<std::atomic_bool>(false);
+    auto exitReason = std::make_shared<std::atomic<Core::Cpu::CpuExitReason>>(Core::Cpu::CpuExitReason::None);
+    Core::Cpu::CpuExecutionOptions options;
+    options.cancellationToken = cancellationToken;
+    options.exitReason = exitReason;
+    Core::Cpu::CpuDispatcher dispatcher(memory, modules);
+    HLE::OrbisGen2Result result = HLE::OrbisGen2Result::ORBIS_GEN2_OK;
+    std::thread guest([&] {
+        result = dispatcher.DispatchFunction(codeAddress, HLE::Generation::Gen5,
+            {{importAddress, "cancelNid"}}, {}, options);
+    });
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (!handlerEntered.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+    cancellationToken->store(true, std::memory_order_release);
+    guest.join();
+    Require(handlerEntered.load(std::memory_order_acquire), "guest never reached the HLE cancellation boundary");
+    Require(result == HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_CANCELED,
+        "cooperative HLE cancellation did not report the canceled guest result");
+    Require(exitReason->load(std::memory_order_acquire) == Core::Cpu::CpuExitReason::CooperativeCancellation,
+        "cooperative HLE cancellation exit reason was not preserved");
+}
+#endif
+
+} // namespace
+
+int main(int argc, char** argv) {
+    try {
+        const std::string selected = argc > 1 ? argv[1] : "all";
+        if (selected == "all" || selected == "registry") TestRegistry();
+        if (selected == "all" || selected == "data-symbols") TestHleDataSymbols();
+        if (selected == "all" || selected == "libc-internal") TestLibcInternalServices();
+        if (selected == "all" || selected == "libc-internal") TestKernelCompatAdditions();
+        if (selected == "all" || selected == "abi") TestAbiAndGuestMemory();
+        if (selected == "all" || selected == "exports") TestRegisteredExports();
+        if (selected == "all" || selected == "videoout") TestVideoOutRegistry();
+        #ifdef _WIN32
+        if (selected == "all" || selected == "e2e") TestSyntheticGuestImport();
+        if (selected == "all" || selected == "cancellation") TestCooperativeHleCancellation();
+        if (selected == "all" || selected == "sync-cancel") TestSyncWaitCancellation();
+        if (selected == "all" || selected == "videoout") TestVideoOutHandlers();
+        if (selected == "all" || selected == "videoout-guest") TestVideoOutGuestFrame();
+        #endif
+        if (selected != "all" && selected != "registry" && selected != "data-symbols" &&
+            selected != "libc-internal" && selected != "abi" && selected != "exports"
+            && selected != "videoout"
+            #ifdef _WIN32
+            && selected != "e2e"
+            && selected != "cancellation"
+            && selected != "sync-cancel"
+            && selected != "videoout-guest"
+            #endif
+            )
+            throw std::runtime_error("unknown test selection");
+        std::cout << "HLE test group passed: " << selected << '\n';
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "HLE test failure: " << error.what() << '\n';
+        return 1;
+    }
+}

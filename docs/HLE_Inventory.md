@@ -1,0 +1,291 @@
+# Phase 2 HLE inventory
+
+This inventory covers every candidate export mapping found in LayraPS5's existing HLE sources when Phase 2 began, plus the source units now included in CMake. A mapping present in source is not proof that the NID is correct. Only entries explicitly marked runtime registered are available to a guest in the default runtime.
+
+Status meanings:
+
+- **Functional**: behavior is implemented for the documented scope and has a focused test.
+- **Partial**: some behavior exists, but important semantics, integration, or safety are incomplete.
+- **Stubbed**: returns an explicit unsupported result or previously fabricated success/placeholder behavior.
+- **Missing**: removed or withheld because the existing behavior exposed host resources or fabricated guest pointers and no safe replacement exists.
+- **Withheld**: no retail NID is registered; the reference evidence is absent or belongs to a different generation. A test-only synthetic interface may exist separately and is never advertised as retail.
+
+## Summary
+
+| Measure | Count |
+| --- | ---: |
+| Source candidate mappings reviewed | 92 |
+| Functional | 8 |
+| Partial | 42 |
+| Stubbed | 53 |
+| Missing | 2 |
+| Withheld | 8 |
+| Runtime registered in `CreateDefault` | 84 |
+| Test-only synthetic exports (not default) | 1 |
+| CMake HLE implementation units compiled | 11 |
+
+The summary counts below predate the Cycle 3 audio/pad additions and the three Cycle 4 exception-handler mappings; the device/exception sections are authoritative for those runtime-registered mappings. The current default registry logs 99 HLE exports. These are bookkeeping numbers, not an ABI total.
+
+The classifications describe the candidate implementations, not the total public PS5 ABI. The project does not yet have a complete export database, so the number of exports still missing from LayraPS5 as a whole is unknown.
+
+## Kernel and libc initialization
+
+Candidate NIDs and function names below are from LayraPS5's sources. Identifiers were compared with the local SharpEmu reference; `verified` means the same NID and symbol name occur there. SharpEmu is used as an identifier and architecture cross-check, not copied as an implementation source.
+
+| Library / symbol | NID | Status | Default runtime | Notes |
+| --- | --- | --- | --- | --- |
+| libKernel / `sceKernelGetCompiledSdkVersion` | `WB66evu8bsU` | Functional | Yes | Returns success as in the reference implementation. |
+| libSceCoredump / `sceCoredumpRegisterCoredumpHandler` | `8zLSfEfW5AU` | Partial | Yes | Stores callback and context; callback invocation / coredump production is absent. |
+| libc / `_init_env` | `bzQExy189ZI` | Partial | Yes | Verified initialization hook is currently a no-op. |
+| libKernel / `exit` | `uMei1W9uyNo` | Stubbed | No | Guest entry termination is not wired into lifecycle control; no longer reports success. |
+| libc / `catchReturnFromMain` | `XKRegsFpEpk` | Stubbed | No | Same missing guest-exit transition. |
+| libc / `atexit` | `8G2LB+A3rzg` | Stubbed | No | Callback registration / execution is absent. |
+| libKernel / `sceKernelGetCurrentCpu` | `Fz4vQ9V3X+0` | Stubbed | No | Identifier not found in the reference; previous fixed core-zero answer removed from registration. |
+| libc / `getpid` | `nNq12z349cE` | Stubbed | No | Identifier not found in the reference; previous fixed PID answer removed from registration. |
+| libSceSysmodule / `sceSysmoduleLoadModule` | `g8cM39EUZ6o` | Stubbed | No | Previous implementation always succeeded without loading a module. |
+| LibcInternalExt / `sceLibcHeapGetTraceInfo` | `NWtTN10cJzE` | Missing | No | Removed: the implementation returned host `calloc` pointers as guest addresses. NID was not verified. |
+
+The three kernel mappings retained in the default registry have reference-matched identities. The two partial mappings are not claimed as full kernel/service emulation.
+
+## Startup initializer policy
+
+Cycle 11 aligns the runtime with SharpEmu's observed startup order. Dependency `DT_INIT` and init arrays run in dependency order, and the main image `DT_PREINIT_ARRAY` runs before process entry. The main image `DT_INIT` and init array are **not** run by the runtime; the guest CRT `_start` calls them, and the main module is marked initialized only after entry returns successfully (`ORBIS_GEN2_OK`). Synthetic fixtures model a guest `_start` that calls the main initializer exactly once. This is a startup-order change, not an HLE export change; no retail NID was added for it.
+
+## Kernel file operations
+
+Seven file NIDs are implemented and registered by `CreateDefault` against the runtime-owned `GuestFileSystem`. NIDs, success/errno convention and layout were taken from the local SharpEmu reference (`KernelRuntimeCompatExports` / `KernelMemoryCompatExports`): success returns 0 with the value in RAX, failure returns -1 and writes a 32-bit errno at `ctx.fsBase + 0x40`. `GuestFileSystem` resolves every guest path inside the most specific configured mount and rejects absolute host paths, drive letters, UNC prefixes, `..`, reparse points and paths canonicalizing outside the root; Windows handles are re-checked with `GetFinalPathNameByHandleW` after opening. Read-only mounts reject mutation before touching the host. `LayraRuntime::SetGuestMounts` installs the mount table, and completion closes every guest descriptor.
+
+| Symbol | NID | Status | Default runtime | Notes |
+| --- | --- | --- | --- | --- |
+| `sceKernelOpen` | `1G3lF1Gg1k8` | Functional | Yes | O_RDONLY/O_WRONLY/O_RDWR, create/truncate/append and mode; read-only mount enforcement; checked final path. |
+| `sceKernelClose` | `UK2Tl2DWUns` | Functional | Yes | Invalid handles return `EBADF`; descriptors are invalidated after close. |
+| `sceKernelStat` | `eV9wAD2riIA` | Functional | Yes | Writes the verified 120-byte `GuestStat`; bad paths return `ENOENT`/`EFAULT`. |
+| `sceKernelFstat` | `kBwCPsYX-m4` | Functional | Yes | Real size/times/mode from the open host handle. |
+| `sceKernelRead` | `Cg4srZ6TKbU` | Functional | Yes | Bounded host read, checked guest destination, advances the descriptor. |
+| `sceKernelLseek` | `oib76F-12fk` | Functional | Yes | SET/CUR/END with negative and overflow checks. |
+| `sceKernelWrite` | `4wSze92BhLI` | Functional | Yes | Read-only mounts fail before writing; bounded host write, checked guest source. |
+
+`ioctl`, `fcntl`, `mkdir`, `unlink`, `rename` and `access` are not registered because their NIDs/ABI were not part of the reviewed SharpEmu set. `LayraPS5KernelFsTests` covers the sandbox and host I/O; `LayraPS5GuestFsAbiTests` covers NID registration, guest ABI, errno and mounted descriptors directly; `LayraPS5GuestFsRuntimeTests` executes open → read → lseek → fstat → stat → close, a writable-mount open/write/close, and bad-open → errno through the production loader, recompiler and HLE registry.
+
+## Guest exception handlers
+
+Three SharpEmu-derived `libKernel` NIDs are registered for Gen4 and Gen5. The handler/ucontext ABI is deliberately
+generic/synthetic: a handler is called on a dedicated guest exception stack with `(signum, 0, 0)`. The tested
+signals are divide error, page fault, invalid opcode and explicit guest raise. Unhandled faults remain
+`GuestException`; handlers are process-wide for the runtime session and are cleared at runtime teardown rather
+than at thread exit, and removing an uninstalled handler returns `ORBIS_GEN2_ERROR_NOT_FOUND`. Cycle 5 retries at
+the exact faulting RIP with the interrupted GPR/RFLAGS/SIMD/RSP/TLS context restored and records the fault address
+and classification; a pre-fault store is not replayed. The ABI is still not a retail `SceKernelExceptionHandler`
+layout claim; handler register changes are not applied to the interrupted context.
+
+| Symbol | NID | Status | Default runtime | Notes |
+| --- | --- | --- | --- | --- |
+| `sceKernelInstallExceptionHandler` | `WkwEd3N7w0Y` | Functional (synthetic ABI) | Yes | Per-process handler table; validates the signal and a non-null guest handler. |
+| `sceKernelRemoveExceptionHandler` | `Qhv5ARAoOEc` | Functional (synthetic ABI) | Yes | Removes one signal handler; missing handlers return the shared not-found result. |
+| `sceKernelRaiseException` | `il03nluKfMk` | Functional (synthetic ABI) | Yes | Delivers to the calling thread or a target worker through the scheduler. |
+
+`LayraPS5GuestExceptionTests` covers a divide handler that fixes the divisor and retries, a pre-fault side-effect
+proof, a page-fault handler that patches the faulting load, an invalid-opcode handler that patches UD2, delivery to a
+worker, retry-limit handling, handler removal and an unhandled fault. No retail exception ABI or game compatibility
+is claimed.
+
+## Synthetic test-only GPU submission boundary
+
+No retail `libSceGnmDriver` export is registered by the default runtime or by `CreateDefaultForTesting`. The local reference snapshot documents Gen4 submission NIDs only; those are not PS5 ABI evidence, so Gen5 equivalents were not invented. The integrated E2E path instead uses one deliberately synthetic export:
+
+| Library | Symbol | NID | Generation | Registration |
+| --- | --- | --- | --- | --- |
+| `libLayraTest` | `layraTestGnmSubmitCommandBuffers` | `LayraTestGnm` | Gen5 | `LayraRuntime::CreateDefaultForTesting` only |
+
+The handler is reachable through normal loader relocations/HLE stubs. Guest arguments are `count` (RDI), a guest pointer to 64-bit command-buffer addresses (RSI), and a guest pointer to 32-bit sizes (RDX). It validates count 1-512, array address overflow/readability and each non-zero 4-byte-multiple buffer range, then calls the runtime-owned `GraphicsService`. It returns 0 only after a successful render and guest-memory writeback; host exceptions and all validation/render failures return -1. The synthetic identity is never described as a Sony interface and is absent from the default runtime.
+
+`LayraPS5GraphicsE2ETests` loads a Gen5 ELF through the production loader, recompiles the guest entry with the production recompiler, resolves the synthetic submit plus verified VideoOut imports, submits guest AGC buffers and guest GFX10 shaders, renders a 64x64 RGBA8 target, registers that same guest buffer with VideoOut, flips it and verifies the immutable published frame. It also covers repeated launch/render/teardown cycles, guest HLE compute followed by a graphics submission consuming its output, two-buffer submission, two-flip sequencing, 32x32/64x64 target recreation across launches and inside one service run, HLE count-0/zero-size rejection, same-run failed-submission/flip prior-frame preservation, six malformed/unmapped diagnostics, pre-set cancellation and idempotent shutdown. The actual published frame is `build-audit/artifacts/guest_frame_e2e.png`; the run reported an NVIDIA GeForce RTX 5070 with `VK_LAYER_KHRONOS_validation` enabled. This is synthetic evidence, not retail GNM compatibility.
+
+## AGC/GFX10 graphics foundation
+
+These are not retail HLE exports, so they are outside the registry counts above. `src/core/gpu/` contains a production AGC type-3 packet decoder and command processor for NOP, SetContextRegister, SetShaderRegister, DrawIndexAuto, DrawIndex2/DrawIndexOffset2, index base/type/size, NumInstances, DispatchDirect, EventWriteEndOfPipe and IndirectBuffer; bounded indirect recursion and explicit truncation/unknown-opcode diagnostics. Indexed draws upload guest indices (8-bit indices expand to 16-bit) and submit `vkCmdDrawIndexed`; guest viewport/scissor are dynamic pipeline state with clipping coverage. A GFX10 decoder/IR and direct SPIR-V translator cover SOPP/EXP and the VOP1/VOP2/VOPC/VOP3 forms used by the acceptance fixtures, and a Vulkan context/offscreen target/pipeline cache performs the draw and copies pixels back through checked guest memory. `GraphicsService` snapshots submitted buffers, validates ranges/alignment/extents/formats/overflow, serializes submissions, bounds fence waits and owns target/pipeline lifetimes. `LayraPS5GpuGuestTriangleTests` accepts a 64x64 RGBA8 frame generated from guest command words and guest VS/PS words; `LayraPS5GraphicsE2ETests` proves the loader/recompiler/HLE/AGC/GFX10/Vulkan/VideoOut path. Cycle 4 adds BGRA8 textures/targets, `R32G32B32_FLOAT` attributes, separate front/back stencil with a half-screen region, blend constants/MIN/MAX, a descriptor/content-hash upload cache and named format rejection. Cycle 5 adds a fixed `uvec4[4096]` shader-visible UBO loaded with `S_LOAD_DWORDX4`, one compute storage-buffer V# at compute user-data SGPR 0 with `BUFFER_STORE_DWORD`, compute dispatch/local-size SPIR-V and readback, and up to eight MRT color attachments through `CB_COLORn` with per-attachment readback/clear/write masks. The compute fixture checks exact output and graphics consumption; the service also routes compute, copies back only shader-stored dwords, and builds two-target MRT targets with per-attachment masks. Multi-target blending is a named rejection. No GNM state, arbitrary descriptor/binding layouts, general compute ABI, direct presentation or retail-shader coverage is claimed; compute without the modeled storage descriptor remains a named rejection.
+
+## libc standard I/O
+
+The 15 candidate NIDs are unverified except `fopen` (`xeYO4u7uyJ0`), which was found in the local reference with the same name. No stdio mapping is runtime registered. Direct host `FILE*` operations and guest `FILE*` incompatibility make the current implementation unsafe to expose as a guest libc ABI.
+
+| Symbol | NID | Status | Notes |
+| --- | --- | --- | --- |
+| `fopen` | `xeYO4u7uyJ0` | Partial | Opens arbitrary host paths; no guest VFS. |
+| `fclose` | `2v91Xk24M1A` | Partial | Host FILE handle table; guest stream semantics unverified. |
+| `fread` | `7K3w8291Lk0` | Partial | Multiplication / allocation bounds and guest write result need validation. |
+| `fwrite` | `4G2v8391QpE` | Partial | Host file writes; guest ABI and error reporting unverified. |
+| `fseek` | `9W9v6104Yk0` | Partial | Host `long` offset may not match guest `long` width. |
+| `ftell` | `1P3h7201RmA` | Partial | Host return width / guest ABI unverified. |
+| `fflush` | `3Q8v7204Lk0` | Partial | Host stream operation. |
+| `fgetc` | `6X3v8291MnA` | Partial | Host stream operation. |
+| `fputc` | `8K3h7201LkE` | Partial | Host stream operation. |
+| `puts` | `2W8v9202XjA` | Partial | Logs guest text, but return value and stdout routing are incomplete. |
+| `printf` | `5K8w8291Lk0` | Stubbed | Logs only the format string; no guest variadic argument decoding. |
+| `snprintf` | `7G2v7391QpE` | Stubbed | Copies the format string without formatting arguments. |
+| `_Getpctype` | `sUP1hBaouOw` | Implemented | Returns the guest-resident 257-entry int16 C-locale table (`table[0] = EOF`, `table[c+1] = c`), not a host pointer. |
+| `_Getptolower` | `1uJgoVq3bQU` | Implemented | Returns the guest-resident lowercase table at `table + 1`; verified against shadPS4 and orbisLibGen metadata. |
+| `_Getptoupper` | `rcQCUr0EaRU` | Implemented | Returns the guest-resident uppercase table at `table + 1`. The 257-entry `-1..255` model is retained; a 384-entry `-128..255` SharpEmu layout was not adopted because the guest pointer and observed accesses only prove the `-1..255` range. Indexes below `-1` are not claimed safe. |
+
+**Cycle 7 additions:** `sprintf` (`tcVi5SivF7Q`) formats the SysV integer/pointer/char/string conversions into a checked guest buffer. **Cycle 8 adds `vsprintf_s` (`+qitMEbkSWk`)**: it reads the guest SysV `__va_list_tag`, formats the tested conversions into a size-bounded guest destination, and returns `-1` with `dest[0]=0` when the result would not fit. Direct-memory services now include `sceKernelReleaseDirectMemory` (`MBuItvba6z8`), `sceKernelCheckedReleaseDirectMemory` (`hwVSPCmp5tM`), `sceKernelMunmap` (`cQke9UuBQOk`) and `munmap` (`UqDGjXA5yUM`); releases remove tracked allocations and double-release returns an explicit invalid-argument error. Cycle 9 replaces the old 16 MiB window with the reference 16 GiB direct + 448 MiB flexible layout, 16 KiB pages, a free-range allocator and shared lazy backing. `sceKernelMapDirectMemory2` (`BQQniolj9tQ`) is no longer an alias: it decodes the distinct `(out, len, memoryType, prot, flags, physical, [rsp+8] alignment)` ABI. `sceKernelReserveVirtualRange` (`7oxv3PPCumo`) records sparse guest ranges without host commit and selects a free guest range for non-fixed requests. prot `0xC2` is accepted as write (GPU/cache bits 0x40/0x80 are ignored), direct views reject CPU-execute, and both `sceKernelAvailableDirectMemorySize` forms plus configured/available flexible sizes are registered. The C11/Dinkumware thread layer now includes `_Cnd_init/signal/broadcast/wait/destroy`, `_Mtx_unlock/destroy`, `_Thrd_id/current/yield/equal`, `strcspn`, `time`, `srand`, and process time counter/frequency. `_Cnd_wait` releases and reacquires the caller's guest mutex. `__cxa_thread_atexit` is registered but returns `ORBIS_GEN2_ERROR_NOT_IMPLEMENTED` because guest destructors at thread exit are not run; it does not report placeholder success. `sceKernelDlsym` resolves guest modules, HLE data and existing import stubs; unknown NIDs return `SCE_KERNEL_ERROR_ESRCH`. It does not synthesize a new HLE code stub for an export that the image never imported, and the module handle is not independently validated. `LayraPS5HleLibcInternalTests` cross-checks all 256 case-table bytes and the sprintf output.
+
+**Cycle 10 direct-memory and C++ runtime additions:** `sceKernelVirtualQuery` (`rVjRvHJ0X6c`) writes the Gen5 72-byte descriptor (region start, direct offset/type, protection, state) from the live reservation/direct map and fails explicitly for an invalid address or destination. `sceKernelReleaseDirectMemory` (`MBuItvba6z8`) now removes only the direct allocation: existing virtual views stay readable until `sceKernelMunmap`, matching the SharpEmu "Mapped views are untouched" behavior; a later query no longer reports direct tracking once the physical allocation is gone. A fixed map without `NO_OVERWRITE` (`0x80`) replaces overlapping mappings; with `0x80` it returns ENOMEM over any range that is not free, including a reservation. The libc++ guard path is explicit: `__cxa_guard_acquire` writes pending `0x100` and returns 1 to the caller that must construct; a pending guard owned by another thread yields until release or abort instead of reporting completion, while same-thread re-entry returns 0; `__cxa_guard_release` writes complete `1`. Writing complete `1` during construction made guests skip constructors. HLE tests cover reserve/query, release with readable views, cleared tracking, fixed-map replacement/rejection and the guard protocol.
+
+**Dependencies:** host CRT, process-global stream and ctype tables, guest memory. Variadic formatting beyond the tested conversions, guest `FILE` layout, and VFS integration are not implemented. `vsprintf_s` is bounded by the declared destination and does not expose host pointers.
+
+## Device and user service candidates
+
+Every NID in this section except `libSceVideoOut` is unverified against the local reference. VideoOut is the exception: nine of its exports are implemented against a real buffer/presentation path, registered by the default runtime, and covered by focused and guest-machine-code tests. AudioOut/Pad services are runtime-owned and registered; their HLE tests use capture/synthetic sinks and no physical speaker or controller is claimed. The GUI installs an optional SDL3 playback stream, polls an SDL3 gamepad into `PadService`, and maps vibration to `SDL_RumbleGamepad`; the owner manual procedure in [COMPATIBILITY.md](COMPATIBILITY.md) is the device check. The remaining registration entry points log a warning and register nothing; the default runtime does not call them. Their original candidate implementations used fixed handles, synthetic success, fabricated device state, or unverified structures.
+
+| Library | Symbol | NID | Status | Known limitation |
+| --- | --- | --- | --- | --- |
+| libScePad | `scePadInit` | `hv1luiJrqQM` | Functional | Initializes the runtime-owned service; no device claim. |
+| libScePad | `scePadOpen` | `xk0AcarP3V4` | Functional | Validates type 0..2/index 0..7, returns an owned session handle. |
+| libScePad | `scePadClose` | `6ncge5+l5Qs` | Functional | Idempotent session teardown by handle. |
+| libScePad | `scePadReadState` | `YndgXqQVV7c` | Functional | Serializes the 0x78-byte ScePadData layout into checked guest memory. |
+| libScePad | `scePadRead` | `q1cHNfGycLI` | Functional | Validates `count` 1..64, writes one 0x78-byte snapshot and returns 1 (SharpEmu contract). |
+| libScePad | `scePadSetVibration` | `yFVnOdGxvZY` | Functional | Reads the two-byte `ScePadVibrationParam` pointer from Rsi, stores large/small motor bytes; observed through `GetVibration`. |
+| libScePad | `scePadSetLightBar` | withheld | Withheld | No verified NID or host light-bar output. |
+| libScePad | `scePadResetLightBar` | withheld | Withheld | No verified NID or host light-bar output. |
+| libSceAudioOut | `sceAudioOutInit` | `JfEPXVxhFqA` | Functional | Initializes the runtime-owned service; no audio-device requirement. |
+| libSceAudioOut | `sceAudioOutOpen` | `eKNvsT22rsY` | Functional | Six-argument form `(userId,type,index,length,freq,param)`; validates mono/stereo/8ch, 1..kMaximumFrames and 8..192 kHz. |
+| libSceAudioOut | `sceAudioOutOutput` | `QOQtbeDqsT4` | Functional | Reads the port-sized guest frame block and converts S16 or F32 to S16 with exact rounding when param bit 0 is set. |
+| libSceAudioOut | `sceAudioOutClose` | `s1--uE9mBFw` | Functional | Removes the port handle. |
+| libSceAudioOut | `sceAudioOutGetPortState` | `GrQ9s4IrNaQ` | Functional | Writes channel count and sample rate as two u32 values (project-defined, not a retail layout claim). |
+| libSceAudioOut | `sceAudioOutSetVolume` | withheld | Withheld | No verified NID or volume state. |
+| libSceAudioOut | `sceAudioOutGetLastOutputTime` | withheld | Withheld | No guest service-time clock. |
+| libSceAudioOut | `sceAudioOutGetPortInfo` | withheld | Withheld | No verified port-info structure. |
+| libSceVideoOut | `sceVideoOutOpen` | `Up36PTk687E` | Partial | Validates user/bus/index, returns a real port handle. |
+| libSceVideoOut | `sceVideoOutClose` | `uquVH4-Du78` | Partial | Idempotent teardown of the port. |
+| libSceVideoOut | `sceVideoOutGetResolutionStatus` | `6kPnj51T62Y` | Partial | Writes the verified 0x30-byte class/HDR/refresh-code structure; always 1080p SDR, 59.94 Hz code. |
+| libSceVideoOut | `sceVideoOutRegisterBuffers` | `w3BY+tAEiQY` | Partial | Registers up to sixteen slots into one of four groups, validates attributes and pitch, probes mapped rows, returns 0 on success; occupied slots report `SLOT_OCCUPIED`, an occupied set `INVALID_INDEX`; no tiling. |
+| libSceVideoOut | `sceVideoOutRegisterBuffers2` | `rKBUtgRrtbk` | Partial | 64-bit attribute with 16-byte entries, option from attribute `+0x18` (only 0 and 8), stack option tolerated, explicit group selection, returns 0 on success; shares validation with `RegisterBuffers`. |
+| libSceVideoOut | `sceVideoOutUnregisterBuffers` | `N5KDtkIjjJ4` | Partial | Releases any registered group (0-3); the set holding the on-screen buffer is refused with `RESOURCE_BUSY`, an empty or never-registered set reports `INVALID_VALUE`. |
+| libSceVideoOut | `sceVideoOutSubmitFlip` | `U46NwOiJpys` | Partial | Copies the guest buffer (honouring pitch) and publishes it to the frontend; accepts buffer index -1 as a buffer-less flip, accepts any flip mode, rejects indices outside -1..15 with `INVALID_INDEX`; no vblank pacing. |
+| libSceVideoOut | `sceVideoOutSetFlipRate` | `CBiu4mCE1DA` | Partial | Stores the rate; timing is not modeled. |
+| libSceVideoOut | `sceVideoOutGetFlipStatus` | `SbU3dwp80lQ` | Partial | Writes the 0x80-byte Gen5 status with real flip count/arg/current buffer and a -1 initial flip argument; process-time counters stay zero. |
+| libSceVideoOut | `sceVideoOutGetBufferAttribute` | `8K3h7201LkE` | Missing | Removed: fabricated result and an unverified NID. |
+
+| libSceGnmDriver | `sceGnmSubmitCommandBuffers` | `8K3h9102XjA` | Withheld | Gen4 reference NID only; not registered as PS5. No retail path. |
+| libSceGnmDriver | `sceGnmSubmitDone` | `2W8v6291Lk0` | Withheld | Gen4 reference NID only; no queue/fence registration. |
+| libSceGnmDriver | `sceGnmFlushGarlic` | `5G2v7391QpE` | Withheld | No retail registration or GPU memory operation. |
+| libSceGnmDriver | `sceGnmInsertWaitFlipDone` | `1W9v8104Yk0` | Withheld | No retail registration; no queue/fence operation. |
+| libSceGnmDriver | `sceGnmRegisterOwner` | `4P3h9201RmA` | Withheld | No retail registration; no fabricated owner handle. |
+| libSceGnmDriver | `sceGnmInsertPushMarker` | `6Q8v7204Lk0` | Withheld | No retail registration; no command-buffer marker. |
+| libSceGnmDriver | `sceGnmInsertPopMarker` | `9X3v8291MnA` | Withheld | No retail registration; no command-buffer marker. |
+| libSceGnmDriver | `sceGnmValidateCommandBuffers` | `3K8w7201LkE` | Withheld | No retail registration; synthetic E2E validation is internal only. |
+| libSceUserService | `sceUserServiceInitialize` | `4K8w9102XjA` | Stubbed | No user service state. |
+| libSceUserService | `sceUserServiceTerminate` | `8G2v6291Lk0` | Stubbed | No user service state. |
+| libSceUserService | `sceUserServiceGetInitialUser` | `2W9v7391QpE` | Stubbed | Fabricated user ID. |
+| libSceUserService | `sceUserServiceGetUserName` | `5P3h8201RmA` | Stubbed | Fabricated name and unchecked writes. |
+| libSceUserService | `sceUserServiceGetLoginUserIdList` | `7Q8v9204Lk0` | Stubbed | Fabricated user ID list. |
+| libSceSystemService | `sceSystemServiceGetInitialUser` | `3K8w9102XjA` | Stubbed | Fabricated user ID. |
+| libSceSystemService | `sceSystemServiceHideSplashScreen` | `7G2v6291Lk0` | Stubbed | No UI service integration. |
+| libSceSystemService | `sceSystemServiceGetPowerStatus` | `1W9v7391QpE` | Stubbed | Does not produce power status. |
+
+VideoOut NIDs were cross-checked against the local SharpEmu reference registry; that snapshot is a design reference, not hardware documentation. The implementation is Layra's own. Nine exports are registered for Gen5 only, because the status structures are the Gen5 ones. VideoOut accepts CPU-written buffers and the synthetic AGC/Vulkan readback buffer used by `LayraPS5GraphicsE2ETests`; tiled, 10-bit and HDR formats are rejected explicitly, and direct GPU presentation/vblank pacing are not implemented. `WaitForFrame` adds condition-variable synchronization while `LatestFrame()` remains non-blocking. Buffer groups follow the measured four-group, sixteen-slot contract: success returns 0, occupied slots report `SLOT_OCCUPIED` (0x80290010), an occupied set reports `INVALID_INDEX`, and the on-screen set cannot be unregistered (`RESOURCE_BUSY`). `LayraPS5VideoOutTests` covers handler validation, group/busy semantics, `RegisterBuffers2`, buffer-less flips, BGRA/RGBA capture and the status structures; `LayraPS5VideoOutGuestTests` executes guest machine code that opens a port, registers a pitched framebuffer, submits a flip and reads back status.
+
+**Dependencies:** pad needs the input subsystem; video needs guest buffer registration/presentation; audio needs a guest audio queue and backend; GNM needs command processor, GPU memory and synchronization; user/system services need configured guest profile state. None are implemented by these candidate files.
+
+## Game service stubs
+
+These 21 NID/name pairs were matched to the local SharpEmu reference. They remain registered so imports resolve to a deliberate unsupported result rather than a misleading not-found or success. No service behavior is implemented. `Ikfdt-rIqCE` was removed because the reference maps it to a differently named symbol and did not validate LayraPS5's alias.
+
+| Library | Symbol | NID | Status | Runtime |
+| --- | --- | --- | --- | --- |
+| libSceNpTrophy2 | `sceNpTrophy2GetGameInfo` | `4IzqhhUQ3nk` | Stubbed | Yes |
+| libSceLibcInternal | `sceCesUcsProfileInitSJis1997Cp932` | `ZiDCxUUGbec` | Stubbed | Yes |
+| libSceLibcInternal | `sceCesMbcsUcsContextInit` | `538bRGc6Zo8` | Stubbed | Yes |
+| libSceNpUniversalDataSystem | `sceNpUniversalDataSystemTerminate` | `47UAEuQl+iI` | Stubbed | Yes |
+| libSceNpGameIntent | `sceNpGameIntentTerminate` | `0HBYxYAjmf0` | Stubbed | Yes |
+| libSceWebBrowserDialog | `sceWebBrowserDialogInitialize` | `jqb7HntFQFc` | Stubbed | Yes |
+| libSceWebBrowserDialog | `sceWebBrowserDialogTerminate` | `ocHtyBwHfys` | Stubbed | Yes |
+| libSceGameLiveStreaming | `sceGameLiveStreamingInitialize` | `kvYEw2lBndk` | Stubbed | Yes |
+| libSceSharePlay | `sceSharePlayInitialize` | `isruqthpYcw` | Stubbed | Yes |
+| libSceShareUtility | `sceShareTerminate` | `0IL1keINExQ` | Stubbed | Yes |
+| libSceShareUtility | `sceShareFeaturePermit` | `YBiIdcDPrxs` | Stubbed | Yes |
+| libSceVoice | `sceVoiceInit` | `9TrhuGzberQ` | Stubbed | Yes |
+| libSceVoice | `sceVoiceSetThreadsParams` | `clyKUyi3RYU` | Stubbed | Yes |
+| libSceVoice | `sceVoiceCreatePort` | `nXpje5yNpaE` | Stubbed | Yes |
+| libSceVoice | `sceVoiceDeletePort` | `b7kJI+nx2hg` | Stubbed | Yes |
+| libSceVoice | `sceVoiceConnectIPortToOPort` | `oV9GAdJ23Gw` | Stubbed | Yes |
+| libSceVoice | `sceVoiceDisconnectIPortFromOPort` | `ajVj3QG2um4` | Stubbed | Yes |
+| libSceVoice | `sceVoiceEnd` | `Oo0S5PH7FIQ` | Stubbed | Yes |
+| libSceContentSearch | `sceContentSearchInit` | `dPj4ZtRcIWk` | Stubbed | Yes |
+| libSceContentDelete | `sceContentDeleteInitialize` | `zoxb0wEChEM` | Stubbed | Yes |
+| libSceVideoRecording | `sceVideoRecordingSetInfo` | `Fc8qxlKINYQ` | Stubbed | Yes |
+
+## Build and registration matrix
+
+| Implementation unit | CMake compiled | Default runtime registration | Why not registered |
+| --- | --- | --- | --- |
+| `kernel_exports.cpp` | Yes | 46 exports | Base kernel exports plus verified pthread create/name-create/join/exit/self/equal/yield and host-backed mutex/condvar/semaphore/event-flag services. Synchronization objects are host handles at guest addresses, not the retail layout. |
+| `kernel_file_exports.cpp` | Yes | 7 exports | Seven SharpEmu-sourced NIDs are registered against a runtime-owned, mount-confined `GuestFileSystem`; other file API candidates stay unregistered. |
+| `libc_internal_exports.cpp` | Yes | No | Unsafe host pointer export removed; remaining candidate NID unverified. |
+| `libc_stdio_exports.cpp` | Yes | No | Registration is withheld; host FILE handles / paths, raw host pointers, varargs and ABI issues. |
+| `pad_exports.cpp` | Yes | No | Registration is withheld; fabricated controller state and unverified NIDs. |
+| `video_out_exports.cpp` | Yes | 9 exports | Buffer path, status structures and NIDs are cross-checked and tested; tiling, HDR/10-bit and vblank behavior are deliberately unsupported. |
+| `audio_out_exports.cpp` | Yes | No | Registration is withheld; no audio backend and unverified NIDs. |
+| `gpu_exports.cpp` | Yes | No (one test-only synthetic export) | Retail registration is withheld because only Gen4 reference NIDs exist; `CreateDefaultForTesting` installs the explicitly synthetic `LayraTestGnm` seam. |
+| `user_service_exports.cpp` | Yes | No | Registration is withheld; fabricated user data and unverified NIDs. |
+| `system_service_exports.cpp` | Yes | No | Registration is withheld; fabricated results and unverified NIDs. |
+| `game_service_stubs.cpp` | Yes | 21 exports | NID/name pairs verified; each returns `ORBIS_GEN2_ERROR_NOT_IMPLEMENTED`. |
+
+## Guest ABI audit
+
+The guest uses the x86-64 System V argument registers: integer/pointer arguments begin in `RDI`, `RSI`, `RDX`, `RCX`, `R8`, `R9`; scalar floating-point arguments begin in `XMM0` through `XMM7`. Windows x64 uses a different integer argument order and reserves `XMM6` through `XMM15` as nonvolatile. Direct execution does not make the two C++ ABIs interchangeable: HLE functions are called with a single host pointer to `CpuContext`, and read guest arguments from that context.
+
+The Windows backend now copies all 16 XMM registers and MXCSR between the exception `CONTEXT` and `CpuContext`; it already transfers guest GPRs and flags. HLE dispatch clears the context's RAX-written marker before each call, preserves an explicit 64-bit guest RAX, and uses the legacy `int` result only if the handler left RAX untouched. Host exceptions are contained and converted to `ORBIS_GEN2_ERROR_NOT_IMPLEMENTED`; unresolved imports return `ORBIS_GEN2_ERROR_NOT_FOUND`. Generation is checked while building the import map.
+
+| ABI area | Phase 2 result | Remaining limit |
+| --- | --- | --- |
+| Integer arguments | Guest GPRs are copied to/from `CpuContext`; verified by test. | SysV stack arguments have no generic typed accessor yet. |
+| Floating arguments | XMM0–15, their YMM upper halves and MXCSR are copied across the HLE boundary; synthetic execution test covers XMM0. | AVX register arguments remain 128-bit at the HLE ABI boundary; full AVX vector argument passing is not verified. |
+| Return values | Explicit RAX is preserved at full width; fallback `int` is sign extended; tested. | API-specific RDX/XMM0 return conventions and aggregate classification need export metadata. |
+| Stack alignment | Guest instructions execute directly and keep their own stack; HLE uses the guest RSP only to pop the guest return address. | No generic bridge for HLE callbacks that call back into guest code. |
+| Structures | Pointer arguments are guest virtual addresses and must be read/written through `IVirtualMemory`. | By-value aggregate ABI classification and guest structure definitions remain per-export work. |
+| Variadic calls | `vsprintf_s` decodes a guest SysV `__va_list_tag` (gp/fp offsets, overflow area, register-save area) into a checked destination; `sprintf` uses the SysV register/stack argument frame. `printf`/`snprintf` remain withheld. | va_list is read but not written back; `%n`, positional arguments, wide `%ls` and aggregate by-value arguments are not implemented. |
+| Callbacks | Guest callback addresses can be stored as integers only. | Invocation, thread affinity, lifetime, and exception unwinding are not bridged. |
+| Guest pointers | Context helpers route memory access through virtual memory; invalid memory results can be diagnosed. | Some compiled but unregistered legacy implementations still need rewrite before use. |
+
+The synthetic Windows test executes guest machine code that places an integer in `RDI` and a double bit pattern in `XMM0`, calls a registered import trap, and verifies a 64-bit result returns through guest code to the host. It validates the implemented direct-execution path, not full PS5 software compatibility.
+
+## Retail loader evidence (not HLE coverage)
+
+Five owner-supplied decrypted eboots now pass the loader and dependency initializers (see
+[COMPATIBILITY.md](COMPATIBILITY.md)). Their first common failure is a guest `UD2` in `libSceNpCppWebApi.prx`,
+`libSceNpEntitlementAccess.sprx`, or the title's own `DT_INIT`. Imports to `libSceNpWebApi2`, `libSceHttp`,
+`libSceJson2` and `libSceRtc` are currently unresolved because those libraries have no HLE exports and no guest
+module file in the dump; the guest treats the failure as fatal. FMOD is supplied as guest modules
+(`libfmod.prx`, `libfmodstudio.prx`), and duplicate FMOD exports resolve to the first definition in load order. This
+section records loader evidence only; it does not register or claim any new retail NID.
+
+## Phase 3 interfaces and limits
+
+`ExportedFunction` preserves NID, symbol name, library name, supported generation, and a context-based handler. `ModuleManager` now validates registrations, retains the first registration deterministically, reports duplicate NIDs and ambiguous names, exposes sorted export snapshots, and rejects generation-incompatible lookup.
+
+The current SELF import table and relocation path identify imports by NID only. They do not provide a library/module identity to dispatch, so the registry cannot yet resolve same-NID exports based on `DT_NEEDED` or PRX dependency order. Phase 3 should add an import key containing at least `(module identity, library identity, NID, generation)`, parse dependency metadata, and define strong/weak and re-export rules. Keep the existing NID-only lookup as an explicit fallback only for proven unambiguous exports.
+
+The registry does not own loaded modules, dependency references, TLS images, callback lifetimes, or guest memory. Phase 3 will need module lifetime handles and unload rules before registering exports that retain guest callbacks. TLS module IDs and per-thread TLS blocks must be assigned as part of dependency loading before initializers or guest threads run. Do not make a callback or module unloadable while a registered handler can still reference its guest code.
+
+## Cycle 12 additions (PPSA05366 runtime imports)
+
+The Cycle 11 PPSA05366 trace (`build-audit/diagnostics/cycle11/PPSA05366-final.jsonl`) recorded only five runtime-hit
+unresolved imports before the fault at `0x8016f8dd7`: `pztV4AF18iI` (511 hits), `DGMG3JshrZU` (2), `FM5NPnLqBc8` (2),
+`9BcDykPmo1I` and `jMB7EFyu30Y`. These are now registered in `src/libs/kernel/runtime_compat_exports.h`:
+
+| NID | Export | Library | Behaviour | Cross-check |
+|---|---|---|---|---|
+| `pztV4AF18iI` | `sincosf` | libSceLibcInternal | XMM0 low 32 bits as `float x`; writes checked `float` results to non-null RDI (sinp) and RSI (cosp) | KytyPS5 `src/libs/libC.cpp` (`LibcInternal::sincosf`) |
+| `jMB7EFyu30Y` | `sincos` | libSceLibcInternal | Same with the low 64 bits of XMM0 as `double` | KytyPS5 `src/libs/libC.cpp` (`LibcInternal::sincos`) |
+| `FM5NPnLqBc8` | `wcscpy` | libc | Copies 16-bit units with the terminator through checked memory; a null source writes a lone terminator | SharpEmu `KernelMemoryCompatExports.WcscpyFm5` |
+| `9BcDykPmo1I` | `__error` | libKernel | Returns `fsBase + 0x40`, the TLS errno slot used by Layra's file HLE | SharpEmu `KernelRuntimeCompatExports.ErrorAddress` |
+| `DGMG3JshrZU` | `sceKernelSetVirtualRangeName` | libKernel | Validates a name of 0..31 bytes and a mapped target range, then accepts; names are not stored | KytyPS5 `KernelSetVirtualRangeName`, SharpEmu `KernelSetVirtualRangeName` |
+
+`LayraPS5HleTests` group `libc-internal` now runs `TestKernelCompatAdditions`, which checks all five handlers
+through `InvokeHleHandler`. The headers and test file pass a Linux `g++ -std=c++20 -fsyntax-only` check; they have
+not yet been built or run on the Windows host, and this is not retail compatibility evidence.
+
+## Licensing
+
+LayraPS5 source files retain their `GPL-2.0-or-later` notices. SharpEmu was used as a local architectural and symbol-reference source; Phase 2 changes do not copy SharpEmu implementation bodies. Keep attribution and license headers intact if future work ports any implementation details.

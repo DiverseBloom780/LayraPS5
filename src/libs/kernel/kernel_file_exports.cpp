@@ -1,0 +1,232 @@
+// LayraPS5 - PS5 Emulator
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#include "kernel_file_exports.h"
+#include "guest_filesystem.h"
+#include "../../logging/log.h"
+
+#include <cerrno>
+#include <cstdint>
+#include <limits>
+#include <new>
+#include <stdexcept>
+#include <vector>
+
+namespace Layra::Libs::Kernel {
+
+using namespace HLE;
+
+namespace {
+
+constexpr uint64_t kInvalidHandle = static_cast<uint64_t>(-1);
+constexpr uint64_t kTlsErrnoOffset = 0x40;
+constexpr size_t kMaxGuestTransfer = 0x40000000; // 1 GiB per I/O call.
+
+/// SharpEmu writes failed POSIX-style calls as -1 with the errno value at
+/// fsBase + 0x40 (KernelRuntimeCompatExports.TrySetErrno / TlsErrnoOffset).
+/// A guest without a mapped TLS block cannot receive errno; the call still
+/// fails with -1 rather than pretending the operation succeeded.
+bool TryWriteGuestErrno(CpuContext& ctx, int value) {
+    if (ctx.fsBase == 0 || ctx.fsBase > std::numeric_limits<uint64_t>::max() - kTlsErrnoOffset) {
+        return false;
+    }
+    return ctx.Memory().TryWrite(ctx.fsBase + kTlsErrnoOffset,
+        reinterpret_cast<const uint8_t*>(&value), sizeof(value));
+}
+
+int Fail(CpuContext& ctx, int error) {
+    TryWriteGuestErrno(ctx, error);
+    ctx.SetReg(CpuRegister::Rax, kInvalidHandle);
+    return -1;
+}
+
+int Succeed(CpuContext& ctx, uint64_t value) {
+    ctx.SetReg(CpuRegister::Rax, value);
+    return 0;
+}
+
+bool ReadGuestPath(CpuContext& ctx, uint64_t address, std::string& path) {
+    if (!ctx.TryReadNullTerminatedUtf8(address, 4096, path)) return false;
+    // A full-capacity result without a terminator was truncated at the guest
+    // path limit; never let a shortened path alias another file.
+    return path.size() < 4096;
+}
+
+} // namespace
+
+void KernelFileExports::RegisterExports(ModuleManager& manager,
+                                        std::shared_ptr<GuestFileSystem> fileSystem) {
+    if (!fileSystem) {
+        LOG_ERROR("KERNEL_FILE", "Refusing to register file exports without a filesystem.");
+        return;
+    }
+
+    // NIDs and the success/errno convention are taken from SharpEmu:
+    //   src/SharpEmu.Libs/Kernel/KernelExports.cs
+    //   src/SharpEmu.Libs/Kernel/KernelMemoryCompatExports.cs
+    // Only these seven operations have a reviewed reference ABI. ioctl/fcntl
+    // stay unregistered until their NIDs and structures are verified.
+    const auto open = [fileSystem](CpuContext& ctx) {
+        return KernelOpen(ctx, *fileSystem);
+    };
+    const auto close = [fileSystem](CpuContext& ctx) {
+        return KernelClose(ctx, *fileSystem);
+    };
+    const auto stat = [fileSystem](CpuContext& ctx) {
+        return KernelStat(ctx, *fileSystem);
+    };
+    const auto fstat = [fileSystem](CpuContext& ctx) {
+        return KernelFstat(ctx, *fileSystem);
+    };
+    const auto read = [fileSystem](CpuContext& ctx) {
+        return KernelRead(ctx, *fileSystem);
+    };
+    const auto lseek = [fileSystem](CpuContext& ctx) {
+        return KernelLseek(ctx, *fileSystem);
+    };
+    const auto write = [fileSystem](CpuContext& ctx) {
+        return KernelWrite(ctx, *fileSystem);
+    };
+
+    manager.RegisterExport({"1G3lF1Gg1k8", "sceKernelOpen", "libKernel",
+        Generation::Gen4 | Generation::Gen5, open});
+    manager.RegisterExport({"UK2Tl2DWUns", "sceKernelClose", "libKernel",
+        Generation::Gen4 | Generation::Gen5, close});
+    manager.RegisterExport({"eV9wAD2riIA", "sceKernelStat", "libKernel",
+        Generation::Gen4 | Generation::Gen5, stat});
+    manager.RegisterExport({"kBwCPsYX-m4", "sceKernelFstat", "libKernel",
+        Generation::Gen4 | Generation::Gen5, fstat});
+    manager.RegisterExport({"Cg4srZ6TKbU", "sceKernelRead", "libKernel",
+        Generation::Gen4 | Generation::Gen5, read});
+    manager.RegisterExport({"oib76F-12fk", "sceKernelLseek", "libKernel",
+        Generation::Gen4 | Generation::Gen5, lseek});
+    manager.RegisterExport({"4wSze92BhLI", "sceKernelWrite", "libKernel",
+        Generation::Gen4 | Generation::Gen5, write});
+}
+
+int KernelFileExports::KernelOpen(CpuContext& ctx, GuestFileSystem& files) {
+    std::string path;
+    if (!ReadGuestPath(ctx, ctx[CpuRegister::Rdi], path)) {
+        return Fail(ctx, EFAULT);
+    }
+    int error = 0;
+    const int32_t handle = files.Open(path,
+        static_cast<uint32_t>(ctx[CpuRegister::Rsi]),
+        static_cast<uint32_t>(ctx[CpuRegister::Rdx]), error);
+    if (handle < 0) return Fail(ctx, error ? error : EIO);
+    return Succeed(ctx, static_cast<uint64_t>(static_cast<uint32_t>(handle)));
+}
+
+int KernelFileExports::KernelClose(CpuContext& ctx, GuestFileSystem& files) {
+    int error = 0;
+    if (files.Close(static_cast<int32_t>(ctx[CpuRegister::Rdi]), error) < 0) {
+        return Fail(ctx, error ? error : EBADF);
+    }
+    return Succeed(ctx, 0);
+}
+
+int KernelFileExports::KernelRead(CpuContext& ctx, GuestFileSystem& files) {
+    const int32_t handle = static_cast<int32_t>(ctx[CpuRegister::Rdi]);
+    const uint64_t bufferAddress = ctx[CpuRegister::Rsi];
+    const uint64_t requested = ctx[CpuRegister::Rdx];
+    if (requested > kMaxGuestTransfer) return Fail(ctx, EINVAL);
+    const size_t count = static_cast<size_t>(requested);
+    int error = 0;
+    if (count == 0) {
+        // Validate the descriptor even for a zero-length read.
+        if (files.Read(handle, nullptr, 0, error) < 0) return Fail(ctx, error ? error : EBADF);
+        return Succeed(ctx, 0);
+    }
+    std::vector<uint8_t> buffer;
+    try {
+        buffer.resize(count);
+    } catch (const std::bad_alloc&) {
+        return Fail(ctx, ENOMEM);
+    } catch (const std::length_error&) {
+        return Fail(ctx, EINVAL);
+    }
+    // A failed guest write must not consume file data. Snapshot the host
+    // position first and restore it when the guest destination faults.
+    int positionError = 0;
+    const int64_t startPosition = files.Seek(handle, 0, 1, positionError);
+    const int64_t read = files.Read(handle, buffer.data(), count, error);
+    if (read < 0) return Fail(ctx, error ? error : EIO);
+    if (read > 0 && !ctx.Memory().TryWrite(bufferAddress, buffer.data(),
+                                            static_cast<size_t>(read))) {
+        if (startPosition >= 0) {
+            int rollbackError = 0;
+            files.Seek(handle, startPosition, 0, rollbackError);
+        }
+        return Fail(ctx, EFAULT);
+    }
+    return Succeed(ctx, static_cast<uint64_t>(read));
+}
+
+int KernelFileExports::KernelWrite(CpuContext& ctx, GuestFileSystem& files) {
+    const int32_t handle = static_cast<int32_t>(ctx[CpuRegister::Rdi]);
+    const uint64_t bufferAddress = ctx[CpuRegister::Rsi];
+    const uint64_t requested = ctx[CpuRegister::Rdx];
+    if (requested > kMaxGuestTransfer) return Fail(ctx, EINVAL);
+    const size_t count = static_cast<size_t>(requested);
+    int error = 0;
+    if (count == 0) {
+        if (files.Write(handle, nullptr, 0, error) < 0) return Fail(ctx, error ? error : EBADF);
+        return Succeed(ctx, 0);
+    }
+    std::vector<uint8_t> buffer;
+    try {
+        buffer.resize(count);
+    } catch (const std::bad_alloc&) {
+        return Fail(ctx, ENOMEM);
+    } catch (const std::length_error&) {
+        return Fail(ctx, EINVAL);
+    }
+    if (!ctx.Memory().TryRead(bufferAddress, buffer.data(), count)) {
+        return Fail(ctx, EFAULT);
+    }
+    const int64_t written = files.Write(handle, buffer.data(), count, error);
+    if (written < 0) return Fail(ctx, error ? error : EIO);
+    return Succeed(ctx, static_cast<uint64_t>(written));
+}
+
+int KernelFileExports::KernelLseek(CpuContext& ctx, GuestFileSystem& files) {
+    int error = 0;
+    const int64_t position = files.Seek(
+        static_cast<int32_t>(ctx[CpuRegister::Rdi]),
+        static_cast<int64_t>(ctx[CpuRegister::Rsi]),
+        static_cast<int>(ctx[CpuRegister::Rdx]), error);
+    if (position < 0) return Fail(ctx, error ? error : EINVAL);
+    return Succeed(ctx, static_cast<uint64_t>(position));
+}
+
+int KernelFileExports::KernelFstat(CpuContext& ctx, GuestFileSystem& files) {
+    const uint64_t target = ctx[CpuRegister::Rsi];
+    if (target == 0) return Fail(ctx, EFAULT);
+    GuestStat stat{};
+    int error = 0;
+    if (!files.Fstat(static_cast<int32_t>(ctx[CpuRegister::Rdi]), stat, error)) {
+        return Fail(ctx, error ? error : EBADF);
+    }
+    if (!ctx.Memory().TryWrite(target, reinterpret_cast<const uint8_t*>(&stat), sizeof(stat))) {
+        return Fail(ctx, EFAULT);
+    }
+    return Succeed(ctx, 0);
+}
+
+int KernelFileExports::KernelStat(CpuContext& ctx, GuestFileSystem& files) {
+    std::string path;
+    if (!ReadGuestPath(ctx, ctx[CpuRegister::Rdi], path)) {
+        return Fail(ctx, EFAULT);
+    }
+    const uint64_t target = ctx[CpuRegister::Rsi];
+    if (target == 0) return Fail(ctx, EFAULT);
+    GuestStat stat{};
+    int error = 0;
+    if (!files.Stat(path, stat, error)) return Fail(ctx, error ? error : ENOENT);
+    if (!ctx.Memory().TryWrite(target, reinterpret_cast<const uint8_t*>(&stat), sizeof(stat))) {
+        return Fail(ctx, EFAULT);
+    }
+    return Succeed(ctx, 0);
+}
+
+} // namespace Layra::Libs::Kernel

@@ -1,0 +1,17 @@
+# Build outputs
+/build/
+/build-*/
+/artifacts/
+/diagnostics/
+/diagnostics_tests/
+
+# Local runtime logs and UI layout
+/startup.log
+/imgui.ini
+
+# External reference snapshots (not part of this source tree)
+/reference code for LayraPS5/
+/reference logs for LayraPS5/
+
+# Vendored third-party with its own Git metadata
+/lib/imgui/

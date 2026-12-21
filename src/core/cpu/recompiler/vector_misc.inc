@@ -1,0 +1,758 @@
+// Lane-exact scalar reference implementation for the curated vector
+// instruction set. Kept in a separate included fragment so the JIT emission
+// path stays readable; every helper validates its own operand widths and
+// memory ranges before touching guest state.
+
+using VectorBytes = std::array<uint8_t, 32>;
+
+template <typename T>
+T LoadLane(const VectorBytes& bytes, size_t offset) {
+    T value{};
+    std::memcpy(&value, bytes.data() + offset, sizeof(T));
+    return value;
+}
+
+template <typename T>
+void StoreLane(VectorBytes& bytes, size_t offset, T value) {
+    std::memcpy(bytes.data() + offset, &value, sizeof(T));
+}
+
+bool ReadVectorBytes(ExecutionState* state, const DecodedInstruction* ins,
+                     const GuestOperand& operand, size_t bytes,
+                     VectorBytes& output) {
+    if (bytes > output.size()) return false;
+    if (operand.kind == OperandKind::Xmm || operand.kind == OperandKind::Ymm) {
+        std::memcpy(output.data(),
+                    reinterpret_cast<const uint8_t*>(state->ymm) + operand.reg * 32,
+                    bytes);
+        return true;
+    }
+    if (operand.kind != OperandKind::Memory) return false;
+    const uint64_t address = CalculateEffectiveAddress(state, ins, operand, true);
+    if (!state->context->Memory().TryRead(address, output.data(), bytes)) {
+        state->memoryFault = true;
+        state->faultAddress = address;
+        state->faultBits = static_cast<uint8_t>(bytes * 8);
+        state->faultWrite = false;
+        return false;
+    }
+    return true;
+}
+
+bool WriteVectorBytes(ExecutionState* state, uint8_t reg, size_t bytes,
+                      const VectorBytes& value, bool vex) {
+    if (bytes > 32) return false;
+    uint8_t* destination = reinterpret_cast<uint8_t*>(state->ymm) + reg * 32;
+    std::memcpy(destination, value.data(), bytes);
+    if (vex && bytes == 16) std::memset(destination + 16, 0, 16);
+    return true;
+}
+
+bool ReadScalarValue(ExecutionState* state, const DecodedInstruction* ins,
+                     const GuestOperand& operand, uint8_t bits, uint64_t& value) {
+    const uint64_t mask = bits == 64 ? UINT64_MAX : ((uint64_t{1} << bits) - 1);
+    if (operand.kind == OperandKind::Register) {
+        value = state->gpr[operand.reg] & mask;
+        return true;
+    }
+    if (operand.kind == OperandKind::Xmm || operand.kind == OperandKind::Ymm) {
+        std::memcpy(&value,
+                    reinterpret_cast<const uint8_t*>(state->ymm) + operand.reg * 32,
+                    bits / 8);
+        value &= mask;
+        return true;
+    }
+    if (operand.kind != OperandKind::Memory) return false;
+    const uint64_t address = CalculateEffectiveAddress(state, ins, operand, true);
+    uint8_t bytes[8]{};
+    if (!state->context->Memory().TryRead(address, bytes, bits / 8)) {
+        state->memoryFault = true;
+        state->faultAddress = address;
+        state->faultBits = bits;
+        state->faultWrite = false;
+        return false;
+    }
+    value = 0;
+    for (size_t i = 0; i < bits / 8; ++i) value |= static_cast<uint64_t>(bytes[i]) << (i * 8);
+    return true;
+}
+
+bool WriteScalarValue(ExecutionState* state, const DecodedInstruction* ins,
+                      const GuestOperand& operand, uint8_t bits, uint64_t value) {
+    const uint64_t mask = bits == 64 ? UINT64_MAX : ((uint64_t{1} << bits) - 1);
+    value &= mask;
+    if (operand.kind == OperandKind::Register) {
+        if (bits == 32) {
+            state->gpr[operand.reg] = value;
+        } else {
+            state->gpr[operand.reg] =
+                (state->gpr[operand.reg] & ~mask) | value;
+        }
+        return true;
+    }
+    if (operand.kind != OperandKind::Memory) return false;
+    const uint64_t address = CalculateEffectiveAddress(state, ins, operand, true);
+    uint8_t bytes[8]{};
+    for (size_t i = 0; i < bits / 8; ++i) bytes[i] = static_cast<uint8_t>(value >> (i * 8));
+    if (!state->context->Memory().TryWrite(address, bytes, bits / 8)) {
+        state->memoryFault = true;
+        return false;
+    }
+    return true;
+}
+
+template <typename T>
+T ClampSigned(int64_t value) {
+    return static_cast<T>((std::max)(static_cast<int64_t>(std::numeric_limits<T>::min()),
+        (std::min)(static_cast<int64_t>(std::numeric_limits<T>::max()), value)));
+}
+
+template <typename T>
+T ClampUnsigned(int64_t value) {
+    return static_cast<T>((std::max)(int64_t{0},
+        (std::min)(static_cast<int64_t>(std::numeric_limits<T>::max()), value)));
+}
+
+int64_t SignedLane(const VectorBytes& bytes, size_t offset, uint8_t bits) {
+    switch (bits) {
+    case 8: return static_cast<int8_t>(bytes[offset]);
+    case 16: return LoadLane<int16_t>(bytes, offset);
+    case 32: return LoadLane<int32_t>(bytes, offset);
+    default: return static_cast<int64_t>(LoadLane<int64_t>(bytes, offset));
+    }
+}
+
+uint64_t UnsignedLane(const VectorBytes& bytes, size_t offset, uint8_t bits) {
+    switch (bits) {
+    case 8: return bytes[offset];
+    case 16: return LoadLane<uint16_t>(bytes, offset);
+    case 32: return LoadLane<uint32_t>(bytes, offset);
+    default: return LoadLane<uint64_t>(bytes, offset);
+    }
+}
+
+void StoreIntegerLane(VectorBytes& bytes, size_t offset, uint8_t bits, uint64_t value) {
+    switch (bits) {
+    case 8: bytes[offset] = static_cast<uint8_t>(value); break;
+    case 16: StoreLane<uint16_t>(bytes, offset, static_cast<uint16_t>(value)); break;
+    case 32: StoreLane<uint32_t>(bytes, offset, static_cast<uint32_t>(value)); break;
+    default: StoreLane<uint64_t>(bytes, offset, value); break;
+    }
+}
+
+bool ExecuteVectorMisc(ExecutionState* state, const DecodedInstruction* ins) {
+    const GuestOperand& dst = ins->operands[0];
+    const size_t vectorBytes = dst.kind == OperandKind::Ymm ? 32u : 16u;
+    const uint8_t elementBits = ins->vectorElementBits ? ins->vectorElementBits : 32;
+    const size_t elementBytes = elementBits / 8;
+    const uint32_t imm = ins->operandCount
+        ? static_cast<uint32_t>(ins->operands[ins->operandCount - 1].immediate & 0xFF)
+        : 0;
+    VectorBytes a{};
+    VectorBytes b{};
+    VectorBytes result{};
+    auto readFirst = [&](int index) {
+        return ReadVectorBytes(state, ins, ins->operands[index], vectorBytes, a);
+    };
+    auto readSecond = [&](int index, size_t bytes) {
+        return ReadVectorBytes(state, ins, ins->operands[index], bytes, b);
+    };
+    auto readSource = [&](const GuestOperand& operand, size_t bytes, VectorBytes& out) {
+        return ReadVectorBytes(state, ins, operand, bytes, out);
+    };
+
+    switch (ins->vectorMisc) {
+    case VectorMiscOp::AddSub:
+    case VectorMiscOp::HorizontalAdd:
+    case VectorMiscOp::HorizontalSub:
+    case VectorMiscOp::MoveSldup:
+    case VectorMiscOp::MoveShdup: {
+        const bool unary = ins->vectorMisc == VectorMiscOp::MoveSldup ||
+                           ins->vectorMisc == VectorMiscOp::MoveShdup;
+        if (unary) {
+            if (!readSource(ins->operands[1], vectorBytes, b)) return false;
+        } else if (ins->vex) {
+            if (ins->operandCount < 3 || !readFirst(1) || !readSecond(2, vectorBytes)) return false;
+        } else if (ins->operandCount < 2 || !readFirst(0) || !readSecond(1, vectorBytes)) {
+            return false;
+        }
+        const size_t laneBytes = ins->vectorDouble ? 8u : 4u;
+        for (size_t chunk = 0; chunk < vectorBytes; chunk += 16) {
+            const size_t lanes = 16 / laneBytes;
+            for (size_t i = 0; i < lanes; ++i) {
+                const size_t offset = chunk + i * laneBytes;
+                if (ins->vectorMisc == VectorMiscOp::MoveSldup) {
+                    const size_t sourceOffset = chunk + (i & ~size_t{1}) * laneBytes;
+                    std::memcpy(result.data() + offset, b.data() + sourceOffset, laneBytes);
+                } else if (ins->vectorMisc == VectorMiscOp::MoveShdup) {
+                    const size_t sourceOffset = chunk + ((i | 1) * laneBytes);
+                    std::memcpy(result.data() + offset, b.data() + sourceOffset, laneBytes);
+                } else if (ins->vectorMisc == VectorMiscOp::AddSub) {
+                    const bool subtract = (i & 1) == 0;
+                    if (laneBytes == 4) {
+                        const float x = LoadLane<float>(a, offset);
+                        const float y = LoadLane<float>(b, offset);
+                        StoreLane<float>(result, offset, subtract ? x - y : x + y);
+                    } else {
+                        const double x = LoadLane<double>(a, offset);
+                        const double y = LoadLane<double>(b, offset);
+                        StoreLane<double>(result, offset, subtract ? x - y : x + y);
+                    }
+                }
+            }
+            if (ins->vectorMisc == VectorMiscOp::HorizontalAdd ||
+                ins->vectorMisc == VectorMiscOp::HorizontalSub) {
+                const bool add = ins->vectorMisc == VectorMiscOp::HorizontalAdd;
+                if (laneBytes == 4) {
+                    const float a0 = LoadLane<float>(a, chunk);
+                    const float a1 = LoadLane<float>(a, chunk + 4);
+                    const float a2 = LoadLane<float>(a, chunk + 8);
+                    const float a3 = LoadLane<float>(a, chunk + 12);
+                    const float b0 = LoadLane<float>(b, chunk);
+                    const float b1 = LoadLane<float>(b, chunk + 4);
+                    const float b2 = LoadLane<float>(b, chunk + 8);
+                    const float b3 = LoadLane<float>(b, chunk + 12);
+                    StoreLane<float>(result, chunk, add ? a0 + a1 : a0 - a1);
+                    StoreLane<float>(result, chunk + 4, add ? a2 + a3 : a2 - a3);
+                    StoreLane<float>(result, chunk + 8, add ? b0 + b1 : b0 - b1);
+                    StoreLane<float>(result, chunk + 12, add ? b2 + b3 : b2 - b3);
+                } else {
+                    const double a0 = LoadLane<double>(a, chunk);
+                    const double a1 = LoadLane<double>(a, chunk + 8);
+                    const double b0 = LoadLane<double>(b, chunk);
+                    const double b1 = LoadLane<double>(b, chunk + 8);
+                    StoreLane<double>(result, chunk, add ? a0 + a1 : a0 - a1);
+                    StoreLane<double>(result, chunk + 8, add ? b0 + b1 : b0 - b1);
+                }
+            }
+        }
+        break;
+    }
+    case VectorMiscOp::Shuf: {
+        if (ins->vex) {
+            if (ins->operandCount < 4 || !readFirst(1) || !readSecond(2, vectorBytes)) return false;
+        } else if (ins->operandCount < 3 || !readFirst(0) || !readSecond(1, vectorBytes)) {
+            return false;
+        }
+        for (size_t chunk = 0; chunk < vectorBytes; chunk += 16) {
+            if (ins->vectorDouble) {
+                for (size_t lane = 0; lane < 2; ++lane) {
+                    const VectorBytes& source = lane == 0 ? a : b;
+                    // VSHUFPD uses imm8[0:1] for the low 128-bit lane and
+                    // imm8[2:3] for the high lane of a 256-bit destination.
+                    const size_t selectorShift = (chunk / 16) * 2 + lane;
+                    const size_t sourceOffset = chunk + ((imm >> selectorShift) & 1u) * 8;
+                    std::memcpy(result.data() + chunk + lane * 8,
+                        source.data() + sourceOffset, 8);
+                }
+            } else {
+                for (size_t lane = 0; lane < 4; ++lane) {
+                    const VectorBytes& source = lane < 2 ? a : b;
+                    const size_t selector = (imm >> (lane * 2)) & 3u;
+                    std::memcpy(result.data() + chunk + lane * 4,
+                        source.data() + chunk + selector * 4, 4);
+                }
+            }
+        }
+        break;
+    }
+    case VectorMiscOp::Pabs:
+        if (!readSource(ins->operands[1], vectorBytes, b)) return false;
+        for (size_t i = 0; i + elementBytes <= vectorBytes; i += elementBytes) {
+            const int64_t value = SignedLane(b, i, elementBits);
+            StoreIntegerLane(result, i, elementBits,
+                             value < 0 ? static_cast<uint64_t>(-value)
+                                       : static_cast<uint64_t>(value));
+        }
+        break;
+    case VectorMiscOp::Palignr:
+        if (ins->vex) {
+            if (ins->operandCount < 3 || !readFirst(1) || !readSecond(2, vectorBytes)) return false;
+        } else if (ins->operandCount < 2 || !readFirst(0) || !readSecond(1, vectorBytes)) {
+            return false;
+        }
+        for (size_t chunk = 0; chunk < vectorBytes; chunk += 16) {
+            VectorBytes joined{};
+            std::memcpy(joined.data(), b.data() + chunk, 16);
+            std::memcpy(joined.data() + 16, a.data() + chunk, 16);
+            for (size_t i = 0; i < 16; ++i) {
+                const size_t source = i + imm;
+                result[chunk + i] = source < 32 ? joined[source] : 0;
+            }
+        }
+        break;
+    case VectorMiscOp::PHorizontalAdd:
+    case VectorMiscOp::PHorizontalSub:
+        if (ins->vex) {
+            if (ins->operandCount < 3 || !readFirst(1) || !readSecond(2, vectorBytes)) return false;
+        } else if (ins->operandCount < 2 || !readFirst(0) || !readSecond(1, vectorBytes)) {
+            return false;
+        }
+        for (size_t chunk = 0; chunk < vectorBytes; chunk += 16) {
+            const size_t lanes = 16 / elementBytes;
+            for (size_t i = 0; i < lanes / 2; ++i) {
+                const int64_t x = SignedLane(b, chunk + i * 2 * elementBytes, elementBits);
+                const int64_t y = SignedLane(b, chunk + (i * 2 + 1) * elementBytes, elementBits);
+                const int64_t value = ins->vectorMisc == VectorMiscOp::PHorizontalAdd ? x + y : x - y;
+                StoreIntegerLane(result, chunk + i * elementBytes, elementBits,
+                                 static_cast<uint64_t>(value));
+                const int64_t u = SignedLane(a, chunk + i * 2 * elementBytes, elementBits);
+                const int64_t v = SignedLane(a, chunk + (i * 2 + 1) * elementBytes, elementBits);
+                const int64_t upper = ins->vectorMisc == VectorMiscOp::PHorizontalAdd ? u + v : u - v;
+                StoreIntegerLane(result, chunk + (lanes / 2 + i) * elementBytes,
+                                 elementBits, static_cast<uint64_t>(upper));
+            }
+        }
+        break;
+    case VectorMiscOp::Pmaddubsw:
+        if (ins->vex) {
+            if (ins->operandCount < 3 || !readFirst(1) || !readSecond(2, vectorBytes)) return false;
+        } else if (ins->operandCount < 2 || !readFirst(0) || !readSecond(1, vectorBytes)) {
+            return false;
+        }
+        for (size_t i = 0; i + 1 < vectorBytes; i += 2) {
+            const int64_t product = static_cast<int64_t>(a[i]) *
+                                        static_cast<int8_t>(b[i]) +
+                                    static_cast<int64_t>(a[i + 1]) *
+                                        static_cast<int8_t>(b[i + 1]);
+            StoreLane<int16_t>(result, i, ClampSigned<int16_t>(product));
+        }
+        break;
+    case VectorMiscOp::Pmulhrsw:
+        if (ins->vex) {
+            if (ins->operandCount < 3 || !readFirst(1) || !readSecond(2, vectorBytes)) return false;
+        } else if (ins->operandCount < 2 || !readFirst(0) || !readSecond(1, vectorBytes)) {
+            return false;
+        }
+        for (size_t i = 0; i + 2 <= vectorBytes; i += 2) {
+            const int32_t product = static_cast<int32_t>(LoadLane<int16_t>(a, i)) *
+                                    static_cast<int32_t>(LoadLane<int16_t>(b, i));
+            StoreLane<int16_t>(result, i, ClampSigned<int16_t>((product + 0x4000) >> 15));
+        }
+        break;
+    case VectorMiscOp::Psign:
+        if (ins->vex) {
+            if (ins->operandCount < 3 || !readFirst(1) || !readSecond(2, vectorBytes)) return false;
+        } else if (ins->operandCount < 2 || !readFirst(0) || !readSecond(1, vectorBytes)) {
+            return false;
+        }
+        for (size_t i = 0; i + elementBytes <= vectorBytes; i += elementBytes) {
+            const int64_t sign = SignedLane(b, i, elementBits);
+            const int64_t value = sign < 0 ? -SignedLane(a, i, elementBits)
+                                  : sign == 0 ? 0 : SignedLane(a, i, elementBits);
+            StoreIntegerLane(result, i, elementBits, static_cast<uint64_t>(value));
+        }
+        break;
+    case VectorMiscOp::PackSigned:
+    case VectorMiscOp::PackUnsigned: {
+        if (ins->vex) {
+            if (ins->operandCount < 3 || !readFirst(1) || !readSecond(2, vectorBytes)) return false;
+        } else if (ins->operandCount < 2 || !readFirst(0) || !readSecond(1, vectorBytes)) {
+            return false;
+        }
+        const uint8_t outputBits = elementBits == 16 ? 8 : 16;
+        for (size_t chunk = 0; chunk < vectorBytes; chunk += 16) {
+            size_t outputOffset = chunk;
+            for (const VectorBytes* source : {&a, &b}) {
+                for (size_t i = 0; i + elementBytes <= 16; i += elementBytes) {
+                    const int64_t value = SignedLane(*source, chunk + i, elementBits);
+                    if (outputBits == 8) {
+                        result[outputOffset++] = ins->vectorMisc == VectorMiscOp::PackSigned
+                            ? static_cast<uint8_t>(ClampSigned<int8_t>(value))
+                            : ClampUnsigned<uint8_t>(value);
+                    } else {
+                        const uint16_t packed = ins->vectorMisc == VectorMiscOp::PackSigned
+                            ? static_cast<uint16_t>(ClampSigned<int16_t>(value))
+                            : ClampUnsigned<uint16_t>(value);
+                        StoreLane<uint16_t>(result, outputOffset, packed);
+                        outputOffset += 2;
+                    }
+                }
+            }
+        }
+        break;
+    }
+    case VectorMiscOp::PunpackLow:
+    case VectorMiscOp::PunpackHigh:
+        if (ins->vex) {
+            if (ins->operandCount < 3 || !readFirst(1) || !readSecond(2, vectorBytes)) return false;
+        } else if (ins->operandCount < 2 || !readFirst(0) || !readSecond(1, vectorBytes)) {
+            return false;
+        }
+        for (size_t chunk = 0; chunk < vectorBytes; chunk += 16) {
+            const size_t lanes = 16 / elementBytes;
+            const size_t start = ins->vectorMisc == VectorMiscOp::PunpackHigh ? lanes / 2 : 0;
+            for (size_t i = 0; i < lanes / 2; ++i) {
+                const size_t target = chunk + i * 2 * elementBytes;
+                std::memcpy(result.data() + target,
+                            a.data() + chunk + (start + i) * elementBytes, elementBytes);
+                std::memcpy(result.data() + target + elementBytes,
+                            b.data() + chunk + (start + i) * elementBytes, elementBytes);
+            }
+        }
+        break;
+    case VectorMiscOp::PMin:
+    case VectorMiscOp::PMax:
+        if (ins->vex) {
+            if (ins->operandCount < 3 || !readFirst(1) || !readSecond(2, vectorBytes)) return false;
+        } else if (ins->operandCount < 2 || !readFirst(0) || !readSecond(1, vectorBytes)) {
+            return false;
+        }
+        for (size_t i = 0; i + elementBytes <= vectorBytes; i += elementBytes) {
+            uint64_t value = 0;
+            if (ins->vectorUnsigned) {
+                const uint64_t x = UnsignedLane(a, i, elementBits);
+                const uint64_t y = UnsignedLane(b, i, elementBits);
+                value = ins->vectorMisc == VectorMiscOp::PMin ? (std::min)(x, y)
+                                                              : (std::max)(x, y);
+            } else {
+                const int64_t x = SignedLane(a, i, elementBits);
+                const int64_t y = SignedLane(b, i, elementBits);
+                value = static_cast<uint64_t>(ins->vectorMisc == VectorMiscOp::PMin
+                    ? (std::min)(x, y) : (std::max)(x, y));
+            }
+            StoreIntegerLane(result, i, elementBits, value);
+        }
+        break;
+    case VectorMiscOp::PmovSignExtend:
+    case VectorMiscOp::PmovZeroExtend: {
+        const uint8_t sourceBits = ins->vectorSourceBits;
+        const size_t count = vectorBytes / elementBytes;
+        const size_t sourceBytes = count * (sourceBits / 8);
+        if (!readSource(ins->operands[1], sourceBytes, b)) return false;
+        for (size_t i = 0; i < count; ++i) {
+            const int64_t signedValue = SignedLane(b, i * (sourceBits / 8), sourceBits);
+            const uint64_t value = ins->vectorMisc == VectorMiscOp::PmovSignExtend
+                ? static_cast<uint64_t>(signedValue)
+                : UnsignedLane(b, i * (sourceBits / 8), sourceBits);
+            StoreIntegerLane(result, i * elementBytes, elementBits, value);
+        }
+        break;
+    }
+    case VectorMiscOp::Blend: {
+        if (ins->vex) {
+            if (ins->operandCount < 3 || !readFirst(1) || !readSecond(2, vectorBytes)) return false;
+        } else if (ins->operandCount < 2 || !readFirst(0) || !readSecond(1, vectorBytes)) {
+            return false;
+        }
+        for (size_t i = 0; i + elementBytes <= vectorBytes; i += elementBytes) {
+            const size_t lane = (i / elementBytes) % (16 / elementBytes);
+            const VectorBytes& chosen = ((imm >> lane) & 1u) ? b : a;
+            std::memcpy(result.data() + i, chosen.data() + i, elementBytes);
+        }
+        break;
+    }
+    case VectorMiscOp::BlendVariable: {
+        VectorBytes mask{};
+        if (ins->vex) {
+            if (ins->operandCount < 4 || !readFirst(1) || !readSecond(2, vectorBytes) ||
+                !readSource(ins->operands[3], vectorBytes, mask)) return false;
+        } else {
+            if (ins->operandCount < 2 || !readFirst(0) || !readSecond(1, vectorBytes) ||
+                !readSource(GuestOperand{OperandKind::Xmm, 0, 0, 1, 128}, vectorBytes, mask)) {
+                return false;
+            }
+        }
+        for (size_t i = 0; i + elementBytes <= vectorBytes; i += elementBytes) {
+            const bool select = elementBits == 8
+                ? (mask[i] & 0x80u) != 0
+                : (UnsignedLane(mask, i, elementBits) & (uint64_t{1} << (elementBits - 1))) != 0;
+            const VectorBytes& chosen = select ? b : a;
+            std::memcpy(result.data() + i, chosen.data() + i, elementBytes);
+        }
+        break;
+    }
+    case VectorMiscOp::DotProduct: {
+        const GuestOperand& first = ins->vex ? ins->operands[1] : ins->operands[0];
+        const GuestOperand& second = ins->vex ? ins->operands[2] : ins->operands[1];
+        if (!readSource(first, vectorBytes, a) || !readSource(second, vectorBytes, b)) return false;
+        if (ins->vectorDouble) {
+            double sum = 0.0;
+            if (imm & 1u) sum += LoadLane<double>(a, 0) * LoadLane<double>(b, 0);
+            if (imm & 2u) sum += LoadLane<double>(a, 8) * LoadLane<double>(b, 8);
+            if (imm & 0x10u) StoreLane<double>(result, 0, sum);
+            if (imm & 0x20u) StoreLane<double>(result, 8, sum);
+        } else {
+            float sum = 0.0f;
+            for (size_t i = 0; i < 4; ++i) {
+                if (imm & (1u << i)) sum += LoadLane<float>(a, i * 4) * LoadLane<float>(b, i * 4);
+            }
+            for (size_t i = 0; i < 4; ++i) {
+                if (imm & (1u << (4 + i))) StoreLane<float>(result, i * 4, sum);
+            }
+        }
+        break;
+    }
+    case VectorMiscOp::Insertps: {
+        const GuestOperand& baseOperand = ins->vex ? ins->operands[1] : ins->operands[0];
+        const GuestOperand& sourceOperand = ins->vex ? ins->operands[2] : ins->operands[1];
+        if (!readSource(baseOperand, 16, a)) return false;
+        uint32_t inserted = 0;
+        if (sourceOperand.kind == OperandKind::Memory) {
+            // The memory form reads exactly one dword. Its source-select field
+            // (imm8[7:6]) is architecturally ignored; reading 16 bytes here
+            // would turn a valid end-of-page operand into a false fault.
+            const uint64_t address = CalculateEffectiveAddress(state, ins, sourceOperand, true);
+            uint8_t raw[sizeof(uint32_t)]{};
+            if (!state->context->Memory().TryRead(address, raw, sizeof(raw))) {
+                state->memoryFault = true;
+                state->faultAddress = address;
+                state->faultBits = 32;
+                state->faultWrite = false;
+                return false;
+            }
+            std::memcpy(&inserted, raw, sizeof(inserted));
+        } else {
+            if (!readSource(sourceOperand, 16, b)) return false;
+            const size_t sourceLane = (imm >> 6) & 3u;
+            std::memcpy(&inserted, b.data() + sourceLane * 4, sizeof(inserted));
+        }
+        // Validate both lane fields and apply the zero mask after the insert.
+        // A zero-mask bit that covers the inserted lane clears it.
+        result = a;
+        const size_t destinationLane = (imm >> 4) & 3u;
+        std::memcpy(result.data() + destinationLane * 4, &inserted, sizeof(inserted));
+        for (size_t i = 0; i < 4; ++i) {
+            if ((imm >> i) & 1u) std::memset(result.data() + i * 4, 0, 4);
+        }
+        break;
+    }
+    case VectorMiscOp::Extractps: {
+        if (!readSource(ins->operands[1], 16, a)) return false;
+        const uint64_t value = LoadLane<uint32_t>(a, (imm & 3u) * 4);
+        return WriteScalarValue(state, ins, ins->operands[0], 32, value);
+    }
+    case VectorMiscOp::Pextr: {
+        if (!readSource(ins->operands[1], 16, a)) return false;
+        const uint8_t bits = ins->vectorSourceBits;
+        const size_t lanes = 16 / (bits / 8);
+        const uint64_t value = UnsignedLane(a, (imm % lanes) * (bits / 8), bits);
+        return WriteScalarValue(state, ins, ins->operands[0], bits, value);
+    }
+    case VectorMiscOp::Pinsr: {
+        const GuestOperand& baseOperand = ins->vex ? ins->operands[1] : ins->operands[0];
+        const GuestOperand& sourceOperand = ins->vex ? ins->operands[2] : ins->operands[1];
+        const uint8_t bits = ins->vectorSourceBits;
+        uint64_t value = 0;
+        if (!readSource(baseOperand, 16, a) ||
+            !ReadScalarValue(state, ins, sourceOperand, bits, value)) return false;
+        result = a;
+        const size_t lanes = 16 / (bits / 8);
+        StoreIntegerLane(result, (imm % lanes) * (bits / 8), bits, value);
+        break;
+    }
+    case VectorMiscOp::Pcmpeqq:
+    case VectorMiscOp::Pcmpgtq:
+        if (ins->vex) {
+            if (ins->operandCount < 3 || !readFirst(1) || !readSecond(2, vectorBytes)) return false;
+        } else if (ins->operandCount < 2 || !readFirst(0) || !readSecond(1, vectorBytes)) {
+            return false;
+        }
+        for (size_t i = 0; i < vectorBytes; i += 8) {
+            const int64_t x = LoadLane<int64_t>(a, i);
+            const int64_t y = LoadLane<int64_t>(b, i);
+            const bool match = ins->vectorMisc == VectorMiscOp::Pcmpeqq ? x == y : x > y;
+            StoreLane<uint64_t>(result, i, match ? UINT64_MAX : 0);
+        }
+        break;
+    case VectorMiscOp::Vbroadcast: {
+        const GuestOperand& source = ins->operands[1];
+        uint64_t value = 0;
+        if (!ReadScalarValue(state, ins, source, ins->vectorSourceBits, value)) return false;
+        for (size_t i = 0; i < vectorBytes; i += ins->vectorSourceBits / 8) {
+            StoreIntegerLane(result, i, ins->vectorSourceBits, value);
+        }
+        break;
+    }
+    case VectorMiscOp::Vbroadcast128:
+        if (ins->operandCount < 2 || !readSecond(1, 16)) return false;
+        std::memcpy(result.data(), a.data(), 16);
+        std::memcpy(result.data() + 16, a.data(), 16);
+        break;
+    case VectorMiscOp::VpermD: {
+        if (ins->operandCount < 3 || !readFirst(1) || !readSecond(2, vectorBytes)) return false;
+        const size_t lanes = vectorBytes / 4;
+        for (size_t i = 0; i < lanes; ++i) {
+            const uint32_t index = LoadLane<uint32_t>(a, i * 4) & (lanes - 1);
+            StoreLane<uint32_t>(result, i * 4, LoadLane<uint32_t>(b, index * 4));
+        }
+        break;
+    }
+    case VectorMiscOp::VpermQ: {
+        // VPERMQ has one 256-bit source and an imm8 selector. Each output
+        // qword uses its own two-bit field, (imm >> (2*i)) & 3; the immediate
+        // is not a second vector source. Bits above the lane count are
+        // architecturally ignored, so mask the selector to the lane count.
+        if (ins->operandCount < 3 || !readFirst(1)) return false;
+        const size_t lanes = vectorBytes / 8;
+        for (size_t i = 0; i < lanes; ++i) {
+            const size_t index = ((imm >> (i * 2)) & 3u) % lanes;
+            StoreLane<uint64_t>(result, i * 8, LoadLane<uint64_t>(a, index * 8));
+        }
+        break;
+    }
+    case VectorMiscOp::VpermPs: {
+        if (ins->operandCount < 3 || !readFirst(1) || !readSecond(2, vectorBytes)) return false;
+        const size_t lanes = vectorBytes / 4;
+        for (size_t i = 0; i < lanes; ++i) {
+            const uint32_t index = LoadLane<uint32_t>(a, i * 4) & (lanes - 1);
+            std::memcpy(result.data() + i * 4, b.data() + index * 4, 4);
+        }
+        break;
+    }
+    case VectorMiscOp::Vpermil: {
+        if (ins->operandCount < 2 || !readFirst(1)) return false;
+        const size_t laneBytes = elementBits / 8;
+        const size_t lanesPerChunk = 16 / laneBytes;
+        const bool variable = ins->operandCount >= 3 &&
+            ins->operands[2].kind != OperandKind::Immediate;
+        VectorBytes control{};
+        if (variable && !readSecond(2, vectorBytes)) return false;
+        for (size_t chunk = 0; chunk < vectorBytes; chunk += 16) {
+            for (size_t i = 0; i < lanesPerChunk; ++i) {
+                const uint32_t selector = variable
+                    ? (elementBits == 32 ? LoadLane<uint32_t>(b, chunk + i * 4) & 3u
+                                         : LoadLane<uint64_t>(b, chunk + i * 8) & 1u)
+                    : ((imm >> (i * (elementBits == 32 ? 2 : 1))) &
+                       (elementBits == 32 ? 3u : 1u));
+                const size_t sourceIndex = selector % lanesPerChunk;
+                std::memcpy(result.data() + chunk + i * laneBytes,
+                            a.data() + chunk + sourceIndex * laneBytes, laneBytes);
+            }
+        }
+        break;
+    }
+    case VectorMiscOp::VshiftVariable: {
+        if (ins->operandCount < 3 || !readFirst(1) || !readSecond(2, vectorBytes)) return false;
+        if (ins->vectorElementBits == 64) {
+            for (size_t i = 0; i + 8 <= vectorBytes; i += 8) {
+                const uint64_t shift = LoadLane<uint64_t>(a, i) & 63u;
+                const uint64_t value = LoadLane<uint64_t>(b, i);
+                uint64_t shifted = 0;
+                if (ins->vectorShiftKind == 0) shifted = value << shift;
+                else if (ins->vectorShiftKind == 1) shifted = value >> shift;
+                else shifted = static_cast<uint64_t>(
+                    static_cast<int64_t>(value) >> shift);
+                StoreLane<uint64_t>(result, i, shifted);
+            }
+            break;
+        }
+        for (size_t i = 0; i + 4 <= vectorBytes; i += 4) {
+            const uint32_t shift = LoadLane<uint32_t>(a, i) & 31u;
+            const uint32_t value = LoadLane<uint32_t>(b, i);
+            uint32_t shifted = 0;
+            if (ins->vectorShiftKind == 0) shifted = value << shift;
+            else if (ins->vectorShiftKind == 1) shifted = value >> shift;
+            else shifted = static_cast<uint32_t>(static_cast<int32_t>(value) >> shift);
+            StoreLane<uint32_t>(result, i, shifted);
+        }
+        break;
+    }
+    case VectorMiscOp::Vpblendd:
+        if (ins->operandCount < 3 || !readFirst(1) || !readSecond(2, vectorBytes)) return false;
+        for (size_t i = 0; i < vectorBytes; i += 4) {
+            const size_t lane = i / 4;
+            std::memcpy(result.data() + i, ((imm >> (lane & 7u)) & 1u) ? b.data() + i
+                                                                       : a.data() + i, 4);
+        }
+        break;
+    case VectorMiscOp::Vpblendw:
+        if (ins->operandCount < 3 || !readFirst(1) || !readSecond(2, vectorBytes)) return false;
+        for (size_t i = 0; i < vectorBytes; i += 2) {
+            const size_t lane = i / 2;
+            std::memcpy(result.data() + i, ((imm >> (lane & 7u)) & 1u) ? b.data() + i
+                                                                       : a.data() + i, 2);
+        }
+        break;
+    case VectorMiscOp::Vcmpss: {
+        auto evaluate = [&](auto lhs, auto rhs) {
+            const bool unordered = lhs != lhs || rhs != rhs;
+            switch (imm & 0x1Fu) {
+            case 0: case 8: case 16: case 24: return lhs == rhs;
+            case 1: case 17: return lhs < rhs;
+            case 2: case 18: return lhs <= rhs;
+            case 3: case 19: return unordered;
+            case 4: case 12: case 20: case 28: return !(lhs == rhs);
+            case 5: case 21: return !(lhs < rhs);
+            case 6: case 22: return !(lhs <= rhs);
+            case 7: case 23: return !unordered;
+            case 9: case 25: return !(lhs >= rhs);
+            case 10: case 26: return !(lhs > rhs);
+            case 11: case 27: return false;
+            case 13: case 29: return lhs >= rhs;
+            case 14: case 30: return lhs > rhs;
+            case 15: case 31: return true;
+            default: return false;
+            }
+        };
+        if (ins->operandCount < 4 || !readFirst(1)) return false;
+        if (ins->vectorScalar) {
+            result = a;
+            if (ins->vectorDouble) {
+                if (!readSecond(2, 8)) return false;
+                const bool match = evaluate(LoadLane<double>(a, 0), LoadLane<double>(b, 0));
+                StoreLane<uint64_t>(result, 0, match ? UINT64_MAX : 0);
+            } else {
+                if (!readSecond(2, 4)) return false;
+                const bool match = evaluate(LoadLane<float>(a, 0), LoadLane<float>(b, 0));
+                StoreLane<uint32_t>(result, 0, match ? 0xFFFFFFFFu : 0u);
+            }
+            break;
+        }
+        if (!readSecond(2, vectorBytes)) return false;
+        result = {};
+        for (size_t i = 0; i + elementBytes <= vectorBytes; i += elementBytes) {
+            const bool match = elementBytes == 8
+                ? evaluate(LoadLane<double>(a, i), LoadLane<double>(b, i))
+                : evaluate(LoadLane<float>(a, i), LoadLane<float>(b, i));
+            if (elementBytes == 8) StoreLane<uint64_t>(result, i, match ? UINT64_MAX : 0);
+            else StoreLane<uint32_t>(result, i, match ? 0xFFFFFFFFu : 0u);
+        }
+        break;
+    }
+    case VectorMiscOp::VinsertI128:
+        if (ins->operandCount < 4 || !readFirst(1) || !readSecond(2, 16)) return false;
+        result = a;
+        std::memcpy(result.data() + ((imm & 1u) ? 16 : 0), b.data(), 16);
+        break;
+    case VectorMiscOp::VextractI128:
+        if (!readSource(ins->operands[1], 32, a)) return false;
+        std::memcpy(result.data(), a.data() + ((imm & 1u) ? 16 : 0), 16);
+        if (ins->operands[0].kind == OperandKind::Xmm) {
+            return WriteVectorBytes(state, ins->operands[0].reg, 16, result, true);
+        }
+        if (ins->operands[0].kind == OperandKind::Memory) {
+            const uint64_t address = CalculateEffectiveAddress(
+                state, ins, ins->operands[0], true);
+            if (!state->context->Memory().TryWrite(address, result.data(), 16)) {
+                state->memoryFault = true;
+                return false;
+            }
+            return true;
+        }
+        return false;
+    case VectorMiscOp::Vperm2I128: {
+        if (ins->operandCount < 4 || !readFirst(1) || !readSecond(2, 32)) return false;
+        const bool zeroLow = (imm & 0x08u) != 0;
+        const bool zeroHigh = (imm & 0x80u) != 0;
+        const uint32_t lowSelector = imm & 0x03u;
+        const uint32_t highSelector = (imm >> 4) & 0x03u;
+        auto sourceLane = [&](uint32_t selector) -> const uint8_t* {
+            if (selector == 0) return a.data();
+            if (selector == 1) return a.data() + 16;
+            if (selector == 2) return b.data();
+            return b.data() + 16;
+        };
+        if (!zeroLow) std::memcpy(result.data(), sourceLane(lowSelector), 16);
+        if (!zeroHigh) std::memcpy(result.data() + 16, sourceLane(highSelector), 16);
+        break;
+    }
+    case VectorMiscOp::None:
+        return false;
+    }
+
+    if (dst.kind == OperandKind::Xmm || dst.kind == OperandKind::Ymm) {
+        return WriteVectorBytes(state, dst.reg, vectorBytes, result, ins->vex);
+    }
+    return false;
+}
