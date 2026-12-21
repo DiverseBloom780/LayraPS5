@@ -201,6 +201,7 @@ enum class VectorMiscOp : uint8_t {
     Pcmpeqq,
     Pcmpgtq,
     Pcmpistrm,
+    Pcmpistri,
     Vbroadcast,
     Vbroadcast128,
     VpermD,

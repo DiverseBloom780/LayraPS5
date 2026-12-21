@@ -2954,6 +2954,143 @@ void TestVpcmpistrm() {
     }
 }
 
+void TestVpcmpistri() {
+    constexpr uint64_t kArithmetic = kFlagCF | kFlagPF | kFlagAF | kFlagZF | kFlagSF | kFlagOF;
+    auto MakeBytes = [](std::initializer_list<uint8_t> values) {
+        std::array<uint8_t, 16> result{};
+        size_t index = 0;
+        for (const uint8_t value : values) {
+            if (index < result.size()) result[index++] = value;
+        }
+        return result;
+    };
+    auto MakeWords = [](std::initializer_list<uint16_t> values) {
+        std::array<uint8_t, 16> result{};
+        size_t index = 0;
+        for (const uint16_t value : values) {
+            if (index < 8) std::memcpy(result.data() + index * 2, &value, 2);
+            ++index;
+        }
+        return result;
+    };
+    {
+        Fixture f;
+        f.WriteCode({0xC4,0xE3,0x79,0x63,0xD2,0x38}); // vpcmpistri xmm2,xmm2,0x38
+        InstructionDecoder decoder;
+        DecodedInstruction ins;
+        std::string error;
+        Require(decoder.DecodeOne(*f.memory, kCode, ins, error), error);
+        Require(ins.opcode == GuestOpcode::VectorMisc && ins.vex &&
+                ins.vectorMisc == VectorMiscOp::Pcmpistri && ins.operandCount == 3 &&
+                ins.operands[0].kind == OperandKind::Xmm && ins.operands[0].reg == 2 &&
+                ins.operands[1].kind == OperandKind::Xmm && ins.operands[1].reg == 2 &&
+                ins.operands[2].immediate == 0x38,
+                "VPCMPISTRI 0x38 did not decode with two XMM sources and imm8");
+    }
+    {
+        Fixture f;
+        f.WriteCode({0xC4,0xE3,0x79,0x63,0xC8,0x00}); // vpcmpistri xmm1,xmm0,0x00
+        InstructionDecoder decoder;
+        DecodedInstruction ins;
+        std::string error;
+        Require(decoder.DecodeOne(*f.memory, kCode, ins, error), error);
+        Require(ins.opcode == GuestOpcode::VectorMisc && ins.vex &&
+                ins.vectorMisc == VectorMiscOp::Pcmpistri && ins.operandCount == 3 &&
+                ins.operands[0].kind == OperandKind::Xmm && ins.operands[0].reg == 1 &&
+                ins.operands[1].kind == OperandKind::Xmm && ins.operands[1].reg == 0 &&
+                ins.operands[2].immediate == 0x00,
+                "VPCMPISTRI 0x00 did not decode as xmm1, xmm0, 0x00");
+    }
+    auto RunRegister = [&](uint8_t src1Reg, uint8_t src2Reg,
+                           const std::array<uint8_t, 16>& src1,
+                           const std::array<uint8_t, 16>& src2,
+                           uint8_t imm, uint64_t expectedIndex,
+                           bool expectCF, bool expectZF, bool expectSF, bool expectOF,
+                           const char* label) {
+        Fixture f;
+        SetXmmBytes(f.context, src1Reg, src1);
+        if (src1Reg != src2Reg) SetXmmBytes(f.context, src2Reg, src2);
+        f.context.SetReg(CpuRegister::Rcx, 0xFFFFFFFFDEADBEEFULL);
+        f.context.rflags = 0x202 | kArithmetic;
+        const uint8_t modrm = static_cast<uint8_t>(0xC0 | (src1Reg << 3) | src2Reg);
+        f.WriteCode({0xC4,0xE3,0x79,0x63,modrm,imm,0xC3});
+        f.Run();
+        Require(f.context.GetReg(CpuRegister::Rcx) == expectedIndex,
+                std::string("VPCMPISTRI ECX mismatch: ") + label);
+        const uint64_t expectedFlags = (expectCF ? kFlagCF : 0) |
+            (expectZF ? kFlagZF : 0) | (expectSF ? kFlagSF : 0) |
+            (expectOF ? kFlagOF : 0);
+        Require((f.context.rflags & kArithmetic) == expectedFlags,
+                std::string("VPCMPISTRI flags mismatch: ") + label);
+        Require((f.context.rflags & 0x202) == 0x202,
+                std::string("VPCMPISTRI changed non-arithmetic flags: ") + label);
+    };
+    const auto letters = MakeBytes({'a','b','c','d','e','f','g','h',
+                                    'i','j','k','l','m','n','o','p'});
+    // Reached encoding vpcmpistri xmm1, xmm0, 0x00: equal-any match at index 0.
+    RunRegister(1, 0, letters,
+                MakeBytes({'a','Q','R','S','T','U','V','W','X','Y','Z','0','1','2','3','4'}),
+                0x00, 0, true, false, false, true, "match at index 0");
+    // Equal-any match in the middle at index 7.
+    RunRegister(1, 0, letters,
+                MakeBytes({'Q','R','S','T','U','V','W','h','X','Y','Z','0','1','2','3','4'}),
+                0x00, 7, true, false, false, false, "match in middle");
+    // Equal-any with no overlap: ECX = 16 and all arithmetic flags clear.
+    RunRegister(1, 0, letters,
+                MakeBytes({'Q','R','S','T','U','V','W','X','Y','Z','0','1','2','3','4','5'}),
+                0x00, 16, false, false, false, false, "no match");
+    const auto pattern1 = MakeBytes({1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16});
+    const auto pattern2 = MakeBytes({1,9,3,8,5,6,7,8,9,10,11,12,13,14,15,99});
+    // Reached encoding vpcmpistri xmm2, xmm2, 0x38: identical full sources
+    // under masked-negative polarity produce no bits, so ECX = 16.
+    RunRegister(2, 2, pattern1, pattern1, 0x38, 16,
+                false, false, false, false, "reached 0x38 no set bits");
+    // Equal-each masked-negative 0x38 on differing full sources: bits 1,3,15,
+    // so the least-significant index is 1.
+    RunRegister(2, 1, pattern1, pattern2, 0x38, 1,
+                true, false, false, false, "equal-each 0x38 LSB index");
+    {
+        const auto src1 = MakeBytes({'a','b',0,'d','e','f','g','h','i','j','k','l','m','n','o','p'});
+        const auto src2 = MakeBytes({'a','X','c','d','e','f','g','h','i','j','k','l','m','n','o','p'});
+        RunRegister(2, 1, src1, src2, 0x38, 1,
+                    true, false, true, false, "zero in src1");
+    }
+    {
+        const auto src1 = MakeBytes({'a','b','c','d','e','f','g','h','i','j','k','l','m','n','o','p'});
+        const auto src2 = MakeBytes({'a','X',0,'d','e','f','g','h','i','j','k','l','m','n','o','p'});
+        RunRegister(2, 1, src1, src2, 0x38, 1,
+                    true, true, false, false, "zero in src2");
+    }
+    // imm8 bit 6 set selects the most-significant set bit: bits 1,3,15 -> 15.
+    RunRegister(2, 1, pattern1, pattern2, 0x78, 15,
+                true, false, false, false, "most-significant selection");
+    {
+        // Equal-each words with positive polarity (imm 0x09): match at word 3.
+        const auto src1 = MakeWords({0x1111,0x2222,0x3333,0x4444,0x5555,0x6666,0x7777,0x8888});
+        const auto src2 = MakeWords({0x9999,0x9999,0x9999,0x4444,0x9999,0x9999,0x9999,0x9999});
+        RunRegister(2, 1, src1, src2, 0x09, 3,
+                    true, false, false, false, "word middle index");
+    }
+    {
+        // Memory second source form: vpcmpistri xmm2, [rax], 0x38.
+        Fixture f;
+        SetXmmBytes(f.context, 2, pattern1);
+        Require(f.memory->TryWrite(kData, pattern2.data(), pattern2.size()),
+                "could not write VPCMPISTRI memory source");
+        f.context.SetReg(CpuRegister::Rax, kData);
+        f.context.SetReg(CpuRegister::Rcx, 0xFFFFFFFFDEADBEEFULL);
+        f.context.rflags = 0x202 | kArithmetic;
+        f.WriteCode({0xC4,0xE3,0x79,0x63,0x10,0x38,0xC3}); // vpcmpistri xmm2,[rax],0x38; ret
+        f.Run();
+        Require(f.context.GetReg(CpuRegister::Rcx) == 1,
+                "VPCMPISTRI memory source produced the wrong index");
+        Require((f.context.rflags & kArithmetic) == kFlagCF,
+                "VPCMPISTRI memory source produced the wrong flags");
+        Require((f.context.rflags & 0x202) == 0x202,
+                "VPCMPISTRI memory source changed non-arithmetic flags");
+    }
+}
+
 void TestVectorFault() {
     {
         Fixture f;
@@ -4211,6 +4348,7 @@ int main(int argc, char** argv) {
         else if (test == "simd") { TestSimd(); TestSimdExtensions(); }
         else if (test == "vptest") TestVptest();
         else if (test == "vpcmpistrm") TestVpcmpistrm();
+        else if (test == "vpcmpistri") TestVpcmpistri();
         else if (test == "simd_fault") TestVectorFault();
         else if (test == "sse_ext") TestSseExt();
         else if (test == "avx2") TestAvx2();

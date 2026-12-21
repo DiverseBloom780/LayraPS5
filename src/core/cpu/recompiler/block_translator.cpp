@@ -571,12 +571,13 @@ bool IsSupportedForm(const DecodedInstruction& ins, std::string& why) {
             why = "PINSR takes an XMM destination, GPR/memory element and imm8; VEX PINSR also takes the merge source";
             return false;
         case VectorMiscOp::Pcmpistrm:
-            // VPCMPISTRM xmm1, xmm2/m128, imm8 writes the result to XMM0.
-            // Both explicit operands are sources; VEX.L must be 128-bit.
+        case VectorMiscOp::Pcmpistri:
+            // VPCMPISTRM/VPCMPISTRI xmm1, xmm2/m128, imm8. Both explicit
+            // operands are sources; VEX.L must be 128-bit.
             if (ins.vex && ins.operandCount == 3 && IsXmm(dst) &&
                 (IsXmm(src1) || (IsMemory(src1) && src1.width == 128)) &&
                 IsImmediate(ins.operands[2]) && ins.operands[2].width == 8) return true;
-            why = "VPCMPISTRM takes an XMM register, XMM/m128 source and imm8";
+            why = "VPCMPISTRM/VPCMPISTRI take an XMM register, XMM/m128 source and imm8";
             return false;
         case VectorMiscOp::Vcmpss:
             if (ins.operandCount != 4 || !IsImmediate(ins.operands[3])) break;

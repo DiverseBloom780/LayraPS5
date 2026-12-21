@@ -511,7 +511,8 @@ bool MapOpcode(ZydisMnemonic mnemonic, GuestOpcode& opcode, Condition& condition
     case ZYDIS_MNEMONIC_PMAXSD: opcode = GuestOpcode::Pmaxsd; return true;
     case ZYDIS_MNEMONIC_PTEST:
     case ZYDIS_MNEMONIC_VPTEST: opcode = GuestOpcode::Ptest; return true;
-    case ZYDIS_MNEMONIC_VPCMPISTRM: opcode = GuestOpcode::VectorMisc; return true;
+    case ZYDIS_MNEMONIC_VPCMPISTRM:
+    case ZYDIS_MNEMONIC_VPCMPISTRI: opcode = GuestOpcode::VectorMisc; return true;
     case ZYDIS_MNEMONIC_ROUNDPS: opcode = GuestOpcode::Roundps; return true;
     case ZYDIS_MNEMONIC_ROUNDSS:
     case ZYDIS_MNEMONIC_VROUNDSS: opcode = GuestOpcode::Roundss; return true;
@@ -1048,6 +1049,8 @@ void ApplyVectorMetadata(ZydisMnemonic mnemonic, DecodedInstruction& decoded) {
         decoded.vectorMisc = VectorMiscOp::Pcmpgtq; decoded.vectorElementBits = 64; break;
     case ZYDIS_MNEMONIC_VPCMPISTRM:
         decoded.vectorMisc = VectorMiscOp::Pcmpistrm; break;
+    case ZYDIS_MNEMONIC_VPCMPISTRI:
+        decoded.vectorMisc = VectorMiscOp::Pcmpistri; break;
     case ZYDIS_MNEMONIC_VBROADCASTF128:
         decoded.vectorMisc = VectorMiscOp::Vbroadcast128; break;
     case ZYDIS_MNEMONIC_VBROADCASTSD:
