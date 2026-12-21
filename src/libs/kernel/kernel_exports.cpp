@@ -22,6 +22,8 @@ static uint64_t coredumpHandler = 0;
 static uint64_t coredumpHandlerContext = 0;
 static std::mutex g_dynamicSymbolMutex;
 static KernelExports::DynamicSymbolResolver g_dynamicSymbolResolver;
+static std::mutex g_processStateMutex;
+static KernelExports::ProcessState g_processState;
 static std::unordered_map<uint64_t, int32_t> g_threadPriorities;
 
 namespace {
@@ -135,9 +137,28 @@ void KernelExports::SetDynamicSymbolResolver(DynamicSymbolResolver resolver) {
     g_dynamicSymbolResolver = std::move(resolver);
 }
 
+void KernelExports::SetProcessState(const ProcessState& state) {
+    std::lock_guard<std::mutex> lock(g_processStateMutex);
+    g_processState = state;
+}
+
+KernelExports::ProcessState KernelExports::GetProcessState() {
+    std::lock_guard<std::mutex> lock(g_processStateMutex);
+    return g_processState;
+}
+
+void KernelExports::ResetProcessState() {
+    std::lock_guard<std::mutex> lock(g_processStateMutex);
+    g_processState = {};
+}
+
 void KernelExports::RegisterExports(HLE::ModuleManager& manager) {
     using namespace HLE;
     manager.RegisterExport({"WB66evu8bsU", "sceKernelGetCompiledSdkVersion", "libKernel", Generation::Gen4 | Generation::Gen5, KernelGetCompiledSdkVersion});
+    manager.RegisterExport({"rNhWz+lvOMU", "_sceKernelSetThreadDtors", "libKernel", Generation::Gen4 | Generation::Gen5, SetThreadDtors});
+    manager.RegisterExport({"pB-yGZ2nQ9o", "_sceKernelSetThreadAtexitCount", "libKernel", Generation::Gen4 | Generation::Gen5, SetThreadAtexitCount});
+    manager.RegisterExport({"WhCc1w3EhSI", "_sceKernelSetThreadAtexitReport", "libKernel", Generation::Gen4 | Generation::Gen5, SetThreadAtexitReport});
+    manager.RegisterExport({"959qrazPIrg", "sceKernelGetProcParam", "libKernel", Generation::Gen4 | Generation::Gen5, GetProcParam});
     manager.RegisterExport({"8zLSfEfW5AU", "sceCoredumpRegisterCoredumpHandler", "libSceCoredump", Generation::Gen4 | Generation::Gen5, CoredumpRegisterHandler});
     // SharpEmu-derived KernelExceptionCompatExports.cs NIDs. The handler ABI is
     // a Layra synthetic (signum, 0, 0) call, not a retail ucontext layout.
@@ -200,6 +221,64 @@ void KernelExports::RegisterExports(HLE::ModuleManager& manager) {
 
 int KernelExports::KernelGetCompiledSdkVersion(HLE::CpuContext& ctx) {
     return ctx.SetReturn(HLE::OrbisGen2Result::ORBIS_GEN2_OK);
+}
+
+int KernelExports::SetThreadDtors(HLE::CpuContext& ctx) {
+    const uint64_t callback = ctx[HLE::CpuRegister::Rdi];
+    {
+        std::lock_guard<std::mutex> lock(g_processStateMutex);
+        g_processState.threadDtors = callback;
+    }
+    ctx.SetReg(HLE::CpuRegister::Rax, 0);
+    return 0;
+}
+
+int KernelExports::SetThreadAtexitCount(HLE::CpuContext& ctx) {
+    const uint64_t callback = ctx[HLE::CpuRegister::Rdi];
+    {
+        std::lock_guard<std::mutex> lock(g_processStateMutex);
+        g_processState.threadAtexitCount = callback;
+    }
+    ctx.SetReg(HLE::CpuRegister::Rax, 0);
+    return 0;
+}
+
+int KernelExports::SetThreadAtexitReport(HLE::CpuContext& ctx) {
+    const uint64_t callback = ctx[HLE::CpuRegister::Rdi];
+    {
+        std::lock_guard<std::mutex> lock(g_processStateMutex);
+        g_processState.threadAtexitReport = callback;
+    }
+    ctx.SetReg(HLE::CpuRegister::Rax, 0);
+    return 0;
+}
+
+int KernelExports::GetProcParam(HLE::CpuContext& ctx) {
+    uint64_t address = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_processStateMutex);
+        address = g_processState.procParamAddress;
+    }
+    if (address == 0) {
+        // Absence is a valid answer: guest libc branches on null.
+        ctx.SetReg(HLE::CpuRegister::Rax, 0);
+        return 0;
+    }
+    uint64_t size = 0;
+    if (!ctx.TryReadUInt64(address, size) || size < kProcParamMinimumSize) {
+        HLE::HleDiagnostics::Write(HLE::HleDiagnostic::HandlerFailure,
+            "sceKernelGetProcParam rejected proc_param at 0x" +
+            [&] { std::ostringstream out; out << std::hex << address; return out.str(); }() +
+            " with size " + std::to_string(size) + " (minimum 0x" +
+            [&] { std::ostringstream out; out << std::hex << kProcParamMinimumSize; return out.str(); }() + ").",
+            true);
+        ctx.SetReg(HLE::CpuRegister::Rax, 0);
+        return 0;
+    }
+    // Return the loaded main image block itself; never fabricate a block in
+    // emulator memory.
+    ctx.SetReg(HLE::CpuRegister::Rax, address);
+    return 0;
 }
 
 int KernelExports::CoredumpRegisterHandler(HLE::CpuContext& ctx) {

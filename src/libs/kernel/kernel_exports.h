@@ -21,11 +21,35 @@ public:
     using DynamicSymbolResolver =
         std::function<bool(uint64_t moduleHandle, const std::string& nid, uint64_t& address)>;
 
+    /// Minimum proc_param size accepted by guest libc at offset +0.
+    static constexpr uint64_t kProcParamMinimumSize = 0x40;
+
+    /// Per-run kernel process state. The runtime binds the main image's
+    /// proc_param address before any module initializer runs; guest thread
+    /// callbacks are stored here when libc registers them. Invoking those
+    /// callbacks at guest thread teardown is deferred because the scheduler's
+    /// host worker teardown has no guest-code re-entry hook yet.
+    struct ProcessState {
+        uint64_t procParamAddress = 0;
+        uint64_t procParamSize = 0;
+        bool procParamValid = false;
+        uint64_t threadDtors = 0;
+        uint64_t threadAtexitCount = 0;
+        uint64_t threadAtexitReport = 0;
+    };
+
     static void RegisterExports(HLE::ModuleManager& manager);
     static void SetDynamicSymbolResolver(DynamicSymbolResolver resolver);
+    static void SetProcessState(const ProcessState& state);
+    static ProcessState GetProcessState();
+    static void ResetProcessState();
 
 private:
     static int KernelGetCompiledSdkVersion(HLE::CpuContext& ctx);
+    static int SetThreadDtors(HLE::CpuContext& ctx);
+    static int SetThreadAtexitCount(HLE::CpuContext& ctx);
+    static int SetThreadAtexitReport(HLE::CpuContext& ctx);
+    static int GetProcParam(HLE::CpuContext& ctx);
     static int CoredumpRegisterHandler(HLE::CpuContext& ctx);
     static int InstallExceptionHandler(HLE::CpuContext& ctx);
     static int RemoveExceptionHandler(HLE::CpuContext& ctx);

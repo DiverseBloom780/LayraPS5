@@ -13,6 +13,7 @@
 #include "core/cpu/cpu_backend.h"
 #include "libs/kernel/guest_filesystem.h"
 #include "libs/kernel/kernel_file_exports.h"
+#include "libs/kernel/kernel_exports.h"
 #ifdef _WIN32
 #include "core/cpu/cpu_dispatcher.h"
 #include "core/cpu/direct_execution_backend.h"
@@ -1189,6 +1190,246 @@ void TestGuestLibcPrxLoading() {
     }
     std::filesystem::remove_all(root, ignored);
     std::filesystem::remove_all(faultRoot, ignored);
+}
+
+constexpr uint64_t kProcParamTestMainBase = 0x0000000800000000ULL;
+constexpr uint64_t kProcParamTestBlockOffset = 0x900;
+constexpr uint64_t kProcParamTestMarkerOffset = 0xE00;
+constexpr uint64_t kThreadDtorsCallback = 0xAAAA000000000101ULL;
+constexpr uint64_t kThreadAtexitCountCallback = 0xBBBB000000000202ULL;
+constexpr uint64_t kThreadAtexitReportCallback = 0xCCCC000000000303ULL;
+constexpr uint64_t kProcParamTestFields[8] = {
+    0x40,
+    0x1111222233334444ULL,
+    0x5555666677778888ULL,
+    0x9999AAAABBBBCCCCULL,
+    0x0123456789ABCDEFULL,
+    0xFEDCBA9876543210ULL,
+    0x0F1E2D3C4B5A6978ULL,
+    0x8877665544332211ULL,
+};
+
+struct ProcParamTestElfSpec {
+    bool includeProcParamHeader = true;
+    uint64_t declaredSize = 0x40;
+};
+
+std::vector<uint8_t> MakeProcParamTestElf(const ProcParamTestElfSpec& spec) {
+    using namespace Loader;
+    constexpr uint64_t imageSize = 0x1000;
+    constexpr uint64_t entryAddress = 0x200;
+    constexpr uint64_t dynamicAddress = 0x300;
+    constexpr uint64_t stringTableAddress = 0x400;
+    constexpr uint64_t symbolTableAddress = 0x500;
+    constexpr uint64_t relocationAddress = 0x700;
+    constexpr uint64_t gotAddress = 0x800;
+    constexpr uint64_t procParamAddress = kProcParamTestBlockOffset;
+    std::vector<uint8_t> image(imageSize);
+
+    ElfHeader elf{};
+    elf.ident[0] = 0x7f; elf.ident[1] = 'E'; elf.ident[2] = 'L'; elf.ident[3] = 'F';
+    elf.ident[4] = 2; elf.ident[5] = 1; elf.ident[8] = 2;
+    elf.type = 3; elf.machine = 0x3e; elf.version = 1; elf.entryPoint = entryAddress;
+    elf.programHeaderOffset = sizeof(ElfHeader); elf.headerSize = sizeof(ElfHeader);
+    elf.programHeaderEntrySize = sizeof(ProgramHeader);
+    elf.programHeaderCount = spec.includeProcParamHeader ? 3 : 2;
+    Store(image, 0, elf);
+
+    ProgramHeader load{};
+    load.type = static_cast<uint32_t>(ProgramHeaderType::Load);
+    load.flags = static_cast<uint32_t>(ProgramHeaderFlags::Read |
+        ProgramHeaderFlags::Write | ProgramHeaderFlags::Execute);
+    load.fileSize = image.size(); load.memorySize = image.size(); load.alignment = 0x1000;
+    Store(image, sizeof(ElfHeader), load);
+
+    std::string strings(1, '\0');
+    std::vector<Elf64Sym> symbols(1);
+    const char* const nids[] = {
+        "rNhWz+lvOMU", // _sceKernelSetThreadDtors
+        "pB-yGZ2nQ9o", // _sceKernelSetThreadAtexitCount
+        "WhCc1w3EhSI", // _sceKernelSetThreadAtexitReport
+        "959qrazPIrg", // sceKernelGetProcParam
+    };
+    for (const char* nid : nids) {
+        Elf64Sym symbol{};
+        symbol.name = static_cast<uint32_t>(strings.size());
+        symbol.info = 0x12; // STB_GLOBAL | STT_FUNC, undefined import
+        strings += nid;
+        strings.push_back('\0');
+        symbols.push_back(symbol);
+    }
+
+    const ElfDynamicEntry dynamicEntries[] = {
+        {DT_STRTAB_TAG, stringTableAddress},
+        {DT_STRSZ_TAG, strings.size()},
+        {DT_SYMTAB_TAG, symbolTableAddress},
+        {DT_SCE_SYMTABSZ_TAG, symbols.size() * sizeof(Elf64Sym)},
+        {DT_JMPREL_TAG, relocationAddress},
+        {DT_PLTRELSZ_TAG, sizeof(nids) / sizeof(nids[0]) * sizeof(Elf64Rela)},
+        {DT_PLTREL_TAG, 7},
+        {DT_NULL_TAG, 0}
+    };
+    ProgramHeader dynamic{};
+    dynamic.type = static_cast<uint32_t>(ProgramHeaderType::Dynamic);
+    dynamic.flags = static_cast<uint32_t>(ProgramHeaderFlags::Read);
+    dynamic.virtualAddress = dynamicAddress;
+    dynamic.memorySize = sizeof(dynamicEntries);
+    Store(image, sizeof(ElfHeader) + sizeof(ProgramHeader), dynamic);
+
+    if (spec.includeProcParamHeader) {
+        ProgramHeader procParam{};
+        procParam.type = static_cast<uint32_t>(ProgramHeaderType::SceProcParam);
+        procParam.flags = static_cast<uint32_t>(ProgramHeaderFlags::Read);
+        procParam.offset = procParamAddress;
+        procParam.virtualAddress = procParamAddress;
+        procParam.fileSize = sizeof(kProcParamTestFields);
+        procParam.memorySize = sizeof(kProcParamTestFields);
+        procParam.alignment = 8;
+        Store(image, sizeof(ElfHeader) + 2 * sizeof(ProgramHeader), procParam);
+    }
+
+    for (size_t index = 0; index < 4; ++index) {
+        const Elf64Rela relocation{gotAddress + index * sizeof(uint64_t),
+            (static_cast<uint64_t>(index + 1) << 32) | R_X86_64_JUMP_SLOT, 0};
+        Store(image, relocationAddress + index * sizeof(Elf64Rela), relocation);
+    }
+    std::memcpy(image.data() + stringTableAddress, strings.data(), strings.size());
+    std::memcpy(image.data() + symbolTableAddress, symbols.data(),
+                symbols.size() * sizeof(Elf64Sym));
+    std::memcpy(image.data() + dynamicAddress, dynamicEntries, sizeof(dynamicEntries));
+    for (size_t index = 0; index < 8; ++index) {
+        Store(image, procParamAddress + index * sizeof(uint64_t), kProcParamTestFields[index]);
+    }
+    Store(image, procParamAddress, spec.declaredSize);
+
+    std::vector<uint8_t> code;
+    auto append = [&](std::initializer_list<uint8_t> bytes) {
+        code.insert(code.end(), bytes);
+    };
+    auto append32 = [&](uint32_t value) {
+        const auto* raw = reinterpret_cast<const uint8_t*>(&value);
+        code.insert(code.end(), raw, raw + sizeof(value));
+    };
+    auto append64 = [&](uint64_t value) {
+        const auto* raw = reinterpret_cast<const uint8_t*>(&value);
+        code.insert(code.end(), raw, raw + sizeof(value));
+    };
+    auto callImport = [&](size_t importIndex, bool passArgument, uint64_t argument,
+                          uint64_t markerOffset) {
+        if (passArgument) {
+            append({0x48, 0xBF}); // mov rdi, imm64
+            append64(argument);
+        } else {
+            append({0x31, 0xFF}); // xor edi, edi
+        }
+        const uint64_t instructionEnd = entryAddress + code.size() + 7;
+        const uint64_t got = gotAddress + importIndex * sizeof(uint64_t);
+        append({0x48, 0x8B, 0x05}); // mov rax, [rip + GOT slot]
+        append32(static_cast<uint32_t>(got - instructionEnd));
+        append({0xFF, 0xD0}); // call rax
+        append({0x49, 0xBA}); // mov r10, marker address
+        append64(kProcParamTestMainBase + markerOffset);
+        append({0x49, 0x89, 0x02}); // mov [r10], rax
+    };
+    append({0x48, 0x83, 0xEC, 0x08}); // sub rsp, 8
+    callImport(0, true, kThreadDtorsCallback, kProcParamTestMarkerOffset + 0x00);
+    callImport(1, true, kThreadAtexitCountCallback, kProcParamTestMarkerOffset + 0x08);
+    callImport(2, true, kThreadAtexitReportCallback, kProcParamTestMarkerOffset + 0x10);
+    callImport(3, false, 0, kProcParamTestMarkerOffset + 0x18);
+    append({0x48, 0x83, 0xC4, 0x08}); // add rsp, 8
+    append({0x31, 0xC0}); // xor eax, eax
+    append({0xC3}); // ret
+    Require(code.size() <= dynamicAddress - entryAddress,
+        "synthetic proc_param entry code overlaps the dynamic segment");
+    std::memcpy(image.data() + entryAddress, code.data(), code.size());
+    return image;
+}
+
+void TestKernelProcParamAndThreadCallbacks() {
+    using Runtime::ExecutionOutcome;
+    using Layra::Libs::Kernel::KernelExports;
+    const auto root = std::filesystem::current_path() / "layra_kernel_proc_param";
+    std::error_code ignored;
+    std::filesystem::remove_all(root, ignored);
+    std::filesystem::create_directories(root);
+    struct Case {
+        const char* name;
+        bool includeHeader;
+        uint64_t declaredSize;
+        uint64_t expectedStateAddress;
+        uint64_t expectedReturnAddress;
+        bool expectedValid;
+    };
+    const Case cases[] = {
+        {"valid.bin", true, 0x40, kProcParamTestMainBase + kProcParamTestBlockOffset,
+            kProcParamTestMainBase + kProcParamTestBlockOffset, true},
+        {"missing.bin", false, 0x40, 0, 0, false},
+        {"invalid-size.bin", true, 0x20, kProcParamTestMainBase + kProcParamTestBlockOffset, 0, false},
+    };
+    try {
+        for (const auto& testCase : cases) {
+            const auto imagePath = root / testCase.name;
+            WriteMultiModuleFixture(imagePath, MakeProcParamTestElf(
+                {testCase.includeHeader, testCase.declaredSize}));
+            auto runtime = Runtime::LayraRuntime::CreateDefault();
+            runtime->SetModuleSearchPaths({root.string()});
+            const auto result = runtime->RunDetailed(imagePath.string());
+            Require(result.outcome == ExecutionOutcome::GuestReturned,
+                std::string(testCase.name) + " did not complete: " + result.diagnostic);
+            Require(result.guestResult == Layra::HLE::OrbisGen2Result::ORBIS_GEN2_OK,
+                std::string(testCase.name) + " returned a guest failure");
+
+            auto memory = runtime->GetVirtualMemory();
+            uint64_t markers[4] = {};
+            for (size_t index = 0; index < 4; ++index) {
+                Require(memory->TryRead(kProcParamTestMainBase + kProcParamTestMarkerOffset +
+                            index * sizeof(uint64_t),
+                        reinterpret_cast<uint8_t*>(&markers[index]), sizeof(uint64_t)),
+                    std::string(testCase.name) + " did not produce marker " + std::to_string(index));
+            }
+            Require(markers[0] == 0 && markers[1] == 0 && markers[2] == 0,
+                std::string(testCase.name) + " thread callback setter did not return 0 after storing");
+            Require(markers[3] == testCase.expectedReturnAddress,
+                std::string(testCase.name) + " GetProcParam returned " +
+                    std::to_string(markers[3]) + " instead of " +
+                    std::to_string(testCase.expectedReturnAddress));
+            if (!testCase.includeHeader) {
+                Require(markers[3] != 0xFFFFFFFF80020002ULL,
+                    "missing proc_param returned the kernel error code instead of null");
+            }
+
+            const auto state = KernelExports::GetProcessState();
+            Require(state.threadDtors == kThreadDtorsCallback &&
+                    state.threadAtexitCount == kThreadAtexitCountCallback &&
+                    state.threadAtexitReport == kThreadAtexitReportCallback,
+                std::string(testCase.name) + " thread callback registrations were not stored");
+            Require(state.procParamAddress == testCase.expectedStateAddress,
+                std::string(testCase.name) + " process state has the wrong proc_param address");
+            Require(state.procParamValid == testCase.expectedValid,
+                std::string(testCase.name) + " proc_param validation state was wrong");
+            Require(state.procParamSize == (testCase.includeHeader ? testCase.declaredSize : 0),
+                std::string(testCase.name) + " proc_param size was not captured from guest memory");
+            if (testCase.expectedValid) {
+                for (size_t index = 0; index < 8; ++index) {
+                    uint64_t value = 0;
+                    Require(memory->TryRead(markers[3] + index * sizeof(uint64_t),
+                                reinterpret_cast<uint8_t*>(&value), sizeof(value)),
+                        "could not read proc_param field " + std::to_string(index) + " through guest memory");
+                    Require(value == kProcParamTestFields[index],
+                        "proc_param field " + std::to_string(index) + " did not read back from guest memory");
+                }
+            }
+            memory.reset();
+            runtime.reset();
+            RequireGuestImageReleased();
+        }
+    } catch (...) {
+        KernelExports::ResetProcessState();
+        std::filesystem::remove_all(root, ignored);
+        throw;
+    }
+    KernelExports::ResetProcessState();
+    std::filesystem::remove_all(root, ignored);
 }
 
 void TestObservedSceDependencyMetadata() {
@@ -3090,6 +3331,11 @@ int main(int argc, char** argv) {
         if (argc > 1 && std::string(argv[1]) == "--guest-libc") {
             TestGuestLibcPrxLoading();
             std::cout << "LayraPS5 guest libc.prx loading test passed.\n";
+            return 0;
+        }
+        if (argc > 1 && std::string(argv[1]) == "--kernel-proc-param") {
+            TestKernelProcParamAndThreadCallbacks();
+            std::cout << "LayraPS5 kernel proc_param and thread callback test passed.\n";
             return 0;
         }
         if (argc > 1 && std::string(argv[1]) == "--module-init-cancel") {

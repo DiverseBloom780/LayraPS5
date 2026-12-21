@@ -251,6 +251,7 @@ bool LayraRuntime::Shutdown() {
         HLE::HleDataSymbols::SetActive(nullptr);
     }
     hleDataSymbols_.Shutdown();
+    Libs::Kernel::KernelExports::ResetProcessState();
     if (graphicsService_) graphicsService_->Shutdown();
     if (audioOutService_) audioOutService_->Reset();
     if (padService_) padService_->Reset();
@@ -793,6 +794,7 @@ std::shared_ptr<std::atomic_bool> LayraRuntime::BeginRun() {
     // retain the previous title's frame; a failed submission/flip during this
     // run still preserves the frame that this run published.
     Libs::VideoOut::VideoOutService::Instance().Reset();
+    Libs::Kernel::KernelExports::ResetProcessState();
     if (graphicsService_) graphicsService_->OnRunStart();
     return token;
 }
@@ -882,6 +884,35 @@ RuntimeExecutionResult LayraRuntime::ExecuteReserved(
         auto process = LoadImage(ebootPath);
         auto image = process.mainImage;
         stillLoading = false;
+        // Bind the main image's real proc_param block for this run before any
+        // dependency initializer can call sceKernelGetProcParam. The size at
+        // +0 is read through guest memory and validated there.
+        Libs::Kernel::KernelExports::ProcessState processState;
+        processState.procParamAddress = image->ProcParamAddress();
+        if (processState.procParamAddress != 0 &&
+            virtualMemory_->TryRead(processState.procParamAddress,
+                reinterpret_cast<uint8_t*>(&processState.procParamSize),
+                sizeof(processState.procParamSize))) {
+            processState.procParamValid =
+                processState.procParamSize >= Libs::Kernel::KernelExports::kProcParamMinimumSize;
+        }
+        Libs::Kernel::KernelExports::SetProcessState(processState);
+        LOG_INFO("RUNTIME", "Main module proc_param address=0x" +
+            [&] { std::ostringstream out; out << std::hex << processState.procParamAddress; return out.str(); }() +
+            " size=0x" +
+            [&] { std::ostringstream out; out << std::hex << processState.procParamSize; return out.str(); }() +
+            (processState.procParamAddress == 0 ? " (absent)" :
+                processState.procParamValid ? " (valid)" : " (invalid)"));
+        EmitDiagnostic("loader", "proc_param",
+            processState.procParamAddress == 0 ? "main module has no proc_param" :
+            processState.procParamValid ? "main module proc_param validated" :
+            "main module proc_param rejected", {
+                {"address", Hex(processState.procParamAddress)},
+                {"size", Hex(processState.procParamSize)},
+                {"size_decimal", std::to_string(processState.procParamSize)},
+                {"present", processState.procParamAddress != 0 ? "true" : "false"},
+                {"valid", processState.procParamValid ? "true" : "false"},
+            });
         emitPhase("load");
         // sceKernelDlsym must see the modules loaded for this run. The guard
         // clears the process-global resolver on every return path.
