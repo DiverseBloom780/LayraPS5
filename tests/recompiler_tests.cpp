@@ -1964,6 +1964,179 @@ void TestPthreadMutexObjectModel() {
         "lock on unreadable mutex storage did not return memory fault");
 }
 
+void TestPthreadCondObjectModel() {
+    auto memory = std::make_shared<NativeVirtualMemory>();
+    constexpr uint64_t kScratch = 0x0000600000000000ULL;
+    memory->Map(kScratch, 0x1000, 0, nullptr, 0,
+        Loader::ProgramHeaderFlags::Read | Loader::ProgramHeaderFlags::Write);
+    HLE::ModuleManager registry;
+    Libs::Kernel::KernelExports::RegisterExports(registry);
+    auto findExport = [&](const char* name) {
+        HLE::ExportedFunction function;
+        Require(registry.TryGetExportByName(name, function),
+            std::string("missing condition export ") + name);
+        return function;
+    };
+    HLE::ExportedFunction condInit = findExport("pthread_cond_init");
+    HLE::ExportedFunction condDestroy = findExport("pthread_cond_destroy");
+    HLE::ExportedFunction condWait = findExport("pthread_cond_wait");
+    HLE::ExportedFunction condSignal = findExport("pthread_cond_signal");
+    HLE::ExportedFunction condBroadcast = findExport("pthread_cond_broadcast");
+    HLE::ExportedFunction mutexLock = findExport("pthread_mutex_lock");
+    HLE::ExportedFunction mutexUnlock = findExport("pthread_mutex_unlock");
+    auto token = std::make_shared<std::atomic_bool>(false);
+    HLE::CpuContext context(*memory, Generation::Gen5, token);
+    auto invoke = [&](const HLE::ExportedFunction& function, uint64_t address,
+                      uint64_t second = 0) {
+        context.SetReg(CpuRegister::Rdi, address);
+        context.SetReg(CpuRegister::Rsi, second);
+        (void)function.handler(context);
+        return context.GetReg(CpuRegister::Rax);
+    };
+    const uint64_t notFound = static_cast<uint64_t>(static_cast<int64_t>(
+        HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_FOUND));
+    const uint64_t memoryFault = static_cast<uint64_t>(static_cast<int64_t>(
+        HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT));
+    const uint64_t invalidArgument = static_cast<uint64_t>(static_cast<int64_t>(
+        HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_INVALID_ARGUMENT));
+    const uint64_t canceled = static_cast<uint64_t>(static_cast<int64_t>(
+        HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_CANCELED));
+
+    const uint64_t storage1 = kScratch + 0x100;
+    const uint64_t storage2 = kScratch + 0x120;
+    const uint64_t zeroBroadcast = kScratch + 0x140;
+    const uint64_t zeroSignal = kScratch + 0x148;
+    const uint64_t zeroWait = kScratch + 0x150;
+    const uint64_t mutexStorage = kScratch + 0x180;
+    const uint64_t magicStorage = kScratch + 0x1A0;
+    Require(invoke(condInit, storage1) == 0, "cond init failed");
+    uint64_t object1 = 0;
+    Require(memory->TryRead(storage1, reinterpret_cast<uint8_t*>(&object1), sizeof(object1)),
+        "cond storage was not readable");
+    Require(object1 != 0 && object1 != storage1,
+        "cond init did not store a distinct guest pointer");
+    uint64_t objectWord = 0;
+    uint32_t laneWord = 0;
+    uint32_t tailWord = 0;
+    Require(memory->TryRead(object1, reinterpret_cast<uint8_t*>(&objectWord), sizeof(objectWord)) &&
+            objectWord == 0 &&
+            memory->TryRead(object1 + 0x20, reinterpret_cast<uint8_t*>(&laneWord), sizeof(laneWord)) &&
+            laneWord == 0 &&
+            memory->TryRead(object1 + 0x3C, reinterpret_cast<uint8_t*>(&tailWord), sizeof(tailWord)) &&
+            tailWord == 0,
+        "cond object was not zeroed guest memory of at least 0x40 bytes");
+    const uint32_t marker = 0x200;
+    Require(memory->TryWrite(object1 + 0x20, reinterpret_cast<const uint8_t*>(&marker), sizeof(marker)) &&
+            memory->TryRead(object1 + 0x20, reinterpret_cast<uint8_t*>(&laneWord), sizeof(laneWord)) &&
+            laneWord == marker &&
+            memory->TryRead(object1 + 0x3C, reinterpret_cast<uint8_t*>(&tailWord), sizeof(tailWord)),
+        "cond object at +0x20 was not readable/writable guest memory of at least 0x40 bytes");
+
+    Require(invoke(condInit, storage2) == 0, "second cond init failed");
+    uint64_t object2 = 0;
+    Require(memory->TryRead(storage2, reinterpret_cast<uint8_t*>(&object2), sizeof(object2)) &&
+            object2 != 0 && object2 != object1,
+        "two conds did not get distinct guest objects");
+    Require(invoke(condSignal, storage1) == 0, "cond signal via pointer failed");
+    Require(invoke(condBroadcast, storage2) == 0, "cond broadcast via pointer failed");
+
+    Require(invoke(condBroadcast, zeroBroadcast) == 0,
+        "broadcast on zero-initialized cond did not lazily initialize it");
+    uint64_t broadcastObject = 0;
+    Require(memory->TryRead(zeroBroadcast, reinterpret_cast<uint8_t*>(&broadcastObject), sizeof(broadcastObject)) &&
+            broadcastObject != 0 && broadcastObject != zeroBroadcast &&
+            broadcastObject != object1 && broadcastObject != object2,
+        "lazy cond broadcast did not store a distinct guest cond pointer");
+    uint64_t broadcastWord = 0;
+    Require(memory->TryRead(broadcastObject, reinterpret_cast<uint8_t*>(&broadcastWord), sizeof(broadcastWord)) &&
+            broadcastWord == 0,
+        "lazy cond object was not zeroed guest memory");
+    Require(invoke(condSignal, zeroSignal) == 0,
+        "signal on zero-initialized cond did not lazily initialize it");
+    uint64_t signalObject = 0;
+    Require(memory->TryRead(zeroSignal, reinterpret_cast<uint8_t*>(&signalObject), sizeof(signalObject)) &&
+            signalObject != 0 && signalObject != zeroSignal &&
+            signalObject != object1 && signalObject != object2 &&
+            signalObject != broadcastObject,
+        "lazy cond signal did not store a distinct guest cond pointer");
+
+    // Condition wait on zero-initialized storage must lazily create the guest
+    // object and block until its cancellation timeout expires.
+    std::atomic_bool waiterStarted{false};
+    std::atomic_bool waiterFinished{false};
+    std::atomic<uint64_t> waiterResult{0};
+    std::atomic<uint64_t> waiterUnlockResult{1};
+    std::thread waiter([&] {
+        HLE::CpuContext other(*memory, Generation::Gen5, token);
+        other.SetReg(CpuRegister::Rdi, mutexStorage);
+        (void)mutexLock.handler(other);
+        Require(other.GetReg(CpuRegister::Rax) == 0,
+            "cond waiter could not lazily lock its mutex");
+        other.SetReg(CpuRegister::Rdi, zeroWait);
+        other.SetReg(CpuRegister::Rsi, mutexStorage);
+        waiterStarted.store(true, std::memory_order_release);
+        (void)condWait.handler(other);
+        waiterResult.store(other.GetReg(CpuRegister::Rax), std::memory_order_release);
+        other.SetReg(CpuRegister::Rdi, mutexStorage);
+        (void)mutexUnlock.handler(other);
+        waiterUnlockResult.store(other.GetReg(CpuRegister::Rax), std::memory_order_release);
+        waiterFinished.store(true, std::memory_order_release);
+    });
+    while (!waiterStarted.load(std::memory_order_acquire))
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    Require(!waiterFinished.load(std::memory_order_acquire),
+        "cond wait on zero-initialized storage returned before its timeout");
+    token->store(true, std::memory_order_release);
+    waiter.join();
+    Require(waiterResult.load(std::memory_order_acquire) == canceled,
+        "cond wait on zero-initialized storage was not canceled by its timeout");
+    Require(waiterUnlockResult.load(std::memory_order_acquire) == 0,
+        "cond wait on zero-initialized storage did not reacquire the mutex");
+    token->store(false, std::memory_order_release);
+    uint64_t waitObject = 0;
+    Require(memory->TryRead(zeroWait, reinterpret_cast<uint8_t*>(&waitObject), sizeof(waitObject)) &&
+            waitObject != 0 && waitObject != zeroWait && waitObject != object1 &&
+            waitObject != object2 && waitObject != broadcastObject &&
+            waitObject != signalObject,
+        "lazy cond wait did not store a distinct guest cond pointer");
+
+    Require(invoke(condDestroy, storage1) == 0, "cond destroy failed");
+    Require(invoke(condBroadcast, storage1) == notFound,
+        "broadcast after destroy did not return the documented not-found error");
+    Require(invoke(condSignal, storage1) == notFound,
+        "signal after destroy did not return the documented not-found error");
+    Require(invoke(condWait, storage1, mutexStorage) == notFound,
+        "wait after destroy did not return the documented not-found error");
+    Require(invoke(condDestroy, storage1) == notFound,
+        "second cond destroy did not return the documented not-found error");
+
+    const uint64_t magic = 0x4D757465784D7574ULL;
+    Require(memory->TryWrite(magicStorage, reinterpret_cast<const uint8_t*>(&magic), sizeof(magic)),
+        "magic cond storage was not writable");
+    Require(invoke(condBroadcast, magicStorage) == notFound,
+        "broadcast on invalid cond storage did not return the documented not-found error");
+    Require(invoke(condSignal, magicStorage) == notFound,
+        "signal on invalid cond storage did not return the documented not-found error");
+    Require(invoke(condDestroy, magicStorage) == notFound,
+        "destroy on invalid cond storage did not return the documented not-found error");
+
+    Require(invoke(condInit, 0) == invalidArgument,
+        "cond init on null storage did not return invalid argument");
+    Require(invoke(condInit, kScratch + 0x2000) == memoryFault,
+        "cond init on unreadable storage did not return memory fault");
+    Require(invoke(condBroadcast, kScratch + 0x2000) == memoryFault,
+        "broadcast on unreadable cond storage did not return memory fault");
+    Require(invoke(condSignal, kScratch + 0x2000) == memoryFault,
+        "signal on unreadable cond storage did not return memory fault");
+    Require(invoke(condWait, kScratch + 0x2000, mutexStorage) == memoryFault,
+        "wait on unreadable cond storage did not return memory fault");
+    Require(invoke(condWait, storage2, kScratch + 0x2000) == memoryFault,
+        "wait with unreadable mutex storage did not return memory fault");
+    Require(invoke(condDestroy, kScratch + 0x2000) == memoryFault,
+        "destroy on unreadable cond storage did not return memory fault");
+}
+
 void TestAvx() {
     if (!HostSupportsAvx()) {
         std::cout << "SKIP: host CPU does not expose AVX/YMM state\n";
@@ -4630,6 +4803,7 @@ int main(int argc, char** argv) {
         else if (test == "avx") TestAvx();
         else if (test == "threading") TestGuestThreads();
         else if (test == "mutex") TestPthreadMutexObjectModel();
+        else if (test == "cond") TestPthreadCondObjectModel();
         else if (test == "cmov") TestCmov();
         else if (test == "bls") TestBls();
         else if (test == "high_byte") TestHighByteRegisters();

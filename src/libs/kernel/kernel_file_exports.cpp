@@ -7,6 +7,7 @@
 
 #include <cerrno>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
 #include <new>
 #include <stdexcept>
@@ -87,6 +88,9 @@ void KernelFileExports::RegisterExports(ModuleManager& manager,
     const auto write = [fileSystem](CpuContext& ctx) {
         return KernelWrite(ctx, *fileSystem);
     };
+    const auto posixWrite = [fileSystem](CpuContext& ctx) {
+        return PosixWrite(ctx, *fileSystem);
+    };
 
     manager.RegisterExport({"1G3lF1Gg1k8", "sceKernelOpen", "libKernel",
         Generation::Gen4 | Generation::Gen5, open});
@@ -102,6 +106,8 @@ void KernelFileExports::RegisterExports(ModuleManager& manager,
         Generation::Gen4 | Generation::Gen5, lseek});
     manager.RegisterExport({"4wSze92BhLI", "sceKernelWrite", "libKernel",
         Generation::Gen4 | Generation::Gen5, write});
+    manager.RegisterExport({"FxVZqBAA7ks", "_write", "libKernel",
+        Generation::Gen4 | Generation::Gen5, posixWrite});
 }
 
 int KernelFileExports::KernelOpen(CpuContext& ctx, GuestFileSystem& files) {
@@ -162,14 +168,18 @@ int KernelFileExports::KernelRead(CpuContext& ctx, GuestFileSystem& files) {
     return Succeed(ctx, static_cast<uint64_t>(read));
 }
 
-int KernelFileExports::KernelWrite(CpuContext& ctx, GuestFileSystem& files) {
+namespace {
+
+int WriteGuest(CpuContext& ctx, GuestFileSystem& files, bool consoleDescriptors) {
     const int32_t handle = static_cast<int32_t>(ctx[CpuRegister::Rdi]);
     const uint64_t bufferAddress = ctx[CpuRegister::Rsi];
     const uint64_t requested = ctx[CpuRegister::Rdx];
     if (requested > kMaxGuestTransfer) return Fail(ctx, EINVAL);
     const size_t count = static_cast<size_t>(requested);
+    const bool console = consoleDescriptors && (handle == 1 || handle == 2);
     int error = 0;
     if (count == 0) {
+        if (console) return Succeed(ctx, 0);
         if (files.Write(handle, nullptr, 0, error) < 0) return Fail(ctx, error ? error : EBADF);
         return Succeed(ctx, 0);
     }
@@ -184,9 +194,28 @@ int KernelFileExports::KernelWrite(CpuContext& ctx, GuestFileSystem& files) {
     if (!ctx.Memory().TryRead(bufferAddress, buffer.data(), count)) {
         return Fail(ctx, EFAULT);
     }
+    if (console) {
+        // Guest stdout/stderr goes directly to the host streams so guest libc
+        // messages are visible in the same output as emulator diagnostics.
+        FILE* stream = handle == 1 ? stdout : stderr;
+        const size_t written = std::fwrite(buffer.data(), 1, count, stream);
+        std::fflush(stream);
+        if (written == 0) return Fail(ctx, EIO);
+        return Succeed(ctx, static_cast<uint64_t>(written));
+    }
     const int64_t written = files.Write(handle, buffer.data(), count, error);
     if (written < 0) return Fail(ctx, error ? error : EIO);
     return Succeed(ctx, static_cast<uint64_t>(written));
+}
+
+} // namespace
+
+int KernelFileExports::KernelWrite(CpuContext& ctx, GuestFileSystem& files) {
+    return WriteGuest(ctx, files, false);
+}
+
+int KernelFileExports::PosixWrite(CpuContext& ctx, GuestFileSystem& files) {
+    return WriteGuest(ctx, files, true);
 }
 
 int KernelFileExports::KernelLseek(CpuContext& ctx, GuestFileSystem& files) {

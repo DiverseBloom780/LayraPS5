@@ -136,7 +136,8 @@ void TestGuestFileExports() {
     const char* nidRead = "Cg4srZ6TKbU";
     const char* nidLseek = "oib76F-12fk";
     const char* nidWrite = "4wSze92BhLI";
-    for (const char* nid : {nidOpen, nidClose, nidStat, nidFstat, nidRead, nidLseek, nidWrite}) {
+    const char* nidPosixWrite = "FxVZqBAA7ks";
+    for (const char* nid : {nidOpen, nidClose, nidStat, nidFstat, nidRead, nidLseek, nidWrite, nidPosixWrite}) {
         HLE::ExportedFunction function;
         Require(manager.TryGetExport(nid, HLE::Generation::Gen5, function),
                 std::string("unregistered file NID ") + nid);
@@ -236,6 +237,45 @@ void TestGuestFileExports() {
     Require(!result.threw && result.guestRax == static_cast<uint64_t>(-1) &&
                 GuestErrno(memory) == EFAULT,
             "unmapped stat destination did not report EFAULT");
+
+    // _write routes fd 1/2 to host output and other descriptors through the
+    // existing guest descriptor table. Bad descriptors and bad buffers fail.
+    WriteString(memory, kStrings, "/savedata0/posix.bin");
+    SetArgs(context, kStrings, Libs::Kernel::kGuestOReadWrite |
+        Libs::Kernel::kGuestOCreate | Libs::Kernel::kGuestOTruncate, 0644);
+    result = Invoke(manager, nidOpen, context);
+    Require(!result.threw && result.guestRax > 0, "posix write open failed");
+    const uint64_t posixFd = result.guestRax;
+    Require(memory.TryWrite(kBuffer, reinterpret_cast<const uint8_t*>("posix"), 5),
+            "could not prepare posix guest buffer");
+    SetArgs(context, posixFd, kBuffer, 5);
+    result = Invoke(manager, nidPosixWrite, context);
+    Require(!result.threw && result.guestRax == 5,
+            "_write through a guest descriptor did not report five bytes");
+    SetArgs(context, posixFd);
+    result = Invoke(manager, nidClose, context);
+    Require(!result.threw && result.guestRax == 0, "posix descriptor close failed");
+
+    Require(memory.TryWrite(kBuffer, reinterpret_cast<const uint8_t*>("fd2"), 3),
+            "could not prepare guest stderr buffer");
+    SetArgs(context, 2, kBuffer, 3);
+    result = Invoke(manager, nidPosixWrite, context);
+    Require(!result.threw && result.guestRax == 3,
+            "_write to fd 2 did not report three bytes");
+    SetArgs(context, 1, kBuffer, 3);
+    result = Invoke(manager, nidPosixWrite, context);
+    Require(!result.threw && result.guestRax == 3,
+            "_write to fd 1 did not report three bytes");
+    SetArgs(context, 77, kBuffer, 3);
+    result = Invoke(manager, nidPosixWrite, context);
+    Require(!result.threw && result.guestRax == static_cast<uint64_t>(-1) &&
+                GuestErrno(memory) == EBADF,
+            "_write on an unknown descriptor did not report EBADF");
+    SetArgs(context, 2, kUnmapped, 3);
+    result = Invoke(manager, nidPosixWrite, context);
+    Require(!result.threw && result.guestRax == static_cast<uint64_t>(-1) &&
+                GuestErrno(memory) == EFAULT,
+            "_write with an unreadable buffer did not report EFAULT");
 
     files->Reset();
     std::filesystem::remove_all(base, ec);
