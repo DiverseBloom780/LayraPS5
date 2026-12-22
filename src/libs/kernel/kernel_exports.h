@@ -36,6 +36,10 @@ public:
         uint64_t threadDtors = 0;
         uint64_t threadAtexitCount = 0;
         uint64_t threadAtexitReport = 0;
+        // Incremented by _sceKernelRtldThreadAtexitIncrement. It is kept
+        // next to the libc thread-atexit callback registrations because both
+        // describe the process's thread-teardown atexit state.
+        uint64_t rtldThreadAtexitCount = 0;
         // Application heap API pointer registered by libc. Rtld allocation
         // still uses the emulator default heap; routing allocation through
         // this API is deferred.
@@ -53,6 +57,7 @@ private:
     static int SetThreadDtors(HLE::CpuContext& ctx);
     static int SetThreadAtexitCount(HLE::CpuContext& ctx);
     static int SetThreadAtexitReport(HLE::CpuContext& ctx);
+    static int RtldThreadAtexitIncrement(HLE::CpuContext& ctx);
     static int GetProcParam(HLE::CpuContext& ctx);
     static int GetSanitizerMallocReplaceExternal(HLE::CpuContext& ctx);
     static int GetSanitizerNewReplaceExternal(HLE::CpuContext& ctx);

@@ -30,6 +30,7 @@ private:
     static int KernelClose(HLE::CpuContext& ctx, GuestFileSystem& files);
     static int KernelRead(HLE::CpuContext& ctx, GuestFileSystem& files);
     static int KernelWrite(HLE::CpuContext& ctx, GuestFileSystem& files);
+    static int PosixOpen(HLE::CpuContext& ctx, GuestFileSystem& files);
     static int PosixWrite(HLE::CpuContext& ctx, GuestFileSystem& files);
     static int KernelLseek(HLE::CpuContext& ctx, GuestFileSystem& files);
     static int KernelFstat(HLE::CpuContext& ctx, GuestFileSystem& files);

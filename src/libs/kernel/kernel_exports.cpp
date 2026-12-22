@@ -236,6 +236,7 @@ void KernelExports::RegisterExports(HLE::ModuleManager& manager) {
     manager.RegisterExport({"rNhWz+lvOMU", "_sceKernelSetThreadDtors", "libKernel", Generation::Gen4 | Generation::Gen5, SetThreadDtors});
     manager.RegisterExport({"pB-yGZ2nQ9o", "_sceKernelSetThreadAtexitCount", "libKernel", Generation::Gen4 | Generation::Gen5, SetThreadAtexitCount});
     manager.RegisterExport({"WhCc1w3EhSI", "_sceKernelSetThreadAtexitReport", "libKernel", Generation::Gen4 | Generation::Gen5, SetThreadAtexitReport});
+    manager.RegisterExport({"Tz4RNUCBbGI", "_sceKernelRtldThreadAtexitIncrement", "libKernel", Generation::Gen4 | Generation::Gen5, RtldThreadAtexitIncrement});
     manager.RegisterExport({"959qrazPIrg", "sceKernelGetProcParam", "libKernel", Generation::Gen4 | Generation::Gen5, GetProcParam});
     manager.RegisterExport({"py6L8jiVAN8", "sceKernelGetSanitizerMallocReplaceExternal", "libKernel", Generation::Gen4 | Generation::Gen5, GetSanitizerMallocReplaceExternal});
     manager.RegisterExport({"bnZxYgAFeA0", "sceKernelGetSanitizerNewReplaceExternal", "libKernel", Generation::Gen4 | Generation::Gen5, GetSanitizerNewReplaceExternal});
@@ -247,6 +248,9 @@ void KernelExports::RegisterExports(HLE::ModuleManager& manager) {
     manager.RegisterExport({"Qhv5ARAoOEc", "sceKernelRemoveExceptionHandler", "libKernel", Generation::Gen4 | Generation::Gen5, RemoveExceptionHandler});
     manager.RegisterExport({"il03nluKfMk", "sceKernelRaiseException", "libKernel", Generation::Gen4 | Generation::Gen5, RaiseException});
     manager.RegisterExport({"bzQExy189ZI", "_init_env", "libc", Generation::Gen4 | Generation::Gen5, InitEnv});
+    // Diagnostic-only tap: logs args and return address, preserves the
+    // unresolved-import error, and does not load a sysmodule.
+    manager.RegisterExport({"g8cM39EUZ6o", "sceSysmoduleLoadModule", "libSceSysmodule", Generation::Gen4 | Generation::Gen5, SysmoduleLoadModule});
 
     // Verified pthread/synchronization NIDs from the pinned SharpEmu reference.
     manager.RegisterExport({"OxhIB8LB-PQ", "pthread_create", "libKernel", Generation::Gen4 | Generation::Gen5, PthreadCreate});
@@ -329,6 +333,18 @@ int KernelExports::SetThreadAtexitReport(HLE::CpuContext& ctx) {
     {
         std::lock_guard<std::mutex> lock(g_processStateMutex);
         g_processState.threadAtexitReport = callback;
+    }
+    ctx.SetReg(HLE::CpuRegister::Rax, 0);
+    return 0;
+}
+
+int KernelExports::RtldThreadAtexitIncrement(HLE::CpuContext& ctx) {
+    // The reference increments the module-local thread destructor count after
+    // matching the caller's module address and returns 0. Layra keeps the
+    // process-wide count in the same state as the thread atexit callbacks.
+    {
+        std::lock_guard<std::mutex> lock(g_processStateMutex);
+        ++g_processState.rtldThreadAtexitCount;
     }
     ctx.SetReg(HLE::CpuRegister::Rax, 0);
     return 0;
@@ -472,7 +488,21 @@ int KernelExports::Getpid(HLE::CpuContext& ctx) {
 }
 
 int KernelExports::SysmoduleLoadModule(HLE::CpuContext& ctx) {
-    return ctx.SetReturn(HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_IMPLEMENTED);
+    const uint64_t moduleId = ctx[HLE::CpuRegister::Rdi];
+    uint64_t caller = 0;
+    (void)ctx.TryReadUInt64(ctx[HLE::CpuRegister::Rsp], caller);
+    std::ostringstream message;
+    message << "sceSysmoduleLoadModule diagnostic hit (NID g8cM39EUZ6o): module_id=0x"
+            << std::hex << (moduleId & 0xFFFF) << " args=" << std::hex
+            << ctx[HLE::CpuRegister::Rdi] << "," << ctx[HLE::CpuRegister::Rsi] << ","
+            << ctx[HLE::CpuRegister::Rdx] << "," << ctx[HLE::CpuRegister::Rcx] << ","
+            << ctx[HLE::CpuRegister::R8] << "," << ctx[HLE::CpuRegister::R9]
+            << " caller=0x" << caller;
+    HLE::HleDiagnostics::WriteInfo(HLE::HleDiagnostic::ImportResolution, message.str());
+    // Do not implement sysmodule loading yet; keep the previous unresolved
+    // import result rather than claiming the module loaded.
+    ctx.SetReturn(HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_FOUND);
+    return static_cast<int>(HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_FOUND);
 }
 
 int KernelExports::PthreadCreate(HLE::CpuContext& ctx) {

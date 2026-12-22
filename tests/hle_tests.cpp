@@ -17,6 +17,7 @@
 #include "core/cpu/recompiler/recompiler_backend.h"
 #endif
 #include <array>
+#include <cerrno>
 #include <cmath>
 #include <cstring>
 #include <iostream>
@@ -150,6 +151,98 @@ void TestRegisteredExports() {
     result = HLE::InvokeHleHandler(directSizeExport, context);
     Require(!result.threw && result.guestRax == 16ull * 1024ull * 1024ull * 1024ull,
             "direct memory size did not report the 16 GiB reference window");
+
+    // clock_gettime writes {tv_sec, tv_nsec} for realtime and monotonic clocks
+    // and fails with -1 plus errno for a null/bad pointer or bad clock id.
+    HLE::ExportedFunction clockExport;
+    Require(manager.TryGetExport("lLMT9vJAck0", HLE::Generation::Gen5, clockExport),
+            "clock_gettime export was not registered");
+    const uint64_t timespecAddress = TestMemory::kBase + 0x200;
+    const uint64_t errnoAddress = TestMemory::kBase + 0x140;
+    context.fsBase = TestMemory::kBase + 0x100;
+    const auto readTimespec = [&](int64_t& seconds, int64_t& nanoseconds) {
+        Require(memory.TryRead(timespecAddress, reinterpret_cast<uint8_t*>(&seconds), 8) &&
+                memory.TryRead(timespecAddress + 8, reinterpret_cast<uint8_t*>(&nanoseconds), 8),
+                "clock_gettime did not write a readable timespec");
+    };
+    const auto readErrno = [&]() {
+        int32_t value = 0;
+        Require(memory.TryRead(errnoAddress, reinterpret_cast<uint8_t*>(&value), 4),
+                "clock_gettime errno slot was not readable");
+        return value;
+    };
+    context.SetReg(HLE::CpuRegister::Rdi, 0); // CLOCK_REALTIME
+    context.SetReg(HLE::CpuRegister::Rsi, timespecAddress);
+    result = HLE::InvokeHleHandler(clockExport, context);
+    Require(!result.threw && result.guestRax == 0, "clock_gettime(CLOCK_REALTIME) failed");
+    int64_t realtimeSeconds = 0, realtimeNanoseconds = 0;
+    readTimespec(realtimeSeconds, realtimeNanoseconds);
+    Require(realtimeSeconds > 1600000000LL, "CLOCK_REALTIME seconds were not epoch time");
+    Require(realtimeNanoseconds >= 0 && realtimeNanoseconds < 1000000000LL,
+            "CLOCK_REALTIME nanoseconds were out of range");
+
+    context.SetReg(HLE::CpuRegister::Rdi, 4); // CLOCK_MONOTONIC
+    result = HLE::InvokeHleHandler(clockExport, context);
+    Require(!result.threw && result.guestRax == 0, "clock_gettime(CLOCK_MONOTONIC) failed");
+    int64_t monotonicSeconds = 0, monotonicNanoseconds = 0;
+    readTimespec(monotonicSeconds, monotonicNanoseconds);
+    Require(monotonicSeconds >= 0 && monotonicNanoseconds >= 0 &&
+            monotonicNanoseconds < 1000000000LL,
+            "CLOCK_MONOTONIC timespec was out of range");
+    context.SetReg(HLE::CpuRegister::Rdi, 4);
+    result = HLE::InvokeHleHandler(clockExport, context);
+    Require(!result.threw && result.guestRax == 0, "second clock_gettime(CLOCK_MONOTONIC) failed");
+    int64_t laterSeconds = 0, laterNanoseconds = 0;
+    readTimespec(laterSeconds, laterNanoseconds);
+    Require(laterSeconds > monotonicSeconds ||
+            (laterSeconds == monotonicSeconds && laterNanoseconds >= monotonicNanoseconds),
+            "CLOCK_MONOTONIC went backwards");
+
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    context.SetReg(HLE::CpuRegister::Rsi, 0);
+    result = HLE::InvokeHleHandler(clockExport, context);
+    Require(!result.threw && result.guestRax == static_cast<uint64_t>(-1) &&
+            readErrno() == EFAULT, "clock_gettime(null) did not report EFAULT");
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    context.SetReg(HLE::CpuRegister::Rsi, 0x900000);
+    result = HLE::InvokeHleHandler(clockExport, context);
+    Require(!result.threw && result.guestRax == static_cast<uint64_t>(-1) &&
+            readErrno() == EFAULT, "clock_gettime(unmapped) did not report EFAULT");
+    context.SetReg(HLE::CpuRegister::Rdi, 0x12345);
+    context.SetReg(HLE::CpuRegister::Rsi, timespecAddress);
+    result = HLE::InvokeHleHandler(clockExport, context);
+    Require(!result.threw && result.guestRax == static_cast<uint64_t>(-1) &&
+            readErrno() == EINVAL, "clock_gettime(bad clock) did not report EINVAL");
+    context.fsBase = 0;
+
+    // _sceKernelRtldThreadAtexitIncrement increments the process-state count
+    // beside the libc thread-atexit callback registrations and returns 0.
+    Libs::Kernel::KernelExports::ResetProcessState();
+    HLE::ExportedFunction setAtexitExport;
+    HLE::ExportedFunction rtldIncrementExport;
+    Require(manager.TryGetExport("pB-yGZ2nQ9o", HLE::Generation::Gen5, setAtexitExport) &&
+            manager.TryGetExport("Tz4RNUCBbGI", HLE::Generation::Gen5, rtldIncrementExport),
+            "rtld thread-atexit exports were not registered");
+    constexpr uint64_t kThreadAtexitCallback = 0x1122334455667788ULL;
+    context.SetReg(HLE::CpuRegister::Rdi, kThreadAtexitCallback);
+    result = HLE::InvokeHleHandler(setAtexitExport, context);
+    Require(!result.threw && result.guestRax == 0,
+            "_sceKernelSetThreadAtexitCount failed");
+    context.SetReg(HLE::CpuRegister::Rdi, 0x800000000ULL);
+    result = HLE::InvokeHleHandler(rtldIncrementExport, context);
+    Require(!result.threw && result.guestRax == 0,
+            "_sceKernelRtldThreadAtexitIncrement did not return 0");
+    result = HLE::InvokeHleHandler(rtldIncrementExport, context);
+    Require(!result.threw && result.guestRax == 0,
+            "second _sceKernelRtldThreadAtexitIncrement did not return 0");
+    const auto processState = Libs::Kernel::KernelExports::GetProcessState();
+    Require(processState.rtldThreadAtexitCount == 2,
+            "_sceKernelRtldThreadAtexitIncrement did not increment process state");
+    Require(processState.threadAtexitCount == kThreadAtexitCallback,
+            "rtld increment disturbed the thread atexit callback registration");
+    Libs::Kernel::KernelExports::ResetProcessState();
+    Require(Libs::Kernel::KernelExports::GetProcessState().rtldThreadAtexitCount == 0,
+            "ResetProcessState did not clear the rtld thread atexit count");
 }
 
 void TestHleDataSymbols() {

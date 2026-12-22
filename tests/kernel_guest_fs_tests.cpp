@@ -136,8 +136,10 @@ void TestGuestFileExports() {
     const char* nidRead = "Cg4srZ6TKbU";
     const char* nidLseek = "oib76F-12fk";
     const char* nidWrite = "4wSze92BhLI";
+    const char* nidPosixOpen = "6c3rCVE-fTU";
     const char* nidPosixWrite = "FxVZqBAA7ks";
-    for (const char* nid : {nidOpen, nidClose, nidStat, nidFstat, nidRead, nidLseek, nidWrite, nidPosixWrite}) {
+    for (const char* nid : {nidOpen, nidClose, nidStat, nidFstat, nidRead, nidLseek,
+            nidWrite, nidPosixOpen, nidPosixWrite}) {
         HLE::ExportedFunction function;
         Require(manager.TryGetExport(nid, HLE::Generation::Gen5, function),
                 std::string("unregistered file NID ") + nid);
@@ -237,6 +239,61 @@ void TestGuestFileExports() {
     Require(!result.threw && result.guestRax == static_cast<uint64_t>(-1) &&
                 GuestErrno(memory) == EFAULT,
             "unmapped stat destination did not report EFAULT");
+
+    // _open routes through GuestFileSystem with (path, flags, mode), returns a
+    // guest descriptor, and reports failures as -1 plus guest errno.
+    WriteString(memory, kStrings, "/savedata0/posix-open.bin");
+    SetArgs(context, kStrings, Libs::Kernel::kGuestOReadWrite |
+        Libs::Kernel::kGuestOCreate | Libs::Kernel::kGuestOTruncate, 0640);
+    result = Invoke(manager, nidPosixOpen, context);
+    Require(!result.threw && result.guestRax > 0 && result.guestRax < 0x1000,
+            "_open did not return a guest descriptor");
+    const uint64_t posixOpenFd = result.guestRax;
+    Require(memory.TryWrite(kBuffer, reinterpret_cast<const uint8_t*>("open"), 4),
+            "could not prepare _open guest buffer");
+    SetArgs(context, posixOpenFd, kBuffer, 4);
+    result = Invoke(manager, nidWrite, context);
+    Require(!result.threw && result.guestRax == 4,
+            "write through an _open descriptor did not report four bytes");
+    SetArgs(context, posixOpenFd);
+    result = Invoke(manager, nidClose, context);
+    Require(!result.threw && result.guestRax == 0, "_open descriptor close failed");
+
+    WriteString(memory, kStrings, "/app0/asset.bin");
+    SetArgs(context, kStrings, Libs::Kernel::kGuestOReadOnly, 0);
+    result = Invoke(manager, nidPosixOpen, context);
+    Require(!result.threw && result.guestRax > 0, "_open read-only content open failed");
+    const uint64_t posixAssetFd = result.guestRax;
+    SetArgs(context, posixAssetFd);
+    result = Invoke(manager, nidClose, context);
+    Require(!result.threw && result.guestRax == 0, "_open content close failed");
+
+    WriteString(memory, kStrings, "/app0/asset.bin");
+    SetArgs(context, kStrings, Libs::Kernel::kGuestOReadWrite, 0);
+    result = Invoke(manager, nidPosixOpen, context);
+    Require(!result.threw && result.guestRax == static_cast<uint64_t>(-1) &&
+                GuestErrno(memory) == EACCES,
+            "_open write on a read-only mount did not report EACCES");
+
+    WriteString(memory, kStrings, "/app0/asset.bin");
+    SetArgs(context, kStrings, 3, 0);
+    result = Invoke(manager, nidPosixOpen, context);
+    Require(!result.threw && result.guestRax == static_cast<uint64_t>(-1) &&
+                GuestErrno(memory) == EINVAL,
+            "_open did not reject an invalid access mode with EINVAL");
+
+    WriteString(memory, kStrings, "/app0/missing-open.bin");
+    SetArgs(context, kStrings, Libs::Kernel::kGuestOReadOnly, 0);
+    result = Invoke(manager, nidPosixOpen, context);
+    Require(!result.threw && result.guestRax == static_cast<uint64_t>(-1) &&
+                GuestErrno(memory) == ENOENT,
+            "_open missing file did not report ENOENT");
+
+    SetArgs(context, 0, Libs::Kernel::kGuestOReadOnly, 0);
+    result = Invoke(manager, nidPosixOpen, context);
+    Require(!result.threw && result.guestRax == static_cast<uint64_t>(-1) &&
+                GuestErrno(memory) == EFAULT,
+            "_open with a null path did not report EFAULT");
 
     // _write routes fd 1/2 to host output and other descriptors through the
     // existing guest descriptor table. Bad descriptors and bad buffers fail.

@@ -8,6 +8,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -64,6 +65,15 @@ inline int Invalid(CpuContext& ctx) {
 inline int MemoryFault(CpuContext& ctx) {
     ctx.SetReg(CpuRegister::Rax, 0);
     return static_cast<int>(OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+}
+
+constexpr uint64_t kPosixErrnoOffset = 0x40;
+inline void SetPosixErrno(CpuContext& ctx, int value) {
+    if (ctx.fsBase == 0 ||
+        ctx.fsBase > std::numeric_limits<uint64_t>::max() - kPosixErrnoOffset) return;
+    const int32_t error = value;
+    (void)ctx.Memory().TryWrite(ctx.fsBase + kPosixErrnoOffset,
+        reinterpret_cast<const uint8_t*>(&error), sizeof(error));
 }
 
 inline bool Read(CpuContext& ctx, uint64_t address, void* destination, size_t size) {
@@ -1137,6 +1147,65 @@ inline int Time(CpuContext& ctx) {
         }
     }
     ctx.SetReg(CpuRegister::Rax, static_cast<uint64_t>(now));
+    return 0;
+}
+
+inline int ClockGettime(CpuContext& ctx) {
+    const uint32_t clockId = static_cast<uint32_t>(ctx[CpuRegister::Rdi]);
+    const uint64_t outAddress = ctx[CpuRegister::Rsi];
+    const auto fail = [&](int error) {
+        Detail::SetPosixErrno(ctx, error);
+        ctx.SetReg(CpuRegister::Rax, static_cast<uint64_t>(-1));
+        return -1;
+    };
+    if (outAddress == 0 || outAddress > std::numeric_limits<uint64_t>::max() - 16) {
+        return fail(EFAULT);
+    }
+    bool realtime = false;
+    bool monotonic = false;
+    switch (clockId) {
+    case 0:  // ORBIS_CLOCK_REALTIME
+    case 9:  // ORBIS_CLOCK_REALTIME_PRECISE
+    case 10: // ORBIS_CLOCK_REALTIME_FAST
+    case 13: // ORBIS_CLOCK_SECOND
+        realtime = true;
+        break;
+    case 4:  // ORBIS_CLOCK_MONOTONIC
+    case 5:  // ORBIS_CLOCK_UPTIME
+    case 6:
+    case 7:  // ORBIS_CLOCK_UPTIME_PRECISE
+    case 8:  // ORBIS_CLOCK_UPTIME_FAST
+    case 11: // ORBIS_CLOCK_MONOTONIC_PRECISE
+    case 12: // ORBIS_CLOCK_MONOTONIC_FAST
+        monotonic = true;
+        break;
+    default:
+        return fail(EINVAL);
+    }
+    int64_t seconds = 0;
+    int64_t nanoseconds = 0;
+    if (realtime) {
+        const auto elapsed = std::chrono::system_clock::now().time_since_epoch();
+        const auto whole = std::chrono::duration_cast<std::chrono::seconds>(elapsed);
+        seconds = static_cast<int64_t>(whole.count());
+        nanoseconds = static_cast<int64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed - whole).count());
+    } else {
+        const auto elapsed = std::chrono::steady_clock::now().time_since_epoch();
+        const auto whole = std::chrono::duration_cast<std::chrono::seconds>(elapsed);
+        seconds = static_cast<int64_t>(whole.count());
+        nanoseconds = static_cast<int64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed - whole).count());
+    }
+    struct GuestTimespec {
+        int64_t tv_sec;
+        int64_t tv_nsec;
+    };
+    const GuestTimespec value{seconds, nanoseconds};
+    if (!Detail::Write(ctx, outAddress, &value, sizeof(value))) {
+        return fail(EFAULT);
+    }
+    ctx.SetReg(CpuRegister::Rax, 0);
     return 0;
 }
 
@@ -3710,6 +3779,7 @@ inline void Register(ModuleManager& manager) {
     manager.RegisterExport({"BKSCW2bCACA", "__cxa_thread_atexit", "libc", gen, CxaThreadAtexit});
     manager.RegisterExport({"q0F6yS-rCms", "strcspn", "libc", gen, Strcspn});
     manager.RegisterExport({"wLlFkwG9UcQ", "time", "libc", gen, Time});
+    manager.RegisterExport({"lLMT9vJAck0", "clock_gettime", "libKernel", gen, ClockGettime});
     manager.RegisterExport({"VPbJwTCgME0", "srand", "libc", gen, Srand});
     manager.RegisterExport({"9BcDykPmo1I", "__error", "libKernel", gen, ErrorAddress});
     manager.RegisterExport({"DGMG3JshrZU", "sceKernelSetVirtualRangeName", "libKernel", gen,

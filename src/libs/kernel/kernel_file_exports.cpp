@@ -88,6 +88,9 @@ void KernelFileExports::RegisterExports(ModuleManager& manager,
     const auto write = [fileSystem](CpuContext& ctx) {
         return KernelWrite(ctx, *fileSystem);
     };
+    const auto posixOpen = [fileSystem](CpuContext& ctx) {
+        return PosixOpen(ctx, *fileSystem);
+    };
     const auto posixWrite = [fileSystem](CpuContext& ctx) {
         return PosixWrite(ctx, *fileSystem);
     };
@@ -106,6 +109,8 @@ void KernelFileExports::RegisterExports(ModuleManager& manager,
         Generation::Gen4 | Generation::Gen5, lseek});
     manager.RegisterExport({"4wSze92BhLI", "sceKernelWrite", "libKernel",
         Generation::Gen4 | Generation::Gen5, write});
+    manager.RegisterExport({"6c3rCVE-fTU", "_open", "libKernel",
+        Generation::Gen4 | Generation::Gen5, posixOpen});
     manager.RegisterExport({"FxVZqBAA7ks", "_write", "libKernel",
         Generation::Gen4 | Generation::Gen5, posixWrite});
 }
@@ -212,6 +217,13 @@ int WriteGuest(CpuContext& ctx, GuestFileSystem& files, bool consoleDescriptors)
 
 int KernelFileExports::KernelWrite(CpuContext& ctx, GuestFileSystem& files) {
     return WriteGuest(ctx, files, false);
+}
+
+int KernelFileExports::PosixOpen(CpuContext& ctx, GuestFileSystem& files) {
+    // POSIX _open has the same SysV argument order as sceKernelOpen:
+    // (path, flags, mode). GuestFileSystem applies the access mode, creation,
+    // truncation, append and read-only mount checks before returning a handle.
+    return KernelOpen(ctx, files);
 }
 
 int KernelFileExports::PosixWrite(CpuContext& ctx, GuestFileSystem& files) {
