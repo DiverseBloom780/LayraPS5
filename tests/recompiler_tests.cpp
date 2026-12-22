@@ -3823,6 +3823,87 @@ void TestCmov() {
     }
 }
 
+void TestSetcc() {
+    struct SetccCase {
+        uint8_t opcode;
+        Condition condition;
+        uint64_t trueFlags;
+        uint64_t falseFlags;
+    };
+    const uint64_t base = 0x202 | kFlagAF;
+    const SetccCase cases[] = {
+        {0x90, Condition::Overflow, base | kFlagOF, base},
+        {0x91, Condition::NoOverflow, base, base | kFlagOF},
+        {0x92, Condition::Below, base | kFlagCF, base},
+        {0x93, Condition::AboveOrEqual, base, base | kFlagCF},
+        {0x94, Condition::Equal, base | kFlagZF, base},
+        {0x95, Condition::NotEqual, base, base | kFlagZF},
+        {0x96, Condition::BelowOrEqual, base | kFlagCF, base},
+        {0x97, Condition::Above, base, base | kFlagCF},
+        {0x98, Condition::Sign, base | kFlagSF, base},
+        {0x99, Condition::NoSign, base, base | kFlagSF},
+        {0x9A, Condition::Parity, base | kFlagPF, base},
+        {0x9B, Condition::NoParity, base, base | kFlagPF},
+        {0x9C, Condition::Less, base | kFlagSF, base},
+        {0x9D, Condition::GreaterOrEqual, base, base | kFlagSF},
+        {0x9E, Condition::LessOrEqual, base | kFlagZF, base},
+        {0x9F, Condition::Greater, base, base | kFlagZF},
+    };
+
+    for (const auto& test : cases) {
+        Fixture f;
+        const uint64_t initialValue = 0x11223344556677A5ULL;
+        const uint64_t upperBits = initialValue & ~0xFFULL;
+        f.WriteCode({0x0F, test.opcode, 0xC0, 0xC3});
+        f.WriteCode({0x0F, test.opcode, 0x47, 0x01, 0xC3}, kCode + 0x100); // setcc [rdi+1]; ret
+
+        InstructionDecoder decoder;
+        DecodedInstruction decoded;
+        std::string error;
+        Require(decoder.DecodeOne(*f.memory, kCode, decoded, error),
+                "SETcc opcode 0F " + std::to_string(test.opcode) + " failed to decode: " + error);
+        Require(decoded.opcode == GuestOpcode::Setcc && decoded.condition == test.condition &&
+                decoded.operandCount == 1 && decoded.operands[0].kind == OperandKind::Register &&
+                decoded.operands[0].width == 8,
+                "SETcc opcode 0F " + std::to_string(test.opcode) + " decoded wrong metadata");
+
+        for (unsigned pass = 0; pass < 2; ++pass) {
+            const uint64_t flags = pass == 0 ? test.trueFlags : test.falseFlags;
+            const uint64_t expectedByte = pass == 0 ? 1 : 0;
+
+            f.context.SetReg(CpuRegister::Rsp, kStack + 0x8000);
+            Require(f.context.TryWriteUInt64(kStack + 0x8000, kReturnToHost),
+                    "could not reset SETcc fixture stack");
+            f.context.SetReg(CpuRegister::Rax, initialValue);
+            f.context.rflags = flags;
+            f.Run();
+            Require(f.context.GetReg(CpuRegister::Rax) == (upperBits | expectedByte),
+                    "SETcc opcode 0F " + std::to_string(test.opcode) +
+                    " wrote the wrong value or changed upper register bits");
+            Require((f.context.rflags & 0xFFFULL) == flags,
+                    "SETcc opcode 0F " + std::to_string(test.opcode) + " changed flags");
+
+            constexpr uint64_t kMemoryAddress = kData + 0x180;
+            const uint8_t poison[] = {0xAA, 0x55, 0xBB};
+            Require(f.memory->TryWrite(kMemoryAddress, poison, sizeof(poison)),
+                    "could not poison SETcc memory destination");
+            f.context.SetReg(CpuRegister::Rsp, kStack + 0x8000);
+            Require(f.context.TryWriteUInt64(kStack + 0x8000, kReturnToHost),
+                    "could not reset SETcc memory fixture stack");
+            f.context.SetReg(CpuRegister::Rdi, kMemoryAddress);
+            f.context.rflags = flags;
+            f.Run(kCode + 0x100);
+            std::array<uint8_t, 3> bytes{};
+            Require(f.memory->TryRead(kMemoryAddress, bytes.data(), bytes.size()),
+                    "could not read SETcc memory destination");
+            Require(bytes[0] == 0xAA && bytes[1] == expectedByte && bytes[2] == 0xBB,
+                    "SETcc memory form did not write exactly one byte");
+            Require((f.context.rflags & 0xFFFULL) == flags,
+                    "SETcc memory form changed flags");
+        }
+    }
+}
+
 void TestBls() {
     {
         Fixture f;
@@ -4942,6 +5023,7 @@ int main(int argc, char** argv) {
         else if (test == "mutex") TestPthreadMutexObjectModel();
         else if (test == "cond") TestPthreadCondObjectModel();
         else if (test == "cmov") TestCmov();
+        else if (test == "setcc") TestSetcc();
         else if (test == "bls") TestBls();
         else if (test == "high_byte") TestHighByteRegisters();
         else if (test == "muldiv") TestMulDiv();

@@ -224,6 +224,8 @@ bool MapOpcode(ZydisMnemonic mnemonic, GuestOpcode& opcode, Condition& condition
     case ZYDIS_MNEMONIC_LEAVE: opcode = GuestOpcode::Leave; return true;
     case ZYDIS_MNEMONIC_CDQE: opcode = GuestOpcode::Cdqe; return true;
     case ZYDIS_MNEMONIC_CQO: opcode = GuestOpcode::Cqo; return true;
+    case ZYDIS_MNEMONIC_SETO: opcode = GuestOpcode::Setcc; condition = Condition::Overflow; return true;
+    case ZYDIS_MNEMONIC_SETNO: opcode = GuestOpcode::Setcc; condition = Condition::NoOverflow; return true;
     case ZYDIS_MNEMONIC_SETB: opcode = GuestOpcode::Setcc; condition = Condition::Below; return true;
     case ZYDIS_MNEMONIC_SETNB: opcode = GuestOpcode::Setcc; condition = Condition::AboveOrEqual; return true;
     case ZYDIS_MNEMONIC_SETZ: opcode = GuestOpcode::Setcc; condition = Condition::Equal; return true;
