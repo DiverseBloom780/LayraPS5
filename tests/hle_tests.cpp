@@ -888,6 +888,142 @@ void TestKernelCompatAdditions() {
     Require(invoke("DGMG3JshrZU") == 0, "sceKernelSetVirtualRangeName rejected a mapped range");
     context.SetReg(HLE::CpuRegister::Rsi, 0);
     Require(invoke("DGMG3JshrZU") == 0, "sceKernelSetVirtualRangeName rejected a zero length");
+
+    // gettimeofday writes the host real time as {tv_sec, tv_usec}.
+    const uint64_t timevalAddress = scratch + 0x380;
+    const uint64_t timezoneAddress = scratch + 0x3A0;
+    const auto nowSeconds = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    context.SetReg(HLE::CpuRegister::Rdi, timevalAddress);
+    context.SetReg(HLE::CpuRegister::Rsi, timezoneAddress);
+    Require(invoke("n88vx3C5nW8") == 0, "gettimeofday failed");
+    int64_t firstSec = 0, firstUsec = 0;
+    int32_t tz0 = -1, tz1 = -1;
+    Require(memory->TryRead(timevalAddress, reinterpret_cast<uint8_t*>(&firstSec), 8) &&
+            memory->TryRead(timevalAddress + 8, reinterpret_cast<uint8_t*>(&firstUsec), 8) &&
+            memory->TryRead(timezoneAddress, reinterpret_cast<uint8_t*>(&tz0), 4) &&
+            memory->TryRead(timezoneAddress + 4, reinterpret_cast<uint8_t*>(&tz1), 4),
+        "gettimeofday outputs were not readable");
+    Require(firstSec >= nowSeconds - 5 && firstSec <= nowSeconds + 5,
+        "gettimeofday did not write the current host time");
+    Require(firstUsec >= 0 && firstUsec < 1000000,
+        "gettimeofday wrote an invalid microsecond field");
+    Require(tz0 == 0 && tz1 == 0, "gettimeofday did not zero the timezone output");
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    context.SetReg(HLE::CpuRegister::Rsi, 0);
+    Require(invoke("n88vx3C5nW8") == 0, "gettimeofday second call failed");
+    int64_t secondSec = 0, secondUsec = 0;
+    Require(memory->TryRead(timevalAddress, reinterpret_cast<uint8_t*>(&secondSec), 8) &&
+            memory->TryRead(timevalAddress + 8, reinterpret_cast<uint8_t*>(&secondUsec), 8),
+        "second gettimeofday output was not readable");
+    Require(secondSec > firstSec || (secondSec == firstSec && secondUsec > firstUsec),
+        "gettimeofday time did not advance");
+    // A null timeval is accepted; a non-null timezone is still zeroed.
+    const uint64_t nullTimevalTz = scratch + 0x3B0;
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    context.SetReg(HLE::CpuRegister::Rsi, nullTimevalTz);
+    Require(invoke("n88vx3C5nW8") == 0, "gettimeofday rejected a null timeval pointer");
+    int32_t nullTz0 = -1, nullTz1 = -1;
+    Require(memory->TryRead(nullTimevalTz, reinterpret_cast<uint8_t*>(&nullTz0), 4) &&
+            memory->TryRead(nullTimevalTz + 4, reinterpret_cast<uint8_t*>(&nullTz1), 4) &&
+            nullTz0 == 0 && nullTz1 == 0,
+        "gettimeofday with a null timeval did not zero the timezone");
+    // Bad pointers return -1.
+    context.SetReg(HLE::CpuRegister::Rdi, 0x600000000000ull);
+    context.SetReg(HLE::CpuRegister::Rsi, 0);
+    Require(invoke("n88vx3C5nW8") == static_cast<uint64_t>(-1),
+        "gettimeofday accepted an unwritable timeval pointer");
+    context.SetReg(HLE::CpuRegister::Rdi, timevalAddress);
+    context.SetReg(HLE::CpuRegister::Rsi, 0x600000000000ull);
+    Require(invoke("n88vx3C5nW8") == static_cast<uint64_t>(-1),
+        "gettimeofday accepted an unwritable timezone pointer");
+
+    // sceKernelMapNamedFlexibleMemory allocates from the flexible pool.
+    const uint64_t flexibleNameAddress = scratch + 0x3C0;
+    const char flexibleName[] = "flexible";
+    Require(memory->TryWrite(flexibleNameAddress,
+        reinterpret_cast<const uint8_t*>(flexibleName), sizeof(flexibleName)),
+        "flexible mapping name was not writable");
+    const uint64_t flexibleOut0 = scratch + 0x3E0;
+    const uint64_t flexibleOut1 = scratch + 0x3E8;
+    const uint64_t flexibleOut2 = scratch + 0x3F0;
+    const uint64_t zero64 = 0;
+    Require(memory->TryWrite(flexibleOut0, reinterpret_cast<const uint8_t*>(&zero64), 8) &&
+            memory->TryWrite(flexibleOut1, reinterpret_cast<const uint8_t*>(&zero64), 8),
+        "flexible out slots were not writable");
+    const auto setFlexibleArgs = [&](uint64_t out, uint64_t length, uint64_t prot,
+                                     uint64_t flags, uint64_t name) {
+        context.SetReg(HLE::CpuRegister::Rdi, out);
+        context.SetReg(HLE::CpuRegister::Rsi, length);
+        context.SetReg(HLE::CpuRegister::Rdx, prot);
+        context.SetReg(HLE::CpuRegister::Rcx, flags);
+        context.SetReg(HLE::CpuRegister::R8, name);
+    };
+    namespace Flex = Layra::Libs::Kernel::RuntimeCompat::DirectV2;
+    setFlexibleArgs(flexibleOut0, 0x10000, 3, 0, flexibleNameAddress);
+    Require(invoke("mL8NDH86iQI") == 0, "sceKernelMapNamedFlexibleMemory failed");
+    uint64_t flexibleAddress0 = 0;
+    Require(memory->TryRead(flexibleOut0, reinterpret_cast<uint8_t*>(&flexibleAddress0), 8) &&
+            flexibleAddress0 != 0 && (flexibleAddress0 & 0x3FFF) == 0,
+        "sceKernelMapNamedFlexibleMemory returned an invalid address");
+    const std::array<uint8_t, 16> flexiblePattern{
+        0x10,0x21,0x32,0x43,0x54,0x65,0x76,0x87,
+        0x98,0xA9,0xBA,0xCB,0xDC,0xED,0xFE,0x0F};
+    std::array<uint8_t, 16> flexibleReadback{};
+    Require(memory->TryWrite(flexibleAddress0, flexiblePattern.data(), flexiblePattern.size()) &&
+            memory->TryRead(flexibleAddress0, flexibleReadback.data(), flexibleReadback.size()) &&
+            flexibleReadback == flexiblePattern,
+        "flexible mapping did not permit guest read/write");
+    setFlexibleArgs(flexibleOut1, 0x10000, 3, 0, flexibleNameAddress);
+    Require(invoke("mL8NDH86iQI") == 0, "second flexible mapping failed");
+    uint64_t flexibleAddress1 = 0;
+    Require(memory->TryRead(flexibleOut1, reinterpret_cast<uint8_t*>(&flexibleAddress1), 8) &&
+            flexibleAddress1 != 0 && flexibleAddress1 != flexibleAddress0,
+        "second flexible mapping reused the first address");
+    // A nonzero hint is honored when the requested range is free.
+    const uint64_t flexibleHint = 0x300000000000ull;
+    Require(memory->TryWrite(flexibleOut2, reinterpret_cast<const uint8_t*>(&flexibleHint), 8),
+        "flexible hint slot was not writable");
+    setFlexibleArgs(flexibleOut2, 0x10000, 3, 0, flexibleNameAddress);
+    Require(invoke("mL8NDH86iQI") == 0, "flexible mapping with a hint failed");
+    uint64_t flexibleAddress2 = 0;
+    Require(memory->TryRead(flexibleOut2, reinterpret_cast<uint8_t*>(&flexibleAddress2), 8) &&
+            flexibleAddress2 == flexibleHint,
+        "sceKernelMapNamedFlexibleMemory did not honor a free requested address");
+    // Reference validation codes.
+    setFlexibleArgs(0, 0x10000, 3, 0, flexibleNameAddress);
+    Require(invoke("mL8NDH86iQI") == Flex::kInvalidArgument,
+        "null flexible out pointer did not return INVALID_ARGUMENT");
+    setFlexibleArgs(flexibleOut0, 0, 3, 0, flexibleNameAddress);
+    Require(invoke("mL8NDH86iQI") == Flex::kInvalidArgument,
+        "zero flexible length did not return INVALID_ARGUMENT");
+    setFlexibleArgs(flexibleOut0, 0x100, 3, 0, flexibleNameAddress);
+    Require(invoke("mL8NDH86iQI") == Flex::kInvalidArgument,
+        "unaligned flexible length did not return INVALID_ARGUMENT");
+    setFlexibleArgs(flexibleOut0, 0x10000, 0x8, 0, flexibleNameAddress);
+    Require(invoke("mL8NDH86iQI") == Flex::kInvalidArgument,
+        "bad flexible protection did not return INVALID_ARGUMENT");
+    setFlexibleArgs(flexibleOut0, 0x10000, 3, 0x1, flexibleNameAddress);
+    Require(invoke("mL8NDH86iQI") == Flex::kInvalidArgument,
+        "bad flexible flags did not return INVALID_ARGUMENT");
+    setFlexibleArgs(flexibleOut0, 0x10000, 3, 0, 0);
+    Require(invoke("mL8NDH86iQI") == Flex::kMemoryFault,
+        "null flexible name did not return MEMORY_FAULT");
+    setFlexibleArgs(flexibleOut0, 0x10000, 3, 0, 0x600000000000ull);
+    Require(invoke("mL8NDH86iQI") == Flex::kMemoryFault,
+        "unreadable flexible name did not return MEMORY_FAULT");
+    setFlexibleArgs(0x600000000000ull, 0x10000, 3, 0, flexibleNameAddress);
+    Require(invoke("mL8NDH86iQI") == Flex::kMemoryFault,
+        "unreadable flexible out pointer did not return MEMORY_FAULT");
+    // Overlong name (no terminator within 32 bytes).
+    const uint64_t overlongNameAddress = scratch + 0x300;
+    std::array<uint8_t, 32> overlongName{};
+    overlongName.fill(static_cast<uint8_t>('a'));
+    Require(memory->TryWrite(overlongNameAddress, overlongName.data(), overlongName.size()),
+        "overlong flexible name was not writable");
+    setFlexibleArgs(flexibleOut0, 0x10000, 3, 0, overlongNameAddress);
+    Require(invoke("mL8NDH86iQI") == Flex::kNameTooLong,
+        "overlong flexible name did not return ENAMETOOLONG");
 }
 
 void TestAbiAndGuestMemory() {

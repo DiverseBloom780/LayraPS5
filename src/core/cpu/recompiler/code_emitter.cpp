@@ -2100,7 +2100,8 @@ bool EmitVectorMove(Assembler& a, const DecodedInstruction& ins) {
     const auto& dst = ins.operands[0];
     const auto& src = ins.operands[1];
     const bool wide = ins.opcode == GuestOpcode::Movaps || ins.opcode == GuestOpcode::Movups ||
-        ins.opcode == GuestOpcode::Movdqa || ins.opcode == GuestOpcode::Movdqu;
+        ins.opcode == GuestOpcode::Movdqa || ins.opcode == GuestOpcode::Movdqu ||
+        ins.opcode == GuestOpcode::Movntdq;
     const bool aligned = ins.opcode == GuestOpcode::Movaps || ins.opcode == GuestOpcode::Movdqa;
     const unsigned scalarBits = ins.opcode == GuestOpcode::Movss ||
         ins.opcode == GuestOpcode::Movd ? 32 : 64;
@@ -3028,6 +3029,7 @@ bool EmitOne(Assembler& a, const DecodedInstruction& ins, std::string& error) {
         return EmitImul(a, ins);
     case GuestOpcode::Movd:
     case GuestOpcode::Movq:
+    case GuestOpcode::Movntdq:
         return EmitVectorMove(a, ins);
     case GuestOpcode::Movaps:
     case GuestOpcode::Movups:

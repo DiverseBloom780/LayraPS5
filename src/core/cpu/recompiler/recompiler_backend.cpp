@@ -206,6 +206,18 @@ bool RecompilerBackend::TryExecute(
                 }
             }
 
+            // A fatal HLE request must terminate the entry before the guest
+            // executes any instruction after the noreturn call (commonly UD2).
+            if (context.WasEntryExitRequested()) {
+                const int32_t exitCode = context.EntryExitCode();
+                context.ClearEntryExitRequest();
+                if (executionOptions.exitReason)
+                    executionOptions.exitReason->store(CpuExitReason::GuestRequestedExit,
+                        std::memory_order_release);
+                outResult = static_cast<HLE::OrbisGen2Result>(exitCode);
+                return true;
+            }
+
             // A thread-exit export can request termination by pointing RIP at
             // the host return sentinel. Do not unwind that request through the
             // normal call-stack return path; the loop will observe the stub and

@@ -387,6 +387,15 @@ LONG DirectExecutionBackend::HandleException(PEXCEPTION_POINTERS exceptionInfo) 
                 }
             }
 
+            // A fatal HLE request ends the entry instead of returning to the
+            // instruction after the noreturn call (frequently UD2).
+            if (currentContext_->WasEntryExitRequested()) {
+                const int32_t exitCode = currentContext_->EntryExitCode();
+                currentContext_->ClearEntryExitRequest();
+                return complete(static_cast<HLE::OrbisGen2Result>(exitCode),
+                    CpuExitReason::GuestRequestedExit);
+            }
+
             // Sync CpuContext back into host registers
             SyncContextToHost(*currentContext_, exceptionInfo->ContextRecord);
 

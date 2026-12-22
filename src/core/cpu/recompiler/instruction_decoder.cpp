@@ -256,6 +256,7 @@ bool MapOpcode(ZydisMnemonic mnemonic, GuestOpcode& opcode, Condition& condition
     case ZYDIS_MNEMONIC_VMOVDQA: opcode = GuestOpcode::Movdqa; return true;
     case ZYDIS_MNEMONIC_MOVDQU:
     case ZYDIS_MNEMONIC_VMOVDQU: opcode = GuestOpcode::Movdqu; return true;
+    case ZYDIS_MNEMONIC_VMOVNTDQ: opcode = GuestOpcode::Movntdq; return true;
     case ZYDIS_MNEMONIC_MOVSS:
     case ZYDIS_MNEMONIC_VMOVSS: opcode = GuestOpcode::Movss; return true;
     case ZYDIS_MNEMONIC_MOVSD:
@@ -1448,6 +1449,14 @@ bool InstructionDecoder::DecodeOne(const Memory::IVirtualMemory& memory, uint64_
         decoded.controlFlow = true;
         if (decoded.operandCount != 0) {
             error = "UD2 unexpectedly reported operands.";
+            return false;
+        }
+    } else if (opcode == GuestOpcode::Movntdq) {
+        if ((ins.attributes & ZYDIS_ATTRIB_HAS_VEX) == 0 ||
+            ins.operand_count_visible != 2 ||
+            operands[0].type != ZYDIS_OPERAND_TYPE_MEMORY || operands[0].size != 128 ||
+            operands[1].type != ZYDIS_OPERAND_TYPE_REGISTER || operands[1].size != 128) {
+            error = "VMOVNTDQ requires a VEX.128 XMM source and a 128-bit memory destination.";
             return false;
         }
     }

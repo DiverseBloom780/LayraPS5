@@ -50,6 +50,7 @@ enum class GuestOpcode : uint8_t {
     Movups,
     Movdqa,
     Movdqu,
+    Movntdq,
     Movss,
     Movsd,
     Movhps,

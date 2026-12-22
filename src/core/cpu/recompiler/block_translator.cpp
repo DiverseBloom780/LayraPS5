@@ -224,6 +224,12 @@ bool IsSupportedForm(const DecodedInstruction& ins, std::string& why) {
         why = "128-bit aligned/unaligned moves support XMM registers and 16-byte memory operands";
         return false;
     }
+    case GuestOpcode::Movntdq:
+        if (ins.vex && ins.vectorWidth == 128 && ins.operandCount == 2 &&
+            IsMemory(ins.operands[0]) && ins.operands[0].width == 128 &&
+            IsXmm(ins.operands[1]) && ins.operands[1].width == 128) return true;
+        why = "VMOVNTDQ requires a VEX.128 XMM source and a 128-bit memory destination";
+        return false;
     case GuestOpcode::Movss:
     case GuestOpcode::Movsd: {
         const auto& dst = ins.operands[0];

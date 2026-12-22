@@ -6,6 +6,7 @@
 #include "core/memory/virtual_memory.h"
 #include "hle/guest_thread_execution.h"
 #include "libs/kernel/kernel_exports.h"
+#include "libs/kernel/runtime_compat_exports.h"
 
 #include <windows.h>
 #include <asmjit/core/cpu_info.h>
@@ -27,6 +28,7 @@ using namespace Layra;
 using namespace Layra::Core;
 using namespace Layra::Core::Cpu::Recompiler;
 using Layra::Core::Cpu::CpuExecutionOptions;
+using Layra::Core::Cpu::CpuExitReason;
 using Layra::Core::Cpu::ICpuBackend;
 using namespace Layra::Core::Memory;
 using namespace Layra::HLE;
@@ -922,6 +924,139 @@ void TestHleDispatch() {
         Require(f.context.GetReg(CpuRegister::Rax) == notFound &&
                 unsupported->load(std::memory_order_acquire),
                 "unresolved import was not reported as an unsupported operation");
+    }
+}
+
+void TestDebugRaiseException() {
+    const uint64_t stub = kCode + 0x8000;
+    const uint64_t slot = kCode + 0x110;
+    const uint8_t stubCode[] = { 0x0F, 0x0B, 0xC3 };
+    auto makeRegistry = [] {
+        auto registry = std::make_shared<HLE::ModuleManager>();
+        Libs::Kernel::RuntimeCompat::Register(*registry);
+        return registry;
+    };
+    const std::unordered_map<uint64_t, std::string> imports{{ stub, "OMDRKKAZ8I4" }};
+    {
+        Fixture f;
+        f.backend.SetModuleManager(makeRegistry());
+        Require(f.memory->TryWrite(stub, stubCode, sizeof(stubCode)),
+            "could not write the DebugRaiseException stub");
+        Require(f.context.TryWriteUInt64(slot, stub),
+            "could not write the DebugRaiseException GOT slot");
+        const uint64_t error = 0xA002000Eull;
+        const int32_t callDisplacement = static_cast<int32_t>(
+            static_cast<int64_t>(slot) - static_cast<int64_t>(kCode + 13));
+        const std::vector<uint8_t> code = {
+            0xBF, static_cast<uint8_t>(error), static_cast<uint8_t>(error >> 8),
+                static_cast<uint8_t>(error >> 16), static_cast<uint8_t>(error >> 24), // mov edi, error
+            0x31, 0xF6, // xor esi, esi
+            0xFF, 0x15, static_cast<uint8_t>(callDisplacement),
+                static_cast<uint8_t>(callDisplacement >> 8),
+                static_cast<uint8_t>(callDisplacement >> 16),
+                static_cast<uint8_t>(callDisplacement >> 24), // call qword ptr [rip+slot]
+            0x0F, 0x0B // ud2: must never execute
+        };
+        f.WriteCode(code);
+        auto exitReason = std::make_shared<std::atomic<CpuExitReason>>(CpuExitReason::None);
+        CpuExecutionOptions options;
+        options.exitReason = exitReason;
+        HLE::OrbisGen2Result result = HLE::OrbisGen2Result::ORBIS_GEN2_OK;
+        const bool ok = f.backend.TryExecute(f.context, kCode, Generation::Gen5,
+            imports, {}, options, result);
+        Require(ok, "DebugRaiseException dispatch failed as a host fault: " + f.backend.LastError());
+        Require(result == static_cast<HLE::OrbisGen2Result>(static_cast<int32_t>(error)),
+            "DebugRaiseException did not terminate the entry with the rdi error");
+        Require(exitReason->load(std::memory_order_acquire) == CpuExitReason::GuestRequestedExit,
+            "DebugRaiseException did not report GuestRequestedExit");
+        Require(f.context.GetReg(CpuRegister::Rax) == error,
+            "DebugRaiseException did not leave the error in RAX");
+        Require(f.backend.LastError().empty(),
+            "DebugRaiseException returned to the guest UD2: " + f.backend.LastError());
+    }
+    {
+        Fixture f;
+        f.backend.SetModuleManager(makeRegistry());
+        Require(f.memory->TryWrite(stub, stubCode, sizeof(stubCode)),
+            "could not write the DebugRaiseException stub");
+        Require(f.context.TryWriteUInt64(slot, stub),
+            "could not write the DebugRaiseException GOT slot");
+        const int32_t callDisplacement = static_cast<int32_t>(
+            static_cast<int64_t>(slot) - static_cast<int64_t>(kCode + 16));
+        const std::vector<uint8_t> code = {
+            0xBF, 0x34, 0x12, 0, 0, // mov edi, 0x1234
+            0xBE, 0x01, 0, 0, 0,    // mov esi, 1
+            0xFF, 0x15, static_cast<uint8_t>(callDisplacement),
+                static_cast<uint8_t>(callDisplacement >> 8),
+                static_cast<uint8_t>(callDisplacement >> 16),
+                static_cast<uint8_t>(callDisplacement >> 24), // call qword ptr [rip+slot]
+            0x48, 0x89, 0xC3, // mov rbx, rax
+            0xC3 // ret
+        };
+        f.WriteCode(code);
+        f.Run(kCode, {}, imports);
+        const uint64_t expected = static_cast<uint64_t>(static_cast<int64_t>(
+            static_cast<int32_t>(HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_INVALID_ARGUMENT)));
+        Require(f.context.GetReg(CpuRegister::Rbx) == expected,
+            "DebugRaiseException with nonzero rsi did not return INVALID_ARGUMENT");
+        Require(!f.context.WasEntryExitRequested(),
+            "DebugRaiseException with nonzero rsi requested an entry exit");
+        Require(f.context.GetReg(CpuRegister::Rsp) == kStack + 0x8008,
+            "DebugRaiseException with nonzero rsi did not return normally to the guest");
+    }
+}
+
+void TestVmovntdq() {
+    // Exact reached encoding: c5 f9 e7 07 = vmovntdq [rdi], xmm0.
+    {
+        Fixture f;
+        const uint64_t destination = kData + 0x400;
+        std::array<uint8_t, 16> poison{};
+        poison.fill(0xCC);
+        Require(f.memory->TryWrite(destination, poison.data(), poison.size()),
+            "could not poison the VMOVNTDQ destination");
+        f.context.SetXmmRegister(0, 0x0123456789ABCDEFULL, 0xFEDCBA9876543210ULL);
+        f.context.SetReg(CpuRegister::Rdi, destination);
+        f.WriteCode({0xC5,0xF9,0xE7,0x07, 0xC3});
+        f.Run();
+        std::array<uint8_t, 16> stored{};
+        Require(f.memory->TryRead(destination, stored.data(), stored.size()),
+            "could not read the VMOVNTDQ destination");
+        const std::array<uint8_t, 16> expected{
+            0xEF,0xCD,0xAB,0x89,0x67,0x45,0x23,0x01,
+            0x10,0x32,0x54,0x76,0x98,0xBA,0xDC,0xFE};
+        Require(stored == expected,
+            "VMOVNTDQ did not store the full 128-bit XMM source");
+        InstructionDecoder decoder;
+        DecodedInstruction ins;
+        std::string error;
+        Require(decoder.DecodeOne(*f.memory, kCode, ins, error) &&
+                ins.opcode == GuestOpcode::Movntdq && ins.vex && ins.vectorWidth == 128 &&
+                ins.operandCount == 2,
+            "VMOVNTDQ did not decode as a VEX.128 memory store: " + error);
+    }
+    // A register destination is not a valid encoding.
+    {
+        Fixture f;
+        f.WriteCode({0xC5,0xF9,0xE7,0xC0}); // mod=3 register form
+        InstructionDecoder decoder;
+        DecodedInstruction ins;
+        std::string error;
+        Require(!decoder.DecodeOne(*f.memory, kCode, ins, error),
+            "VMOVNTDQ with a register destination was accepted by the decoder");
+        HLE::OrbisGen2Result result{};
+        Require(!f.backend.TryExecute(f.context, kCode, Generation::Gen5, {}, {}, {}, result) &&
+                !f.backend.LastError().empty(),
+            "VMOVNTDQ with a register destination was not rejected");
+    }
+    // VEX.L=1 (256-bit form) is outside the implemented VEX.128 form.
+    {
+        Fixture f;
+        f.WriteCode({0xC5,0xFD,0xE7,0x07}); // vmovntdq [rdi], ymm0 (VEX.L=1)
+        HLE::OrbisGen2Result result{};
+        Require(!f.backend.TryExecute(f.context, kCode, Generation::Gen5, {}, {}, {}, result) &&
+                !f.backend.LastError().empty(),
+            "VEX.256 VMOVNTDQ was accepted instead of rejected");
     }
 }
 
@@ -4792,6 +4927,8 @@ int main(int argc, char** argv) {
         else if (test == "stack_flags") TestStackFlagPreservation();
         else if (test == "indirect") TestIndirectBranches();
         else if (test == "hle") TestHleDispatch();
+        else if (test == "debug_raise") TestDebugRaiseException();
+        else if (test == "vmovntdq") TestVmovntdq();
         else if (test == "simd") { TestSimd(); TestSimdExtensions(); }
         else if (test == "vptest") TestVptest();
         else if (test == "vpcmpistrm") TestVpcmpistrm();

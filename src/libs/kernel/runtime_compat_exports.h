@@ -1549,6 +1549,52 @@ inline int SetVirtualRangeName(CpuContext& ctx) {
     return 0;
 }
 
+/// sceKernelDebugRaiseException(error, reserved) terminates the current guest
+/// entry with the reported error. SharpEmu treats a nonzero second argument as
+/// INVALID_ARGUMENT; otherwise the call is fatal and never returns to guest
+/// code (callers commonly place UD2 immediately after the call).
+inline int DebugRaiseException(CpuContext& ctx) {
+    const uint32_t error = static_cast<uint32_t>(ctx[CpuRegister::Rdi]);
+    if (ctx[CpuRegister::Rsi] != 0) {
+        return static_cast<int>(OrbisGen2Result::ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+    }
+    HleDiagnostics::Write(HleDiagnostic::HandlerFailure,
+        "sceKernelDebugRaiseException: fatal error=" + HexText(error), true);
+    ctx.RequestEntryExit(static_cast<int32_t>(error));
+    ctx.SetReg(CpuRegister::Rax, static_cast<uint64_t>(error));
+    return 0;
+}
+
+/// POSIX gettimeofday(tv, tz) writes the host real time as a 16-byte timeval
+/// {int64 tv_sec, int64 tv_usec}. A null timeval pointer is accepted; a
+/// non-null timezone pointer is written as two zeroed int32 values, matching
+/// SharpEmu's PosixGettimeofday. Invalid pointers return -1.
+inline int GetTimeOfDay(CpuContext& ctx) {
+    const uint64_t timeAddress = ctx[CpuRegister::Rdi];
+    const uint64_t timezoneAddress = ctx[CpuRegister::Rsi];
+    const auto micros = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    const int64_t seconds = static_cast<int64_t>(micros / 1000000);
+    int64_t useconds = static_cast<int64_t>(micros % 1000000);
+    if (useconds < 0) useconds += 1000000;
+    if (timeAddress != 0) {
+        const int64_t timeval[2] = {seconds, useconds};
+        if (!Detail::Write(ctx, timeAddress, timeval, sizeof(timeval))) {
+            ctx.SetReg(CpuRegister::Rax, static_cast<uint64_t>(-1));
+            return -1;
+        }
+    }
+    if (timezoneAddress != 0) {
+        const int32_t timezone[2] = {0, 0};
+        if (!Detail::Write(ctx, timezoneAddress, timezone, sizeof(timezone))) {
+            ctx.SetReg(CpuRegister::Rax, static_cast<uint64_t>(-1));
+            return -1;
+        }
+    }
+    ctx.SetReg(CpuRegister::Rax, 0);
+    return 0;
+}
+
 /// Dinkumware's internal wide-character classifier. The guest ctype table
 /// exposes the classic C locale, so ASCII classification is exact here.
 inline int Iswctype(CpuContext& ctx) {
@@ -2796,6 +2842,7 @@ constexpr uint64_t kProtGpuWrite = 0x20;
 constexpr uint64_t kInvalidArgument = 0x80020016ull;
 constexpr uint64_t kNoSpace = 0x8002000Cull;
 constexpr uint64_t kMemoryFault = 0x8002000Eull;
+constexpr uint64_t kNameTooLong = 0x8002003Full;
 
 inline int Fail(CpuContext& ctx, uint64_t code) {
     ctx.SetReg(CpuRegister::Rax, code);
@@ -2815,13 +2862,24 @@ struct View {
     int32_t memoryType = 0;
 };
 
+struct FlexibleRegion {
+    uint64_t virtualAddress = 0;
+    uint64_t length = 0;
+    uint64_t backingOffset = 0; // relative to kDirectBytes
+};
+
 struct Pool {
     std::vector<Allocation> allocations; // sorted by start
     std::vector<std::pair<uint64_t, uint64_t>> freeRanges;
     std::vector<View> views;
+    std::vector<FlexibleRegion> flexibleRegions;
+    std::vector<std::pair<uint64_t, uint64_t>> flexibleFree;
     uint64_t flexibleUsed = 0;
 
-    Pool() { freeRanges.push_back({0, kDirectBytes}); }
+    Pool() {
+        freeRanges.push_back({0, kDirectBytes});
+        flexibleFree.push_back({0, kFlexibleBytes});
+    }
 };
 
 inline std::mutex& PoolMutex() {
@@ -2871,6 +2929,65 @@ inline void AddFreeLocked(uint64_t start, uint64_t length) {
         it = pool.freeRanges.erase(it);
     }
     pool.freeRanges.insert(it, {start, length});
+}
+
+inline void AddFlexibleFreeLocked(uint64_t start, uint64_t length) {
+    if (length == 0) return;
+    auto& free = PoolState().flexibleFree;
+    auto it = free.begin();
+    while (it != free.end() && it->first < start) ++it;
+    if (it != free.begin()) {
+        auto previous = std::prev(it);
+        if (previous->first + previous->second == start) {
+            start = previous->first;
+            length += previous->second;
+            it = free.erase(previous);
+        }
+    }
+    if (it != free.end() && start + length == it->first) {
+        length += it->second;
+        it = free.erase(it);
+    }
+    free.insert(it, {start, length});
+}
+
+inline bool TryAllocateFlexibleLocked(uint64_t length, uint64_t& offset) {
+    auto& pool = PoolState();
+    if (length == 0) return false;
+    for (auto it = pool.flexibleFree.begin(); it != pool.flexibleFree.end(); ++it) {
+        const uint64_t rangeStart = it->first;
+        const uint64_t rangeEnd = rangeStart + it->second;
+        uint64_t candidate = 0;
+        if (!AlignUpChecked(rangeStart, kPage, candidate)) continue;
+        if (candidate > rangeEnd || length > rangeEnd - candidate) continue;
+        it = pool.flexibleFree.erase(it);
+        if (rangeStart < candidate)
+            pool.flexibleFree.insert(it, {rangeStart, candidate - rangeStart});
+        if (candidate + length < rangeEnd)
+            pool.flexibleFree.insert(it, {candidate + length, rangeEnd - candidate - length});
+        pool.flexibleUsed += length;
+        offset = candidate;
+        return true;
+    }
+    return false;
+}
+
+inline void FreeFlexibleBackingLocked(uint64_t offset, uint64_t length) {
+    auto& pool = PoolState();
+    if (pool.flexibleUsed >= length) pool.flexibleUsed -= length;
+    AddFlexibleFreeLocked(offset, length);
+}
+
+inline bool ReleaseFlexibleLocked(uint64_t virtualAddress) {
+    auto& pool = PoolState();
+    for (auto it = pool.flexibleRegions.begin(); it != pool.flexibleRegions.end(); ++it) {
+        if (it->virtualAddress != virtualAddress) continue;
+        const FlexibleRegion region = *it;
+        pool.flexibleRegions.erase(it);
+        FreeFlexibleBackingLocked(region.backingOffset, region.length);
+        return true;
+    }
+    return false;
 }
 
 inline bool TryAllocateLocked(uint64_t searchStart, uint64_t searchEnd,
@@ -2994,6 +3111,23 @@ inline bool DecodeProtection(uint64_t protection, Layra::Core::Loader::ProgramHe
         flags = flags | Layra::Core::Loader::ProgramHeaderFlags::Read |
             Layra::Core::Loader::ProgramHeaderFlags::Write;
     return flags != Layra::Core::Loader::ProgramHeaderFlags::None;
+}
+
+inline bool DecodeFlexibleProtection(uint64_t protection,
+                                     Layra::Core::Loader::ProgramHeaderFlags& flags) {
+    // Reference validation: only the low Orbis permission bits participate;
+    // titles also pass GPU/cache bits that must be ignored. Flexible memory may
+    // be executable, unlike the direct pool.
+    if (protection != 0 && (protection & 0x37) == 0) return false;
+    flags = Layra::Core::Loader::ProgramHeaderFlags::None;
+    if ((protection & (kProtCpuRead | kProtGpuRead)) != 0)
+        flags = flags | Layra::Core::Loader::ProgramHeaderFlags::Read;
+    if ((protection & (kProtCpuWrite | kProtGpuWrite)) != 0)
+        flags = flags | Layra::Core::Loader::ProgramHeaderFlags::Read |
+            Layra::Core::Loader::ProgramHeaderFlags::Write;
+    if ((protection & kProtCpuExec) != 0)
+        flags = flags | Layra::Core::Loader::ProgramHeaderFlags::Execute;
+    return true;
 }
 
 inline bool RangeMapped(CpuContext& ctx, uint64_t address, uint64_t length) {
@@ -3326,6 +3460,103 @@ inline int Map2(CpuContext& ctx) {
         static_cast<int32_t>(ctx[CpuRegister::Rdx]), false);
 }
 
+// sceKernelMapNamedFlexibleMemory(addr_in_out, len, prot, flags, name).
+// Allocations come from the flexible half of the shared direct/flexible
+// backing store. The region tracker has no per-region name field, so the name
+// is validated but not persisted (same limitation as SetVirtualRangeName).
+inline int MapNamedFlexibleMemory(CpuContext& ctx) {
+    const uint64_t outPointer = ctx[CpuRegister::Rdi];
+    const uint64_t length = ctx[CpuRegister::Rsi];
+    const uint64_t protectionValue = ctx[CpuRegister::Rdx];
+    const uint32_t flags = static_cast<uint32_t>(ctx[CpuRegister::Rcx]);
+    const uint64_t nameAddress = ctx[CpuRegister::R8];
+    if (outPointer == 0) return Fail(ctx, kInvalidArgument);
+    if (length == 0 || (length & (kPage - 1)) != 0) return Fail(ctx, kInvalidArgument);
+    const uint32_t shift = (flags >> 24) & 0xFFu;
+    if ((flags & ~0xFF408490u) != 0 || (shift != 0 && (shift < 14 || shift > 31))) {
+        return Fail(ctx, kInvalidArgument);
+    }
+    Layra::Core::Loader::ProgramHeaderFlags protection =
+        Layra::Core::Loader::ProgramHeaderFlags::None;
+    if (!DecodeFlexibleProtection(protectionValue, protection)) {
+        return Fail(ctx, kInvalidArgument);
+    }
+    if (nameAddress == 0) return Fail(ctx, kMemoryFault);
+    uint64_t nameLength = 0;
+    for (; nameLength < 32; ++nameLength) {
+        uint8_t byte = 0;
+        if (!Detail::Read(ctx, nameAddress + nameLength, &byte, 1)) {
+            return Fail(ctx, kMemoryFault);
+        }
+        if (byte == 0) break;
+    }
+    if (nameLength >= 32) return Fail(ctx, kNameTooLong);
+
+    uint64_t requested = 0;
+    if (!Detail::Read(ctx, outPointer, &requested, sizeof(requested))) {
+        return Fail(ctx, kMemoryFault);
+    }
+    const uint64_t alignment = shift == 0 ? kPage : (1ull << shift);
+    const bool fixed = (flags & static_cast<uint32_t>(kFixed)) != 0;
+    const bool noOverwrite = (flags & 0x80u) != 0;
+    if (fixed && (requested == 0 || !IsAligned(requested, alignment) ||
+        requested > UINT64_MAX - length)) {
+        return Fail(ctx, kInvalidArgument);
+    }
+    if (fixed && noOverwrite && !IsFreeRange(ctx, requested, length)) {
+        return Fail(ctx, kNoSpace);
+    }
+
+    uint64_t selected = 0;
+    if (fixed) {
+        selected = requested;
+    } else {
+        std::lock_guard<std::mutex> lock(PoolMutex());
+        if (requested != 0 && IsAligned(requested, alignment) &&
+            IsFreeOrReserved(ctx, requested, length)) {
+            selected = requested;
+        } else {
+            uint64_t candidate = 0;
+            if (!AlignUpChecked(NextVirtual(), alignment, candidate) ||
+                candidate > kVirtualLimit || length > kVirtualLimit - candidate) {
+                return Fail(ctx, kNoSpace);
+            }
+            selected = candidate;
+            NextVirtual() = candidate + length;
+        }
+    }
+
+    uint64_t backingOffset = 0;
+    {
+        std::lock_guard<std::mutex> lock(PoolMutex());
+        if (!TryAllocateFlexibleLocked(length, backingOffset)) return Fail(ctx, kNoSpace);
+    }
+    const auto rollbackBacking = [&]() {
+        std::lock_guard<std::mutex> lock(PoolMutex());
+        FreeFlexibleBackingLocked(backingOffset, length);
+    };
+    if (!ctx.Memory().InitializeDirectBacking(kBackingBytes)) {
+        rollbackBacking();
+        return Fail(ctx, kNoSpace);
+    }
+    if (!ctx.Memory().MapBacked(selected, length, kDirectBytes + backingOffset, protection)) {
+        rollbackBacking();
+        return Fail(ctx, kNoSpace);
+    }
+    {
+        std::lock_guard<std::mutex> lock(PoolMutex());
+        PoolState().flexibleRegions.push_back({selected, length, backingOffset});
+    }
+    if (!Detail::Write(ctx, outPointer, &selected, sizeof(selected))) {
+        (void)ctx.Memory().Unmap(selected, length);
+        std::lock_guard<std::mutex> lock(PoolMutex());
+        ReleaseFlexibleLocked(selected);
+        return Fail(ctx, kMemoryFault);
+    }
+    ctx.SetReg(CpuRegister::Rax, 0);
+    return 0;
+}
+
 inline void RemoveViewsForPhysical(uint64_t physical, uint64_t length,
                                    std::vector<View>& removed) {
     auto& views = PoolState().views;
@@ -3393,6 +3624,7 @@ inline int Munmap(CpuContext& ctx) {
     auto& views = PoolState().views;
     views.erase(std::remove_if(views.begin(), views.end(),
         [&](const View& view) { return view.virtualAddress == address; }), views.end());
+    ReleaseFlexibleLocked(address);
     ctx.SetReg(CpuRegister::Rax, 0);
     return 0;
 }
@@ -3518,6 +3750,11 @@ inline void Register(ModuleManager& manager) {
         DirectV2::AvailableFlexible});
     manager.RegisterExport({"n1-v6FgU7MQ", "sceKernelConfiguredFlexibleMemorySize", "libKernel", gen,
         DirectV2::ConfiguredFlexible});
+    manager.RegisterExport({"mL8NDH86iQI", "sceKernelMapNamedFlexibleMemory", "libKernel", gen,
+        DirectV2::MapNamedFlexibleMemory});
+    manager.RegisterExport({"OMDRKKAZ8I4", "sceKernelDebugRaiseException", "libKernel", gen,
+        DebugRaiseException});
+    manager.RegisterExport({"n88vx3C5nW8", "gettimeofday", "libKernel", gen, GetTimeOfDay});
     manager.RegisterExport({"WkkeywLJcgU", "wcslen", "libc", gen, Wcslen});
     manager.RegisterExport({"0nV21JjYCH8", "wcsncpy", "libc", gen, Wcsncpy});
     manager.RegisterExport({"CyXs2l-1kNA", "_Iswctype", "libc", gen, Iswctype});

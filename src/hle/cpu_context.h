@@ -73,6 +73,19 @@ public:
     void ClearRaxWriteFlag() { raxWritten_ = false; }
     bool WasRaxWritten() const { return raxWritten_; }
 
+    // Fatal HLE requests (for example sceKernelDebugRaiseException) stop the
+    // current guest entry without returning through the guest call frame.
+    void RequestEntryExit(int32_t code) noexcept {
+        entryExitRequested_ = true;
+        entryExitCode_ = code;
+    }
+    bool WasEntryExitRequested() const noexcept { return entryExitRequested_; }
+    int32_t EntryExitCode() const noexcept { return entryExitCode_; }
+    void ClearEntryExitRequest() noexcept {
+        entryExitRequested_ = false;
+        entryExitCode_ = 0;
+    }
+
     // --- XMM registers (128-bit: low + high 64-bit halves) ---
 
     void GetXmmRegister(int index, uint64_t& low, uint64_t& high) const {
@@ -261,6 +274,8 @@ private:
     uint64_t xmm_[32]{};        // 16 registers × (low, high)
     uint64_t ymmUpper_[32]{};   // 16 registers × (low, high)
     bool raxWritten_ = false;
+    bool entryExitRequested_ = false;
+    int32_t entryExitCode_ = 0;
 };
 
 } // namespace Layra::HLE
