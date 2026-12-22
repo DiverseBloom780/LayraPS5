@@ -71,6 +71,7 @@ struct HostEventFlag {
 };
 
 std::mutex g_syncMutex;
+std::mutex g_mutexLazyInitGate;
 std::unordered_map<uint64_t, std::shared_ptr<HostMutex>> g_mutexes;
 std::unordered_map<uint64_t, std::shared_ptr<HostCond>> g_conditions;
 std::unordered_map<uint64_t, std::shared_ptr<HostSema>> g_semaphores;
@@ -648,9 +649,34 @@ int KernelExports::PthreadMutexDestroy(HLE::CpuContext& ctx) {
 }
 
 int KernelExports::PthreadMutexLock(HLE::CpuContext& ctx) {
+    const uint64_t storageAddress = ctx[HLE::CpuRegister::Rdi];
     uint64_t objectAddress = 0;
-    if (!ReadHandle(ctx, ctx[HLE::CpuRegister::Rdi], objectAddress))
+    if (!ReadHandle(ctx, storageAddress, objectAddress))
         return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    if (objectAddress == 0) {
+        // Statically zero-initialized mutex storage (PTHREAD_MUTEX_INITIALIZER)
+        // does not go through scePthreadMutexInit. Create its host object on
+        // first lock, matching SharpEmu's createIfZero resolution path.
+        std::lock_guard<std::mutex> gate(g_mutexLazyInitGate);
+        if (!ctx.TryReadUInt64(storageAddress, objectAddress))
+            return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+        if (objectAddress == 0) {
+            uint64_t createdAddress = 0;
+            if (!AllocateMutexObject(ctx, createdAddress))
+                return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+            auto created = std::make_shared<HostMutex>();
+            {
+                std::lock_guard<std::mutex> lock(g_syncMutex);
+                g_mutexes[createdAddress] = created;
+            }
+            if (!ctx.TryWriteUInt64(storageAddress, createdAddress)) {
+                std::lock_guard<std::mutex> lock(g_syncMutex);
+                g_mutexes.erase(createdAddress);
+                return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+            }
+            objectAddress = createdAddress;
+        }
+    }
     auto mutex = FindMutex(objectAddress);
     if (!mutex) return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_FOUND);
     while (!mutex->host.try_lock()) {

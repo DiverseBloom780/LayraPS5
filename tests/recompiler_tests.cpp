@@ -1925,8 +1925,36 @@ void TestPthreadMutexObjectModel() {
     Require(invoke(mutexDestroy, storage1) == 0, "mutex destroy failed");
     Require(invoke(mutexLock, storage1) == notFound,
         "lock after destroy did not return the documented not-found error");
-    Require(invoke(mutexLock, zeroStorage) == notFound,
-        "lock on zero-initialized mutex did not return the documented not-found error");
+    const uint64_t zeroWord = 0;
+    Require(memory->TryWrite(zeroStorage, reinterpret_cast<const uint8_t*>(&zeroWord), sizeof(zeroWord)),
+        "zero-initialized mutex storage was not writable");
+    Require(invoke(mutexLock, zeroStorage) == 0,
+        "lock on zero-initialized mutex did not lazily initialize it");
+    uint64_t zeroObject = 0;
+    Require(memory->TryRead(zeroStorage, reinterpret_cast<uint8_t*>(&zeroObject), sizeof(zeroObject)) &&
+            zeroObject != 0 && zeroObject != zeroStorage &&
+            zeroObject != object1 && zeroObject != object2,
+        "lazy mutex lock did not store a distinct guest mutex pointer");
+    uint64_t zeroObjectWord = 0;
+    Require(memory->TryRead(zeroObject, reinterpret_cast<uint8_t*>(&zeroObjectWord), sizeof(zeroObjectWord)) &&
+            zeroObjectWord == 0,
+        "lazy mutex object was not zeroed guest memory");
+    std::atomic<uint64_t> lazyContenderResult{0};
+    std::thread lazyContender([&] {
+        HLE::CpuContext other(*memory, Generation::Gen5);
+        other.SetReg(CpuRegister::Rdi, zeroStorage);
+        (void)mutexTrylock.handler(other);
+        lazyContenderResult.store(other.GetReg(CpuRegister::Rax), std::memory_order_release);
+    });
+    lazyContender.join();
+    Require(lazyContenderResult.load(std::memory_order_acquire) == busy,
+        "lazy mutex trylock did not report busy while locked");
+    Require(invoke(mutexUnlock, zeroStorage) == 0,
+        "unlock after lazy mutex lock failed");
+    Require(invoke(mutexTrylock, zeroStorage) == 0,
+        "trylock after lazy mutex unlock failed");
+    Require(invoke(mutexUnlock, zeroStorage) == 0,
+        "unlock after lazy mutex trylock failed");
     const uint64_t magic = 0x4D757465784D7574ULL;
     Require(memory->TryWrite(magicStorage, reinterpret_cast<const uint8_t*>(&magic), sizeof(magic)),
         "magic mutex storage was not writable");

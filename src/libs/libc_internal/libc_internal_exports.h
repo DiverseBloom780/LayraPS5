@@ -17,6 +17,9 @@ private:
     static int GetPctype(HLE::CpuContext& ctx);
     static int GetPtoLower(HLE::CpuContext& ctx);
     static int GetPtoUpper(HLE::CpuContext& ctx);
+    /// Writes guest addresses for the libc heap-trace mask/table storage into
+    /// the caller's 32-byte info structure (NID NWtTN10cJzE).
+    static int HeapGetTraceInfo(HLE::CpuContext& ctx);
 };
 
 } // namespace Layra::Libs::LibcInternal

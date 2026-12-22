@@ -360,6 +360,70 @@ void TestLibcInternalServices() {
     const auto flags = Core::Loader::ProgramHeaderFlags::Read |
         Core::Loader::ProgramHeaderFlags::Write;
     memory->Map(scratch, 0x1000, 0, nullptr, 0, flags);
+
+    // LibcInternalExt sceLibcHeapGetTraceInfo returns guest-resident storage:
+    // a 64-entry table at +0 and a u64 mask at +8 inside one zero-filled block.
+    constexpr uint64_t heapTraceScratch = 0x26000000;
+    memory->Map(heapTraceScratch, 0x1000, 0, nullptr, 0, flags);
+    const uint64_t invalidArgument = static_cast<uint64_t>(static_cast<int64_t>(
+        HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_INVALID_ARGUMENT));
+    const uint64_t traceInfo = heapTraceScratch + 0x40;
+    uint64_t traceInfoWords[4] = {32, 1, 0, 0};
+    Require(memory->TryWrite(traceInfo,
+                reinterpret_cast<const uint8_t*>(traceInfoWords), sizeof(traceInfoWords)),
+        "heap trace info structure was not writable");
+    context.SetReg(HLE::CpuRegister::Rdi, traceInfo);
+    Require(invoke("NWtTN10cJzE") == 0, "sceLibcHeapGetTraceInfo failed");
+    uint64_t traceMask = 0, traceTable = 0;
+    Require(memory->TryRead(traceInfo + 16, reinterpret_cast<uint8_t*>(&traceMask), sizeof(traceMask)) &&
+            memory->TryRead(traceInfo + 24, reinterpret_cast<uint8_t*>(&traceTable), sizeof(traceTable)) &&
+            traceMask != 0 && traceTable == traceMask + 8 && (traceMask & 7) == 0,
+        "sceLibcHeapGetTraceInfo did not return adjacent aligned guest pointers");
+    std::array<uint8_t, 520> traceStorage{};
+    traceStorage.fill(0xFF);
+    Require(memory->TryRead(traceMask, traceStorage.data(), traceStorage.size()),
+        "heap trace storage was not guest-readable for 520 bytes");
+    for (uint8_t byte : traceStorage)
+        Require(byte == 0, "heap trace storage was not zero-filled");
+    const uint64_t traceMaskMarker = 0x1122334455667788ULL;
+    const uint64_t traceTableMarker = 0x8877665544332211ULL;
+    Require(memory->TryWrite(traceMask,
+                reinterpret_cast<const uint8_t*>(&traceMaskMarker), sizeof(traceMaskMarker)) &&
+            memory->TryWrite(traceTable + (63 * 8),
+                reinterpret_cast<const uint8_t*>(&traceTableMarker), sizeof(traceTableMarker)),
+        "heap trace storage was not guest-writable");
+    traceInfoWords[2] = 0;
+    traceInfoWords[3] = 0;
+    Require(memory->TryWrite(traceInfo,
+                reinterpret_cast<const uint8_t*>(traceInfoWords), sizeof(traceInfoWords)),
+        "heap trace info structure was not rewritable");
+    context.SetReg(HLE::CpuRegister::Rdi, traceInfo);
+    Require(invoke("NWtTN10cJzE") == 0, "second sceLibcHeapGetTraceInfo call failed");
+    uint64_t traceMaskAgain = 0, traceTableAgain = 0;
+    uint64_t traceMaskRead = 0, traceTableRead = 0;
+    Require(memory->TryRead(traceInfo + 16,
+                reinterpret_cast<uint8_t*>(&traceMaskAgain), sizeof(traceMaskAgain)) &&
+            memory->TryRead(traceInfo + 24,
+                reinterpret_cast<uint8_t*>(&traceTableAgain), sizeof(traceTableAgain)) &&
+            traceMaskAgain == traceMask && traceTableAgain == traceTable &&
+            memory->TryRead(traceMaskAgain,
+                reinterpret_cast<uint8_t*>(&traceMaskRead), sizeof(traceMaskRead)) &&
+            memory->TryRead(traceTableAgain + (63 * 8),
+                reinterpret_cast<uint8_t*>(&traceTableRead), sizeof(traceTableRead)) &&
+            traceMaskRead == traceMaskMarker && traceTableRead == traceTableMarker,
+        "sceLibcHeapGetTraceInfo did not preserve its guest storage across calls");
+    const uint64_t badTraceInfo = heapTraceScratch + 0x100;
+    const uint64_t wrongTraceSize = 31;
+    Require(memory->TryWrite(badTraceInfo,
+                reinterpret_cast<const uint8_t*>(&wrongTraceSize), sizeof(wrongTraceSize)),
+        "bad heap trace info size was not writable");
+    context.SetReg(HLE::CpuRegister::Rdi, badTraceInfo);
+    Require(invoke("NWtTN10cJzE") == invalidArgument,
+        "sceLibcHeapGetTraceInfo accepted a non-32-byte info structure");
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    Require(invoke("NWtTN10cJzE") == invalidArgument,
+        "sceLibcHeapGetTraceInfo accepted a null info pointer");
+
     const uint64_t mutexSlot = scratch + 0x100;
     const uint64_t condSlot = scratch + 0x108;
     context.SetReg(HLE::CpuRegister::Rdi, mutexSlot);
@@ -810,7 +874,7 @@ void TestKernelCompatAdditions() {
     Require(invoke("FM5NPnLqBc8") == nullDestination, "wcscpy null source failed");
     uint16_t nullOutput[2]{};
     Require(memory->TryRead(nullDestination, reinterpret_cast<uint8_t*>(nullOutput), sizeof(nullOutput)) &&
-            nullOutput[0] == 0 && nullOutput[1] == 0,
+            nullOutput[0] == 0 && nullOutput[1] == 0xFFFF,
         "wcscpy null source did not write only a terminator");
 
     // sceKernelSetVirtualRangeName validates the name and target range.
