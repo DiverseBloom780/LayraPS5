@@ -381,12 +381,22 @@ bool IsSupportedForm(const DecodedInstruction& ins, std::string& why) {
         why = "CVTTSS2SI/CVTTSD2SI take an XMM or memory source and a GPR destination";
         return false;
     case GuestOpcode::Cvtss2sd:
-    case GuestOpcode::Cvtsd2ss:
+    case GuestOpcode::Cvtsd2ss: {
+        const uint16_t scalarWidth = ins.opcode == GuestOpcode::Cvtss2sd ? 32 : 64;
+        if (ins.vex) {
+            if (ins.operandCount == 3 && IsXmm(ins.operands[0]) &&
+                IsXmm(ins.operands[1]) &&
+                (IsXmm(ins.operands[2]) || (IsMemory(ins.operands[2]) &&
+                 ins.operands[2].width == scalarWidth))) return true;
+            why = "VEX VCVTSS2SD/VCVTSD2SS need two XMM sources and an XMM or scalar memory source";
+            return false;
+        }
         if (ins.operandCount == 2 && IsXmm(ins.operands[0]) &&
             (IsXmm(ins.operands[1]) || (IsMemory(ins.operands[1]) &&
-             ins.operands[1].width == (ins.opcode == GuestOpcode::Cvtss2sd ? 32 : 64)))) return true;
+             ins.operands[1].width == scalarWidth))) return true;
         why = "CVTSS2SD/CVTSD2SS convert one scalar lane";
         return false;
+    }
     case GuestOpcode::Ldmxcsr:
     case GuestOpcode::Stmxcsr:
         if (ins.operandCount == 1 && IsMemory(ins.operands[0]) && ins.operands[0].width == 32) return true;

@@ -2983,6 +2983,181 @@ void TestAvx() {
     }
 }
 
+void TestVexScalarConvert() {
+    if (!HostSupportsAvx()) {
+        std::cout << "SKIP: host CPU does not expose AVX state\n";
+        return;
+    }
+    auto FloatBits = [](float value) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &value, sizeof(bits));
+        return bits;
+    };
+    auto DoubleBits = [](double value) {
+        uint64_t bits = 0;
+        std::memcpy(&bits, &value, sizeof(bits));
+        return bits;
+    };
+    auto AsFloat = [](uint64_t bits) {
+        const uint32_t narrow = static_cast<uint32_t>(bits);
+        float value = 0.0f;
+        std::memcpy(&value, &narrow, sizeof(value));
+        return value;
+    };
+    auto AsDouble = [](uint64_t bits) {
+        double value = 0.0;
+        std::memcpy(&value, &bits, sizeof(value));
+        return value;
+    };
+    auto RunReg = [&](bool singleToDouble, uint64_t src2Low, uint64_t src2High,
+                      uint64_t src1Low, uint64_t src1High,
+                      uint64_t& outLow, uint64_t& outHigh,
+                      uint64_t& upperLow, uint64_t& upperHigh) {
+        Fixture f;
+        f.context.SetXmmRegister(1, src1Low, src1High);
+        f.context.SetXmmRegister(2, src2Low, src2High);
+        f.context.SetYmmUpper(0, 0xAAAAAAAAAAAAAAAAULL, 0xBBBBBBBBBBBBBBBBULL);
+        // vcvtss2sd/vcvtsd2ss xmm0, xmm1, xmm2 (VEX.128.F3/F2.0F 5A).
+        f.WriteCode({0xC5, static_cast<uint8_t>(singleToDouble ? 0xF2 : 0xF3),
+                     0x5A, 0xC2, 0xC3});
+        f.Run();
+        f.context.GetXmmRegister(0, outLow, outHigh);
+        f.context.GetYmmUpper(0, upperLow, upperHigh);
+    };
+
+    const uint64_t src1Low = 0x11223344AABBCCDDULL;
+    const uint64_t src1High = 0x99AABBCCDDEEFF00ULL;
+    uint64_t low = 0, high = 0, upperLow = 0, upperHigh = 0;
+
+    // Exact reached encoding: c5 fa 5a f0 = vcvtss2sd xmm6, xmm0, xmm0.
+    {
+        Fixture f;
+        f.context.SetXmmRegister(0,
+            (uint64_t(0xDEADBEEF) << 32) | FloatBits(1.5f),
+            0x1122334455667788ULL);
+        f.context.SetYmmUpper(6, 0xAAAAAAAAAAAAAAAAULL, 0xBBBBBBBBBBBBBBBBULL);
+        f.WriteCode({0xC5,0xFA,0x5A,0xF0, 0xC3});
+        InstructionDecoder decoder;
+        DecodedInstruction ins;
+        std::string error;
+        Require(decoder.DecodeOne(*f.memory, kCode, ins, error),
+                "VCVTSS2SD exact encoding failed to decode: " + error);
+        Require(ins.opcode == GuestOpcode::Cvtss2sd && ins.vex && ins.operandCount == 3,
+                "VCVTSS2SD exact encoding decoded wrong metadata");
+        f.Run();
+        f.context.GetXmmRegister(6, low, high);
+        f.context.GetYmmUpper(6, upperLow, upperHigh);
+        Require(low == DoubleBits(1.5) && high == 0x1122334455667788ULL &&
+                upperLow == 0 && upperHigh == 0,
+                "VCVTSS2SD exact encoding did not convert or preserve src1 upper bits");
+    }
+
+    // Normal values in both directions.
+    RunReg(true, uint64_t(FloatBits(-2.25f)) | (uint64_t(0xDEADBEEF) << 32),
+           0x7FF80000CAFEBABEULL, src1Low, src1High, low, high, upperLow, upperHigh);
+    Require(low == DoubleBits(-2.25) && high == src1High && upperLow == 0 && upperHigh == 0,
+            "VCVTSS2SD did not convert a normal float or preserve src1 upper bits");
+    RunReg(false, DoubleBits(2.25), 0xDEADBEEFCAFEBABEULL,
+           src1Low, src1High, low, high, upperLow, upperHigh);
+    Require(static_cast<uint32_t>(low) == FloatBits(2.25f) &&
+            ((low >> 32) & 0xFFFFFFFFULL) == (src1Low >> 32) &&
+            high == src1High && upperLow == 0 && upperHigh == 0,
+            "VCVTSD2SS did not convert a normal double or preserve src1 upper bits");
+    RunReg(false, DoubleBits(-0.125), 0, src1Low, src1High, low, high, upperLow, upperHigh);
+    Require(static_cast<uint32_t>(low) == FloatBits(-0.125f) &&
+            ((low >> 32) & 0xFFFFFFFFULL) == (src1Low >> 32) && high == src1High,
+            "VCVTSD2SS did not convert a negative normal double");
+
+    // Zero, infinity, and NaN.
+    RunReg(true, FloatBits(0.0f), 0, src1Low, src1High, low, high, upperLow, upperHigh);
+    Require(low == 0 && high == src1High, "VCVTSS2SD did not preserve +0.0");
+    RunReg(true, FloatBits(-0.0f), 0, src1Low, src1High, low, high, upperLow, upperHigh);
+    Require(low == 0x8000000000000000ULL && high == src1High,
+            "VCVTSS2SD did not preserve -0.0");
+    RunReg(false, DoubleBits(0.0), 0, src1Low, src1High, low, high, upperLow, upperHigh);
+    Require((low & 0xFFFFFFFFULL) == 0, "VCVTSD2SS did not preserve +0.0");
+    RunReg(false, 0x8000000000000000ULL, 0, src1Low, src1High, low, high, upperLow, upperHigh);
+    Require(static_cast<uint32_t>(low) == 0x80000000U,
+            "VCVTSD2SS did not preserve -0.0");
+    RunReg(true, 0x7F800000ULL, 0, src1Low, src1High, low, high, upperLow, upperHigh);
+    Require(low == 0x7FF0000000000000ULL, "VCVTSS2SD did not preserve +infinity");
+    RunReg(true, 0xFF800000ULL, 0, src1Low, src1High, low, high, upperLow, upperHigh);
+    Require(low == 0xFFF0000000000000ULL, "VCVTSS2SD did not preserve -infinity");
+    RunReg(false, 0x7FF0000000000000ULL, 0, src1Low, src1High, low, high, upperLow, upperHigh);
+    Require(static_cast<uint32_t>(low) == 0x7F800000U, "VCVTSD2SS did not preserve +infinity");
+    RunReg(false, 0xFFF0000000000000ULL, 0, src1Low, src1High, low, high, upperLow, upperHigh);
+    Require(static_cast<uint32_t>(low) == 0xFF800000U, "VCVTSD2SS did not preserve -infinity");
+    RunReg(true, 0x7FC12345ULL, 0, src1Low, src1High, low, high, upperLow, upperHigh);
+    Require(std::isnan(AsDouble(low)) && high == src1High,
+            "VCVTSS2SD did not convert a quiet NaN");
+    RunReg(true, 0x7F812345ULL, 0, src1Low, src1High, low, high, upperLow, upperHigh);
+    Require(std::isnan(AsDouble(low)), "VCVTSS2SD did not convert a signaling NaN");
+    RunReg(false, 0x7FF8000000001234ULL, 0, src1Low, src1High, low, high, upperLow, upperHigh);
+    Require(std::isnan(AsFloat(low)) && high == src1High,
+            "VCVTSD2SS did not convert a quiet NaN");
+    RunReg(false, 0x7FF0000000001234ULL, 0, src1Low, src1High, low, high, upperLow, upperHigh);
+    Require(std::isnan(AsFloat(low)), "VCVTSD2SS did not convert a signaling NaN");
+
+    // Denormals and overflow use the host MXCSR conversion semantics.
+    RunReg(true, 0x00000001ULL, 0, src1Low, src1High, low, high, upperLow, upperHigh);
+    Require(low == 0x36A0000000000000ULL, "VCVTSS2SD did not convert a float denormal");
+    RunReg(false, 0x0000000000000001ULL, 0, src1Low, src1High, low, high, upperLow, upperHigh);
+    Require((low & 0xFFFFFFFFULL) == 0,
+            "VCVTSD2SS did not underflow a double denormal to zero");
+    RunReg(false, 0x7FEFFFFFFFFFFFFFULL, 0, src1Low, src1High, low, high, upperLow, upperHigh);
+    Require(static_cast<uint32_t>(low) == 0x7F800000U,
+            "VCVTSD2SS did not convert large positive double to +infinity");
+    RunReg(false, 0xFFEFFFFFFFFFFFFFULL, 0, src1Low, src1High, low, high, upperLow, upperHigh);
+    Require(static_cast<uint32_t>(low) == 0xFF800000U,
+            "VCVTSD2SS did not convert large negative double to -infinity");
+
+    // Memory source forms.
+    {
+        Fixture f;
+        Require(f.context.TryWriteUInt32(kData + 0x300, FloatBits(-7.5f)),
+                "could not write VCVTSS2SD memory source");
+        f.context.SetXmmRegister(1, src1Low, src1High);
+        f.context.SetYmmUpper(0, 0xAAAAAAAAAAAAAAAAULL, 0xBBBBBBBBBBBBBBBBULL);
+        std::vector<uint8_t> code;
+        WriteU64Imm(code, 0xB8, kData + 0x300);
+        code.insert(code.end(), {0xC5,0xF2,0x5A,0x00, 0xC3}); // vcvtss2sd xmm0,xmm1,[rax]
+        f.WriteCode(code);
+        f.Run();
+        f.context.GetXmmRegister(0, low, high);
+        f.context.GetYmmUpper(0, upperLow, upperHigh);
+        Require(low == DoubleBits(-7.5) && high == src1High &&
+                upperLow == 0 && upperHigh == 0,
+                "VCVTSS2SD memory source produced the wrong result");
+    }
+    {
+        Fixture f;
+        Require(f.context.TryWriteUInt64(kData + 0x308, DoubleBits(3.5)),
+                "could not write VCVTSD2SS memory source");
+        f.context.SetXmmRegister(1, src1Low, src1High);
+        f.context.SetYmmUpper(0, 0xAAAAAAAAAAAAAAAAULL, 0xBBBBBBBBBBBBBBBBULL);
+        std::vector<uint8_t> code;
+        WriteU64Imm(code, 0xB8, kData + 0x308);
+        code.insert(code.end(), {0xC5,0xF3,0x5A,0x00, 0xC3}); // vcvtsd2ss xmm0,xmm1,[rax]
+        f.WriteCode(code);
+        f.Run();
+        f.context.GetXmmRegister(0, low, high);
+        f.context.GetYmmUpper(0, upperLow, upperHigh);
+        Require(static_cast<uint32_t>(low) == FloatBits(3.5f) &&
+                ((low >> 32) & 0xFFFFFFFFULL) == (src1Low >> 32) &&
+                high == src1High && upperLow == 0 && upperHigh == 0,
+                "VCVTSD2SS memory source produced the wrong result");
+    }
+    {
+        Fixture f;
+        f.WriteCode({0xC5,0xFE,0x5A,0xC2}); // VEX.256 form is not supported.
+        InstructionDecoder decoder;
+        DecodedInstruction ins;
+        std::string error;
+        Require(!decoder.DecodeOne(*f.memory, kCode, ins, error),
+                "VEX.256 VCVTSS2SD was accepted instead of rejected");
+    }
+}
+
 void TestSimd() {
     {
         Fixture f;
@@ -5019,6 +5194,7 @@ int main(int argc, char** argv) {
         else if (test == "sse_ext") TestSseExt();
         else if (test == "avx2") TestAvx2();
         else if (test == "avx") TestAvx();
+        else if (test == "vcvt") TestVexScalarConvert();
         else if (test == "threading") TestGuestThreads();
         else if (test == "mutex") TestPthreadMutexObjectModel();
         else if (test == "cond") TestPthreadCondObjectModel();

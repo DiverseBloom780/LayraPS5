@@ -419,8 +419,10 @@ bool MapOpcode(ZydisMnemonic mnemonic, GuestOpcode& opcode, Condition& condition
     case ZYDIS_MNEMONIC_VCVTTSS2SI: opcode = GuestOpcode::Cvttss2si; return true;
     case ZYDIS_MNEMONIC_CVTTSD2SI:
     case ZYDIS_MNEMONIC_VCVTTSD2SI: opcode = GuestOpcode::Cvttsd2si; return true;
-    case ZYDIS_MNEMONIC_CVTSS2SD: opcode = GuestOpcode::Cvtss2sd; return true;
-    case ZYDIS_MNEMONIC_CVTSD2SS: opcode = GuestOpcode::Cvtsd2ss; return true;
+    case ZYDIS_MNEMONIC_CVTSS2SD:
+    case ZYDIS_MNEMONIC_VCVTSS2SD: opcode = GuestOpcode::Cvtss2sd; return true;
+    case ZYDIS_MNEMONIC_CVTSD2SS:
+    case ZYDIS_MNEMONIC_VCVTSD2SS: opcode = GuestOpcode::Cvtsd2ss; return true;
     case ZYDIS_MNEMONIC_CVTDQ2PS:
     case ZYDIS_MNEMONIC_VCVTDQ2PS: opcode = GuestOpcode::Cvtdq2ps; return true;
     case ZYDIS_MNEMONIC_CVTTPS2DQ:
@@ -1459,6 +1461,12 @@ bool InstructionDecoder::DecodeOne(const Memory::IVirtualMemory& memory, uint64_
             operands[0].type != ZYDIS_OPERAND_TYPE_MEMORY || operands[0].size != 128 ||
             operands[1].type != ZYDIS_OPERAND_TYPE_REGISTER || operands[1].size != 128) {
             error = "VMOVNTDQ requires a VEX.128 XMM source and a 128-bit memory destination.";
+            return false;
+        }
+    } else if (opcode == GuestOpcode::Cvtss2sd || opcode == GuestOpcode::Cvtsd2ss) {
+        if ((ins.attributes & ZYDIS_ATTRIB_HAS_VEX) != 0 &&
+            (ins.raw.vex.L != 0 || ins.operand_count_visible != 3)) {
+            error = "VCVTSS2SD/VCVTSD2SS require a VEX.128 encoding with three operands.";
             return false;
         }
     }

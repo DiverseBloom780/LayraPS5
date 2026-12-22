@@ -2691,7 +2691,11 @@ bool EmitVectorCompare(Assembler& a, const DecodedInstruction& ins) {
     return true;
 }
 
-bool EmitVectorConvert(Assembler& a, const DecodedInstruction& ins) {
+bool EmitVectorConvert(Assembler& a, const DecodedInstruction& ins, std::string& error) {
+    if (ins.vex && !HostHasAvx()) {
+        error = "VEX/AVX instructions require AVX on the host CPU";
+        return false;
+    }
     const auto& dst = ins.operands[0];
     const auto& src = ins.operands[1];
     switch (ins.opcode) {
@@ -2735,9 +2739,24 @@ bool EmitVectorConvert(Assembler& a, const DecodedInstruction& ins) {
     }
     case GuestOpcode::Cvtss2sd:
     case GuestOpcode::Cvtsd2ss: {
-        EmitLoadVectorSource(a, ins, src, ins.opcode == GuestOpcode::Cvtss2sd ? 32u : 64u);
+        const bool singleToDouble = ins.opcode == GuestOpcode::Cvtss2sd;
+        if (ins.vex) {
+            const auto& src1 = ins.operands[1];
+            const auto& src2 = ins.operands[2];
+            // Load the scalar source before src1: a checked memory load calls a
+            // C++ helper that can clobber caller-saved XMM0. The host VEX
+            // conversion keeps src1's bits above the converted lane and clears
+            // the upper 128 bits of the destination.
+            EmitVexLoadTo(a, ins, src2, singleToDouble ? 32u : 64u, xmm1, ymm1);
+            a.vmovups(xmm0, ptr(r12, XmmOffset(src1.reg)));
+            if (singleToDouble) a.vcvtss2sd(xmm0, xmm0, xmm1);
+            else a.vcvtsd2ss(xmm0, xmm0, xmm1);
+            EmitVexStoreVector(a, dst.reg, 128);
+            return true;
+        }
+        EmitLoadVectorSource(a, ins, src, singleToDouble ? 32u : 64u);
         a.movups(xmm0, ptr(r12, XmmOffset(dst.reg)));
-        if (ins.opcode == GuestOpcode::Cvtss2sd) a.cvtss2sd(xmm0, xmm1);
+        if (singleToDouble) a.cvtss2sd(xmm0, xmm1);
         else a.cvtsd2ss(xmm0, xmm1);
         a.movups(ptr(r12, XmmOffset(dst.reg)), xmm0);
         return true;
@@ -2746,7 +2765,6 @@ bool EmitVectorConvert(Assembler& a, const DecodedInstruction& ins) {
     case GuestOpcode::Cvttps2dq:
     case GuestOpcode::Cvtps2dq:
         if (ins.vex) {
-            if (!HostHasAvx()) return false;
             EmitVexLoadTo(a, ins, src, 128, xmm0, ymm0);
             if (ins.opcode == GuestOpcode::Cvtdq2ps) a.vcvtdq2ps(xmm0, xmm0);
             else if (ins.opcode == GuestOpcode::Cvttps2dq) a.vcvttps2dq(xmm0, xmm0);
@@ -3089,7 +3107,7 @@ bool EmitOne(Assembler& a, const DecodedInstruction& ins, std::string& error) {
     case GuestOpcode::Cvtsd2ss:
     case GuestOpcode::Cvtdq2ps:
     case GuestOpcode::Cvttps2dq:
-        return EmitVectorConvert(a, ins);
+        return EmitVectorConvert(a, ins, error);
     case GuestOpcode::Ldmxcsr:
     case GuestOpcode::Stmxcsr:
         return EmitMxcsr(a, ins);
