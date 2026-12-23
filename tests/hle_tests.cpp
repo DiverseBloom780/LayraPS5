@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "hle/module_manager.h"
+#include "hle/guest_thread_execution.h"
 #include "hle/hle_dispatch.h"
 #include "hle/hle_data_symbols.h"
 #include "core/memory/virtual_memory.h"
@@ -243,6 +244,126 @@ void TestRegisteredExports() {
     Libs::Kernel::KernelExports::ResetProcessState();
     Require(Libs::Kernel::KernelExports::GetProcessState().rtldThreadAtexitCount == 0,
             "ResetProcessState did not clear the rtld thread atexit count");
+}
+
+class PthreadAttrTestScheduler final : public HLE::IGuestThreadScheduler {
+public:
+    std::map<uint64_t, std::pair<uint64_t, uint64_t>> stackBounds;
+
+    void RegisterGuestThreadContext(uint64_t, HLE::CpuContext*) override {}
+    uint64_t AllocateThreadHandle() override { return 0; }
+    uint64_t RegisterMainThread(HLE::CpuContext*) override { return 0; }
+    bool TryStartThread(HLE::CpuContext&, const HLE::GuestThreadStartRequest&, std::string&) override {
+        return false;
+    }
+    bool TryJoinThread(HLE::CpuContext&, uint64_t, uint64_t&, std::string&) override { return false; }
+    bool TryRaiseGuestException(HLE::CpuContext&, uint64_t, uint64_t, int, std::string&) override {
+        return false;
+    }
+    void Pump(HLE::CpuContext&, const std::string&) override {}
+    int WakeBlockedThreads(const std::string&, int) override { return 0; }
+    std::vector<HLE::GuestThreadSnapshot> SnapshotThreads() override { return {}; }
+    bool TryGetGuestThreadStackBounds(uint64_t threadHandle, uint64_t& outBase,
+                                      uint64_t& outSize) override {
+        const auto found = stackBounds.find(threadHandle);
+        if (found == stackBounds.end()) {
+            outBase = 0;
+            outSize = 0;
+            return false;
+        }
+        outBase = found->second.first;
+        outSize = found->second.second;
+        return true;
+    }
+};
+
+void TestPthreadAttrGet() {
+    auto memory = std::make_shared<Core::Memory::NativeVirtualMemory>();
+    HLE::ModuleManager manager;
+    Libs::Kernel::RuntimeCompat::Register(manager);
+    HLE::CpuContext context(*memory, HLE::Generation::Gen5);
+    HLE::ExportedFunction function;
+    Require(manager.TryGetExport("x1X76arYMxU", HLE::Generation::Gen5, function),
+        "scePthreadAttrGet export was not registered");
+    const auto invoke = [&]() {
+        const auto result = HLE::InvokeHleHandler(function, context);
+        Require(!result.threw, "scePthreadAttrGet threw");
+        return result.guestRax;
+    };
+    constexpr uint64_t scratch = 0x25000000;
+    memory->Map(scratch, 0x4000, 0, nullptr, 0,
+        Core::Loader::ProgramHeaderFlags::Read | Core::Loader::ProgramHeaderFlags::Write);
+    const auto invalidArgument = static_cast<uint64_t>(
+        static_cast<int32_t>(HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_INVALID_ARGUMENT));
+    const auto memoryFault = static_cast<uint64_t>(
+        static_cast<int32_t>(HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT));
+
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    context.SetReg(HLE::CpuRegister::Rsi, scratch);
+    Require(invoke() == invalidArgument, "null thread did not return INVALID_ARGUMENT");
+    context.SetReg(HLE::CpuRegister::Rdi, 0x12345000);
+    context.SetReg(HLE::CpuRegister::Rsi, 0);
+    Require(invoke() == invalidArgument, "null attr pointer did not return INVALID_ARGUMENT");
+    context.SetReg(HLE::CpuRegister::Rsi, 0x600000000000ULL);
+    Require(invoke() == memoryFault, "unwritable attr pointer did not return MEMORY_FAULT");
+
+    const auto previousScheduler = HLE::GuestThreadExecution::GetScheduler();
+    auto scheduler = std::make_shared<PthreadAttrTestScheduler>();
+    constexpr uint64_t threadHandle = 0x12345000;
+    constexpr uint64_t stackBase = 0x7FFFA8000000ULL;
+    constexpr uint64_t stackSize = 0x200000;
+    scheduler->stackBounds[threadHandle] = {stackBase, stackSize};
+    HLE::GuestThreadExecution::SetScheduler(scheduler);
+    const uint64_t attrAddress = scratch + 0x100;
+    const uint64_t zero = 0;
+    Require(memory->TryWrite(attrAddress, reinterpret_cast<const uint8_t*>(&zero), 8),
+        "attr output slot was not writable");
+    context.SetReg(HLE::CpuRegister::Rdi, threadHandle);
+    context.SetReg(HLE::CpuRegister::Rsi, attrAddress);
+    Require(invoke() == 0, "valid scePthreadAttrGet failed with scheduler stack bounds");
+    uint64_t attrHandle = 0;
+    Require(memory->TryRead(attrAddress, reinterpret_cast<uint8_t*>(&attrHandle), 8) &&
+            attrHandle != 0,
+        "scePthreadAttrGet did not fill the guest attr handle");
+    Libs::Kernel::RuntimeCompat::PthreadAttrState state;
+    Require(Libs::Kernel::RuntimeCompat::TryGetPthreadAttrState(attrHandle, state),
+        "scePthreadAttrGet did not publish attr state");
+    Require(state.affinityMask == 0x7F && state.detachState == 0 &&
+            state.stackAddress == stackBase && state.stackSize == stackSize &&
+            state.guardSize == 0x1000 && state.inheritSched == 4 &&
+            state.schedPolicy == 1 && state.schedPriority == 700 && state.soloSched == 0,
+        "scePthreadAttrGet filled the wrong thread attributes");
+
+    // An unknown nonzero thread without scheduler bounds keeps the defaults.
+    const uint64_t defaultAttrAddress = scratch + 0x108;
+    context.SetReg(HLE::CpuRegister::Rdi, 0x12345001);
+    context.SetReg(HLE::CpuRegister::Rsi, defaultAttrAddress);
+    Require(invoke() == 0, "scePthreadAttrGet rejected a valid nonzero thread");
+    uint64_t defaultHandle = 0;
+    Require(memory->TryRead(defaultAttrAddress, reinterpret_cast<uint8_t*>(&defaultHandle), 8) &&
+            defaultHandle != 0 && defaultHandle != attrHandle,
+        "scePthreadAttrGet reused the first synthetic attr handle");
+    Require(Libs::Kernel::RuntimeCompat::TryGetPthreadAttrState(defaultHandle, state) &&
+            state.stackAddress == 0 && state.stackSize == 0x100000,
+        "default stack attributes were not preserved");
+
+    // The current thread without scheduler bounds uses the bounded native stack fallback.
+    HLE::GuestThreadExecution::SetScheduler(nullptr);
+    const uint64_t previousCurrent = HLE::GuestThreadExecution::CurrentGuestThreadHandle();
+    constexpr uint64_t currentHandle = 0x12345002;
+    HLE::GuestThreadExecution::SetCurrentGuestThreadHandle(currentHandle);
+    const uint64_t fallbackAttrAddress = scratch + 0x110;
+    context.SetReg(HLE::CpuRegister::Rsp, 0x7FFFF01FB000ULL);
+    context.SetReg(HLE::CpuRegister::Rdi, currentHandle);
+    context.SetReg(HLE::CpuRegister::Rsi, fallbackAttrAddress);
+    Require(invoke() == 0, "scePthreadAttrGet current-thread fallback failed");
+    uint64_t fallbackHandle = 0;
+    Require(memory->TryRead(fallbackAttrAddress, reinterpret_cast<uint8_t*>(&fallbackHandle), 8) &&
+            Libs::Kernel::RuntimeCompat::TryGetPthreadAttrState(fallbackHandle, state) &&
+            state.stackAddress == 0x7FFFF0000000ULL && state.stackSize == 0x200000,
+        "native stack fallback did not fill the expected stack bounds");
+    HLE::GuestThreadExecution::SetCurrentGuestThreadHandle(previousCurrent);
+    HLE::GuestThreadExecution::SetScheduler(previousScheduler);
 }
 
 void TestHleDataSymbols() {
@@ -1931,6 +2052,7 @@ int main(int argc, char** argv) {
         if (selected == "all" || selected == "libc-internal") TestKernelCompatAdditions();
         if (selected == "all" || selected == "abi") TestAbiAndGuestMemory();
         if (selected == "all" || selected == "exports") TestRegisteredExports();
+        if (selected == "all" || selected == "exports") TestPthreadAttrGet();
         if (selected == "all" || selected == "videoout") TestVideoOutRegistry();
         #ifdef _WIN32
         if (selected == "all" || selected == "e2e") TestSyntheticGuestImport();

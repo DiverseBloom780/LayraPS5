@@ -213,6 +213,20 @@ uint64_t GuestThreadScheduler::RegisterMainThread(CpuContext* context) {
     return state->handle;
 }
 
+bool GuestThreadScheduler::TryGetGuestThreadStackBounds(uint64_t threadHandle,
+                                                        uint64_t& outStackBase,
+                                                        uint64_t& outStackSize) {
+    outStackBase = 0;
+    outStackSize = 0;
+    if (threadHandle == 0) return false;
+    auto state = FindThread(threadHandle);
+    if (!state || state->stackBase == 0 || state->stackSize == 0 ||
+        state->stackBase > UINT64_MAX - state->stackSize) return false;
+    outStackBase = state->stackBase;
+    outStackSize = state->stackSize;
+    return true;
+}
+
 void GuestThreadScheduler::FinishMainThread() {
     std::shared_ptr<ThreadState> mainThread;
     {

@@ -47,6 +47,14 @@ public:
     virtual void RegisterGuestThreadContext(uint64_t threadHandle, CpuContext* context) = 0;
     virtual uint64_t AllocateThreadHandle() = 0;
     virtual uint64_t RegisterMainThread(CpuContext* context) = 0;
+    virtual bool TryGetGuestThreadStackBounds(uint64_t threadHandle,
+                                               uint64_t& outStackBase,
+                                               uint64_t& outStackSize) {
+        (void)threadHandle;
+        (void)outStackBase;
+        (void)outStackSize;
+        return false;
+    }
     virtual bool TryStartThread(CpuContext& creatorContext, const GuestThreadStartRequest& request, std::string& outError) = 0;
     virtual bool TryJoinThread(CpuContext& callerContext, uint64_t threadHandle, uint64_t& outReturnValue, std::string& outError) = 0;
     /// Queue (worker) or synchronously deliver (current primary thread) a
@@ -98,6 +106,9 @@ public:
     /// Registers the runtime's primary execution thread and returns its
     /// runtime-owned handle. It is not a host thread identifier.
     uint64_t RegisterMainThread(CpuContext* context) override;
+    bool TryGetGuestThreadStackBounds(uint64_t threadHandle,
+                                      uint64_t& outStackBase,
+                                      uint64_t& outStackSize) override;
 
     /// Marks the primary thread as completed for diagnostics. The host worker
     /// already finished dispatching; this emits the terminal thread event so

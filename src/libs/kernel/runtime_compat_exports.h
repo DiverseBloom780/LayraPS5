@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "../../hle/cpu_context.h"
+#include "../../hle/guest_thread_execution.h"
 #include "../../hle/hle_data_symbols.h"
 #include "../../hle/hle_diagnostics.h"
 #include "../../hle/module_manager.h"
@@ -1443,6 +1444,96 @@ inline int PthreadAttrSetValue(CpuContext& ctx) {
     const uint64_t value = ctx[CpuRegister::Rsi];
     if (!Detail::Write(ctx, address, &value, sizeof(value))) {
         return Detail::MemoryFault(ctx);
+    }
+    ctx.SetReg(CpuRegister::Rax, 0);
+    return 0;
+}
+
+struct PthreadAttrState {
+    uint64_t affinityMask = 0x7F;
+    int32_t detachState = 0;
+    uint64_t stackAddress = 0;
+    uint64_t stackSize = 0x100000;
+    uint64_t guardSize = 0x1000;
+    int32_t inheritSched = 4;
+    int32_t schedPolicy = 1;
+    int32_t schedPriority = 700;
+    int32_t soloSched = 0;
+};
+
+inline std::mutex& PthreadAttrStateMutex() {
+    static std::mutex value;
+    return value;
+}
+
+inline std::map<uint64_t, PthreadAttrState>& PthreadAttrStateTable() {
+    static std::map<uint64_t, PthreadAttrState> value;
+    return value;
+}
+
+inline bool TryGetPthreadAttrState(uint64_t attrHandle, PthreadAttrState& outState) {
+    if (attrHandle == 0) return false;
+    std::lock_guard<std::mutex> lock(PthreadAttrStateMutex());
+    const auto found = PthreadAttrStateTable().find(attrHandle);
+    if (found == PthreadAttrStateTable().end()) return false;
+    outState = found->second;
+    return true;
+}
+
+inline uint64_t AllocatePthreadAttrHandle() {
+    constexpr uint64_t kSyntheticPthreadAttrHandleBase = 0x0000600400000000ULL;
+    static std::atomic<uint64_t> nextId{0};
+    const uint64_t id = nextId.fetch_add(1, std::memory_order_relaxed) + 1;
+    return kSyntheticPthreadAttrHandleBase + (id << 4);
+}
+
+inline bool TryInferNativeGuestStack(uint64_t stackPointer, uint64_t& outStackAddress) {
+    constexpr uint64_t kNativeGuestStackSize = 0x200000ULL;
+    constexpr uint64_t kNativeGuestStackStride = 0x1000000ULL;
+#ifdef _WIN32
+    constexpr uint64_t kHighestStack = 0x00007FFFF0000000ULL;
+#else
+    constexpr uint64_t kHighestStack = 0x00006FFFF0000000ULL;
+#endif
+    const uint64_t candidate = stackPointer & ~(kNativeGuestStackStride - 1);
+    if (stackPointer - candidate >= kNativeGuestStackSize) return false;
+    const uint64_t lowestStack = kHighestStack - 63 * kNativeGuestStackStride;
+    if (candidate < lowestStack || candidate > kHighestStack) return false;
+    outStackAddress = candidate;
+    return true;
+}
+
+inline int PthreadAttrGet(CpuContext& ctx) {
+    const uint64_t thread = ctx[CpuRegister::Rdi];
+    const uint64_t outAttrAddress = ctx[CpuRegister::Rsi];
+    if (thread == 0 || outAttrAddress == 0) {
+        return ctx.SetReturn(OrbisGen2Result::ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+    }
+
+    PthreadAttrState state;
+    uint64_t stackAddress = 0;
+    uint64_t stackSize = 0;
+    auto scheduler = GuestThreadExecution::GetScheduler();
+    if (scheduler &&
+        scheduler->TryGetGuestThreadStackBounds(thread, stackAddress, stackSize) &&
+        stackAddress != 0 && stackSize != 0 &&
+        stackAddress <= std::numeric_limits<uint64_t>::max() - stackSize) {
+        state.stackAddress = stackAddress;
+        state.stackSize = stackSize;
+    } else if (thread == GuestThreadExecution::CurrentGuestThreadHandle() &&
+               TryInferNativeGuestStack(ctx[CpuRegister::Rsp], stackAddress)) {
+        state.stackAddress = stackAddress;
+        state.stackSize = 0x200000;
+    }
+
+    const uint64_t attrHandle = AllocatePthreadAttrHandle();
+    if (!Detail::Write(ctx, outAttrAddress, &attrHandle, sizeof(attrHandle))) {
+        return ctx.SetReturn(OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    }
+    {
+        std::lock_guard<std::mutex> lock(PthreadAttrStateMutex());
+        PthreadAttrStateTable()[outAttrAddress] = state;
+        PthreadAttrStateTable()[attrHandle] = state;
     }
     ctx.SetReg(CpuRegister::Rax, 0);
     return 0;
@@ -3851,6 +3942,7 @@ inline void Register(ModuleManager& manager) {
     manager.RegisterExport({"5txKfcMUAok", "pthread_mutexattr_setprotocol", "libKernel", gen, PthreadMutexattrSetprotocol});
     manager.RegisterExport({"nsYoNRywwNg", "scePthreadAttrInit", "libKernel", gen, PthreadAttrInit});
     manager.RegisterExport({"62KCwEMmzcM", "scePthreadAttrDestroy", "libKernel", gen, PthreadAttrDestroy});
+    manager.RegisterExport({"x1X76arYMxU", "scePthreadAttrGet", "libKernel", gen, PthreadAttrGet});
     manager.RegisterExport({"UTXzJbWhhTE", "scePthreadAttrSetstacksize", "libKernel", gen, PthreadAttrSetValue});
     manager.RegisterExport({"eXbUSpEaTsA", "scePthreadAttrSetinheritsched", "libKernel", gen, PthreadAttrSetValue});
     manager.RegisterExport({"4+h9EzwKF4I", "scePthreadAttrSetschedpolicy", "libKernel", gen, PthreadAttrSetValue});
