@@ -623,6 +623,40 @@ bool ExecuteBextr(ExecutionState* state, const DecodedInstruction* ins) {
     return true;
 }
 
+/// BMI2 BZHI. The low byte of the VEX.vvvv index operand supplies the number
+/// of low source bits to keep. CF is set when the index is at least the
+/// operand size (the source is copied unchanged); ZF and SF describe the
+/// result, and OF is cleared. AF/PF are undefined and preserved.
+bool ExecuteBzhi(ExecutionState* state, const DecodedInstruction* ins) {
+    const auto& dst = ins->operands[0];
+    const auto& src = ins->operands[1];
+    const unsigned bits = dst.width;
+    const uint64_t mask = WidthMask(bits);
+    uint64_t value = 0;
+    if (src.kind == OperandKind::Memory) {
+        const uint64_t address = CalculateEffectiveAddress(state, ins, src, true);
+        if (!LoadGuestValue(state, address, bits)) return false;
+        value = state->scratch & mask;
+    } else {
+        value = state->gpr[src.reg] & mask;
+    }
+    const unsigned index = static_cast<unsigned>(
+        state->gpr[ins->operands[2].reg] & 0xFF);
+    uint64_t result = value;
+    bool carry = true;
+    if (index < bits) {
+        result = value & (index == 0 ? uint64_t{0} : ((uint64_t{1} << index) - 1));
+        carry = false;
+    }
+    state->flags &= ~(kFlagCF | kFlagZF | kFlagSF | kFlagOF);
+    if (carry) state->flags |= kFlagCF;
+    if (result == 0) state->flags |= kFlagZF;
+    if (result & (1ULL << (bits - 1))) state->flags |= kFlagSF;
+    state->gpr[dst.reg] = bits == 32 ? (result & 0xFFFFFFFFULL) : result;
+    state->rip = ins->nextAddress;
+    return true;
+}
+
 /// BMI1 BLSI/BLSMSK/BLSR. CF reports whether the source was zero; ZF and SF
 /// describe the result, and OF is cleared. AF/PF are undefined and preserved.
 bool ExecuteBls(ExecutionState* state, const DecodedInstruction* ins) {
@@ -3033,6 +3067,9 @@ bool EmitOne(Assembler& a, const DecodedInstruction& ins, std::string& error) {
         return true;
     case GuestOpcode::Bextr:
         EmitCheckedHelper(a, &ExecuteBextr, ins);
+        return true;
+    case GuestOpcode::Bzhi:
+        EmitCheckedHelper(a, &ExecuteBzhi, ins);
         return true;
     case GuestOpcode::Bls:
         EmitCheckedHelper(a, &ExecuteBls, ins);

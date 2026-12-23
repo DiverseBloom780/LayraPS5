@@ -4116,6 +4116,89 @@ void TestBls() {
     }
 }
 
+void TestBzhi() {
+    {
+        Fixture f;
+        f.WriteCode({0xC4,0xE2,0xE8,0xF5,0xC1,0xC3}); // bzhi rax,rcx,rdx; ret
+        f.context.SetReg(CpuRegister::Rcx, 0xFFFFFFFFFFFFFFFFULL);
+        f.context.SetReg(CpuRegister::Rdx, 0);
+        f.context.rflags |= kFlagOF | kFlagPF | kFlagAF;
+        f.Run();
+        Require(f.context.GetReg(CpuRegister::Rax) == 0 &&
+                (f.context.rflags & (kFlagCF | kFlagZF | kFlagSF | kFlagOF)) == kFlagZF,
+                "BZHI with index 0 did not produce zero and ZF without CF/SF/OF");
+    }
+    {
+        Fixture f;
+        f.WriteCode({0xC4,0xE2,0x68,0xF5,0xC1,0xC3}); // bzhi eax,ecx,edx; ret
+        f.context.SetReg(CpuRegister::Rcx, 0xFFFFFFFFULL);
+        f.context.SetReg(CpuRegister::Rdx, 32);
+        f.context.rflags |= kFlagOF;
+        f.Run();
+        Require(f.context.GetReg(CpuRegister::Rax) == 0xFFFFFFFFULL &&
+                (f.context.rflags & (kFlagCF | kFlagZF | kFlagSF | kFlagOF)) ==
+                    (kFlagCF | kFlagSF),
+                "32-bit BZHI with index equal to operand size did not copy the source and set CF/SF");
+    }
+    {
+        Fixture f;
+        f.WriteCode({0xC4,0xE2,0xE8,0xF5,0xC1,0xC3}); // bzhi rax,rcx,rdx; ret
+        f.context.SetReg(CpuRegister::Rcx, 0x123456789ABCDEF0ULL);
+        f.context.SetReg(CpuRegister::Rdx, 0x120000000000000CULL);
+        f.context.rflags |= kFlagOF;
+        f.Run();
+        Require(f.context.GetReg(CpuRegister::Rax) == 0xEF0 &&
+                (f.context.rflags & (kFlagCF | kFlagZF | kFlagSF | kFlagOF)) == 0,
+                "64-bit BZHI did not use the low index byte or keep the requested mask");
+    }
+    {
+        Fixture f;
+        f.WriteCode({0xC4,0xE2,0xE8,0xF5,0x07,0xC3}); // bzhi rax,qword [rdi],rdx; ret
+        f.context.TryWriteUInt64(kData, 0xFEDCBA9876543210ULL);
+        f.context.SetReg(CpuRegister::Rdi, kData);
+        f.context.SetReg(CpuRegister::Rdx, 64);
+        f.context.rflags |= kFlagOF;
+        f.Run();
+        Require(f.context.GetReg(CpuRegister::Rax) == 0xFEDCBA9876543210ULL &&
+                (f.context.rflags & (kFlagCF | kFlagZF | kFlagSF | kFlagOF)) ==
+                    (kFlagCF | kFlagSF),
+                "64-bit memory-source BZHI with index equal to operand size was incorrect");
+    }
+    {
+        Fixture f;
+        f.WriteCode({0xC4,0xE2,0x68,0xF5,0x07,0xC3}); // bzhi eax,dword [rdi],edx; ret
+        f.context.TryWriteUInt32(kData, 0x80000010U);
+        f.context.SetReg(CpuRegister::Rdi, kData);
+        f.context.SetReg(CpuRegister::Rdx, 0x100); // low byte 0
+        f.Run();
+        Require(f.context.GetReg(CpuRegister::Rax) == 0 &&
+                (f.context.rflags & (kFlagCF | kFlagZF | kFlagSF | kFlagOF)) == kFlagZF,
+                "32-bit memory-source BZHI did not mask the index to its low byte");
+    }
+    {
+        Fixture f;
+        f.WriteCode({0xC4,0xE2,0xE8,0xF5,0xC1,0xC3}); // bzhi rax,rcx,rdx; ret
+        f.context.SetReg(CpuRegister::Rcx, 0x8000000000000000ULL);
+        f.context.SetReg(CpuRegister::Rdx, 63);
+        f.Run();
+        Require(f.context.GetReg(CpuRegister::Rax) == 0 &&
+                (f.context.rflags & (kFlagCF | kFlagZF | kFlagSF | kFlagOF)) == kFlagZF,
+                "BZHI did not clear the sign bit when the mask excludes bit 63");
+    }
+    {
+        Fixture f;
+        f.WriteCode({0xC4,0xE2,0xE8,0xF5,0xC1,0xC3}); // bzhi rax,rcx,rdx; ret
+        f.context.SetReg(CpuRegister::Rcx, 0x8000000000000000ULL);
+        f.context.SetReg(CpuRegister::Rdx, 64);
+        f.context.rflags |= kFlagOF;
+        f.Run();
+        Require(f.context.GetReg(CpuRegister::Rax) == 0x8000000000000000ULL &&
+                (f.context.rflags & (kFlagCF | kFlagZF | kFlagSF | kFlagOF)) ==
+                    (kFlagCF | kFlagSF),
+                "64-bit BZHI with index equal to operand size did not preserve the source and set CF/SF");
+    }
+}
+
 void TestHighByteRegisters() {
     {
         Fixture f;
@@ -5201,6 +5284,7 @@ int main(int argc, char** argv) {
         else if (test == "cmov") TestCmov();
         else if (test == "setcc") TestSetcc();
         else if (test == "bls") TestBls();
+        else if (test == "bzhi") TestBzhi();
         else if (test == "high_byte") TestHighByteRegisters();
         else if (test == "muldiv") TestMulDiv();
         else if (test == "cpuid") TestCpuid();

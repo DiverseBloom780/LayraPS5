@@ -6,6 +6,7 @@
 #include "hle/hle_dispatch.h"
 #include "hle/hle_data_symbols.h"
 #include "core/memory/virtual_memory.h"
+#include "core/loader/guest_tls.h"
 #include "libs/kernel/kernel_exports.h"
 #include "libs/kernel/runtime_compat_exports.h"
 #include "libs/libc_internal/libc_internal_exports.h"
@@ -364,6 +365,128 @@ void TestPthreadAttrGet() {
         "native stack fallback did not fill the expected stack bounds");
     HLE::GuestThreadExecution::SetCurrentGuestThreadHandle(previousCurrent);
     HLE::GuestThreadExecution::SetScheduler(previousScheduler);
+}
+
+void TestTlsGetAddr() {
+    auto memory = std::make_shared<Core::Memory::NativeVirtualMemory>();
+    Core::Loader::GuestTlsManager tls;
+    const std::vector<uint8_t> templateData{
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
+    tls.RegisterModule(1, templateData, 16, 16, 0);
+    auto threadA = tls.CreateThreadContext(memory);
+    auto threadB = tls.CreateThreadContext(memory);
+
+    HLE::ModuleManager manager;
+    Libs::Kernel::RuntimeCompat::Register(manager);
+    HLE::ExportedFunction function;
+    Require(manager.TryGetExport("vNe1w4diLCs", HLE::Generation::Gen5, function),
+        "__tls_get_addr NID was not registered");
+    Require(function.name == "__tls_get_addr" && function.libraryName == "libKernel",
+        "__tls_get_addr export identity was wrong");
+
+    constexpr uint64_t scratch = 0x24000000;
+    memory->Map(scratch, 0x2000, 0, nullptr, 0,
+        Core::Loader::ProgramHeaderFlags::Read | Core::Loader::ProgramHeaderFlags::Write);
+    HLE::CpuContext contextA(*memory, HLE::Generation::Gen5);
+    HLE::CpuContext contextB(*memory, HLE::Generation::Gen5);
+    contextA.fsBase = threadA->ThreadPointer();
+    contextB.fsBase = threadB->ThreadPointer();
+    contextA.tlsAddressResolver = [threadA](uint32_t id, uint64_t offset) {
+        return threadA->ResolveAddress(id, offset);
+    };
+    contextB.tlsAddressResolver = [threadB](uint32_t id, uint64_t offset) {
+        return threadB->ResolveAddress(id, offset);
+    };
+
+    const auto resolve = [&](HLE::CpuContext& context, uint64_t moduleId,
+                             uint64_t offset, bool& successful) {
+        const uint64_t descriptor[2]{moduleId, offset};
+        Require(memory->TryWrite(scratch, reinterpret_cast<const uint8_t*>(descriptor),
+                                 sizeof(descriptor)), "TLS descriptor was not writable");
+        context.SetReg(HLE::CpuRegister::Rdi, scratch);
+        const auto result = HLE::InvokeHleHandler(function, context);
+        Require(!result.threw, "__tls_get_addr threw: " + result.error);
+        successful = result.guestRax != 0;
+        return result.guestRax;
+    };
+
+    bool ok = false;
+    const uint64_t baseA = resolve(contextA, 1, 0, ok);
+    Require(ok, "__tls_get_addr did not resolve the startup TLS module for thread A");
+    const uint64_t baseB = resolve(contextB, 1, 0, ok);
+    Require(ok && baseB != baseA && (baseA > baseB ? baseA - baseB : baseB - baseA) >= 16,
+        "threads did not receive distinct TLS blocks");
+
+    std::array<uint8_t, 16> dataA{}, dataB{};
+    Require(memory->TryRead(baseA, dataA.data(), dataA.size()) &&
+            memory->TryRead(baseB, dataB.data(), dataB.size()),
+        "TLS blocks were not readable");
+    for (size_t i = 0; i < templateData.size(); ++i) {
+        Require(dataA[i] == templateData[i] && dataB[i] == templateData[i],
+            "PT_TLS template data was not copied into both thread blocks");
+    }
+    for (size_t i = templateData.size(); i < dataA.size(); ++i) {
+        Require(dataA[i] == 0 && dataB[i] == 0,
+            "TLS zero-filled tail was not cleared in both thread blocks");
+    }
+
+    const uint64_t offsetA = resolve(contextA, 1, 4, ok);
+    Require(ok && offsetA == baseA + 4, "__tls_get_addr did not apply the module offset");
+    const uint64_t offsetB = resolve(contextB, 1, 4, ok);
+    Require(ok && offsetB == baseB + 4, "__tls_get_addr did not apply thread B's offset");
+    const uint8_t markerA = 0xAA;
+    const uint8_t markerB = 0x55;
+    Require(memory->TryWrite(offsetA, &markerA, 1) && memory->TryWrite(offsetB, &markerB, 1),
+        "resolved TLS addresses were not writable");
+    Require(memory->TryRead(baseA, dataA.data(), dataA.size()) &&
+            memory->TryRead(baseB, dataB.data(), dataB.size()),
+        "TLS blocks were not readable after writes");
+    Require(dataA[4] == markerA && dataB[4] == markerB && dataA[5] == 0x66 && dataB[5] == 0x66,
+        "TLS writes were not isolated per thread");
+
+    const auto invalidArgument = static_cast<uint64_t>(
+        static_cast<int32_t>(HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_INVALID_ARGUMENT));
+    const auto memoryFault = static_cast<uint64_t>(
+        static_cast<int32_t>(HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT));
+    contextA.SetReg(HLE::CpuRegister::Rdi, 0);
+    Require(HLE::InvokeHleHandler(function, contextA).guestRax == invalidArgument,
+        "null TLS descriptor did not return INVALID_ARGUMENT");
+    contextA.SetReg(HLE::CpuRegister::Rdi, scratch + 0x1FFC);
+    Require(HLE::InvokeHleHandler(function, contextA).guestRax == memoryFault,
+        "unreadable TLS descriptor did not return MEMORY_FAULT");
+    Require(resolve(contextA, 0, 0, ok) == 0 && !ok,
+        "reserved TLS module id zero returned a fake pointer");
+    Require(resolve(contextA, 99, 0, ok) == 0 && !ok,
+        "unknown TLS module id returned a fake pointer");
+    Require(resolve(contextA, 1, 16, ok) == 0 && !ok,
+        "out-of-range TLS offset returned a fake pointer");
+
+    // A module registered after the threads exist is materialized from its
+    // PT_TLS image on first use in each thread context.
+    const std::vector<uint8_t> lateTemplate{0xDE, 0xAD, 0xBE, 0xEF};
+    tls.RegisterModule(2, lateTemplate, 16, 16, 0);
+    const uint64_t lateA = resolve(contextA, 2, 0, ok);
+    Require(ok, "late TLS module was not materialized for thread A");
+    const uint64_t lateB = resolve(contextB, 2, 0, ok);
+    Require(ok && lateA != lateB && lateA != baseA && lateB != baseB,
+        "late TLS module did not allocate distinct per-thread blocks");
+    std::array<uint8_t, 4> lateBytesA{}, lateBytesB{};
+    Require(memory->TryRead(lateA, lateBytesA.data(), lateBytesA.size()) &&
+            memory->TryRead(lateB, lateBytesB.data(), lateBytesB.size()),
+        "late TLS blocks were not readable");
+    for (size_t i = 0; i < lateTemplate.size(); ++i) {
+        Require(lateBytesA[i] == lateTemplate[i] && lateBytesB[i] == lateTemplate[i],
+            "late TLS module did not copy its PT_TLS template data");
+    }
+    const uint8_t lateMarkerA = 0x01;
+    const uint8_t lateMarkerB = 0x02;
+    Require(memory->TryWrite(lateA + 1, &lateMarkerA, 1) &&
+            memory->TryWrite(lateB + 1, &lateMarkerB, 1) &&
+            memory->TryRead(lateA, lateBytesA.data(), lateBytesA.size()) &&
+            memory->TryRead(lateB, lateBytesB.data(), lateBytesB.size()),
+        "late TLS blocks were not writable");
+    Require(lateBytesA[1] == lateMarkerA && lateBytesB[1] == lateMarkerB,
+        "late TLS writes were not isolated per thread");
 }
 
 void TestHleDataSymbols() {
@@ -2053,6 +2176,7 @@ int main(int argc, char** argv) {
         if (selected == "all" || selected == "abi") TestAbiAndGuestMemory();
         if (selected == "all" || selected == "exports") TestRegisteredExports();
         if (selected == "all" || selected == "exports") TestPthreadAttrGet();
+        if (selected == "all" || selected == "exports" || selected == "tls") TestTlsGetAddr();
         if (selected == "all" || selected == "videoout") TestVideoOutRegistry();
         #ifdef _WIN32
         if (selected == "all" || selected == "e2e") TestSyntheticGuestImport();
@@ -2063,7 +2187,7 @@ int main(int argc, char** argv) {
         #endif
         if (selected != "all" && selected != "registry" && selected != "data-symbols" &&
             selected != "libc-internal" && selected != "abi" && selected != "exports"
-            && selected != "videoout"
+            && selected != "tls" && selected != "videoout"
             #ifdef _WIN32
             && selected != "e2e"
             && selected != "cancellation"

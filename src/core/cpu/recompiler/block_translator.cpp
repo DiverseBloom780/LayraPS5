@@ -132,6 +132,16 @@ bool IsSupportedForm(const DecodedInstruction& ins, std::string& why) {
         why = "BEXTR takes a 32/64-bit GPR destination, a register/memory source, and a GPR control";
         return false;
     }
+    case GuestOpcode::Bzhi: {
+        if (ins.vex && ins.operandCount == 3 && IsRegister(ins.operands[0]) &&
+            (ins.operands[0].width == 32 || ins.operands[0].width == 64) &&
+            IsReadable(ins.operands[1]) &&
+            ins.operands[1].width == ins.operands[0].width &&
+            IsRegister(ins.operands[2]) &&
+            ins.operands[2].width == ins.operands[0].width) return true;
+        why = "BZHI takes a VEX-encoded 32/64-bit GPR destination, a register/memory source, and a GPR index";
+        return false;
+    }
     case GuestOpcode::Bls:
         if (ins.operandCount == 2 && IsRegister(ins.operands[0]) &&
             (ins.operands[0].width == 32 || ins.operands[0].width == 64) &&

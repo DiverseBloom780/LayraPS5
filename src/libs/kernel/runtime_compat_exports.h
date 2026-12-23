@@ -30,6 +30,7 @@
 #include "../../hle/cpu_context.h"
 #include "../../hle/guest_thread_execution.h"
 #include "../../hle/hle_data_symbols.h"
+#include "../../hle/generic_tls_resolver.h"
 #include "../../hle/hle_diagnostics.h"
 #include "../../hle/module_manager.h"
 #include "../../hle/orbis_result.h"
@@ -3873,6 +3874,7 @@ inline void Register(ModuleManager& manager) {
     manager.RegisterExport({"lLMT9vJAck0", "clock_gettime", "libKernel", gen, ClockGettime});
     manager.RegisterExport({"VPbJwTCgME0", "srand", "libc", gen, Srand});
     manager.RegisterExport({"9BcDykPmo1I", "__error", "libKernel", gen, ErrorAddress});
+    manager.RegisterExport({"vNe1w4diLCs", "__tls_get_addr", "libKernel", gen, HLE::TlsGetAddr});
     manager.RegisterExport({"DGMG3JshrZU", "sceKernelSetVirtualRangeName", "libKernel", gen,
         SetVirtualRangeName});
     manager.RegisterExport({"FM5NPnLqBc8", "wcscpy", "libc", gen, Wcscpy});

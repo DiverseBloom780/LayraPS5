@@ -128,7 +128,7 @@ std::shared_ptr<LayraRuntime> LayraRuntime::CreateDefault(RuntimeOptions options
     } else if (options.enableTestGraphicsExports) {
         LOG_WARNING("RUNTIME", "Graphics test exports requested without graphics enabled.");
     }
-    mm->RegisterExport(HLE::MakeGenericTlsResolverExport());
+    mm->RegisterExport(HLE::MakeTlsGetAddrExport());
     HLE::HleDiagnostics::WriteInfo(HLE::HleDiagnostic::Registration,
         "Registered " + std::to_string(mm->Count()) + " HLE exports before registry freeze.");
     for (const auto& issue : mm->RegistrationIssues()) {

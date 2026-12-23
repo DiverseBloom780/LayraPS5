@@ -36,6 +36,7 @@ enum class GuestOpcode : uint8_t {
     Sar,
     Shiftx,
     Bextr,
+    Bzhi,
     Bls,
     Rotate,
     Jmp,

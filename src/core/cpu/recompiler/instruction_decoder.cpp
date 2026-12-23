@@ -191,6 +191,7 @@ bool MapOpcode(ZydisMnemonic mnemonic, GuestOpcode& opcode, Condition& condition
     case ZYDIS_MNEMONIC_SHRX: opcode = GuestOpcode::Shiftx; return true;
     case ZYDIS_MNEMONIC_SARX: opcode = GuestOpcode::Shiftx; return true;
     case ZYDIS_MNEMONIC_BEXTR: opcode = GuestOpcode::Bextr; return true;
+    case ZYDIS_MNEMONIC_BZHI: opcode = GuestOpcode::Bzhi; return true;
     case ZYDIS_MNEMONIC_BLSI: opcode = GuestOpcode::Bls; return true;
     case ZYDIS_MNEMONIC_BLSMSK: opcode = GuestOpcode::Bls; return true;
     case ZYDIS_MNEMONIC_BLSR: opcode = GuestOpcode::Bls; return true;
