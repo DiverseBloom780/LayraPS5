@@ -721,6 +721,8 @@ if(BUILD_TESTING)
         src/core/loader/guest_tls.cpp
         src/core/loader/module_registry.cpp
         src/libs/kernel/kernel_exports.cpp
+        src/libs/kernel/kernel_file_exports.cpp
+        src/libs/kernel/guest_filesystem.cpp
         src/libs/libc_internal/libc_internal_exports.cpp
         src/hle/guest_thread_execution.cpp
     src/hle/guest_exception_handlers.cpp

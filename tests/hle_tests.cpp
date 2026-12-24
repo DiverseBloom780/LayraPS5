@@ -9,6 +9,8 @@
 #include "core/loader/guest_tls.h"
 #include "core/loader/module_registry.h"
 #include "libs/kernel/kernel_exports.h"
+#include "libs/kernel/kernel_file_exports.h"
+#include "libs/kernel/guest_filesystem.h"
 #include "libs/kernel/runtime_compat_exports.h"
 #include "libs/libc_internal/libc_internal_exports.h"
 #include "libs/stubs/game_service_stubs.h"
@@ -23,6 +25,8 @@
 #include <cerrno>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
 #include <atomic>
@@ -668,6 +672,376 @@ public:
         return true;
     }
 };
+
+void TestInitClusterHandlers() {
+    auto memory = std::make_shared<Core::Memory::NativeVirtualMemory>();
+    HLE::ModuleManager manager;
+    Libs::Kernel::KernelExports::RegisterExports(manager);
+    Libs::Kernel::RuntimeCompat::Register(manager);
+    Libs::LibcInternal::LibcInternalExports::RegisterExports(manager);
+    Libs::Stubs::GameServiceStubs::RegisterExports(manager);
+    Libs::Kernel::KernelExports::RegisterSysmoduleExportStubs(manager);
+    HLE::CpuContext context(*memory, HLE::Generation::Gen5);
+    constexpr uint64_t scratch = 0x21000000;
+    const auto flags = Core::Loader::ProgramHeaderFlags::Read |
+        Core::Loader::ProgramHeaderFlags::Write;
+    memory->Map(scratch, 0x4000, 0, nullptr, 0, flags);
+    const auto invoke = [&](const char* nid) {
+        HLE::ExportedFunction function;
+        Require(manager.TryGetExport(nid, HLE::Generation::Gen5, function),
+            std::string("missing export ") + nid);
+        const auto result = HLE::InvokeHleHandler(function, context);
+        Require(!result.threw, std::string("export threw: ") + nid);
+        return result.guestRax;
+    };
+    const auto errorValue = [](int32_t code) {
+        return static_cast<uint64_t>(static_cast<int64_t>(code));
+    };
+    const auto writeU64 = [&](uint64_t address, uint64_t value) {
+        Require(memory->TryWrite(address, reinterpret_cast<const uint8_t*>(&value), sizeof(value)),
+            "guest u64 write failed");
+    };
+    const auto readU64 = [&](uint64_t address) {
+        uint64_t value = 0;
+        Require(memory->TryRead(address, reinterpret_cast<uint8_t*>(&value), sizeof(value)),
+            "guest u64 read failed");
+        return value;
+    };
+    const auto writeI32 = [&](uint64_t address, int32_t value) {
+        Require(memory->TryWrite(address, reinterpret_cast<const uint8_t*>(&value), sizeof(value)),
+            "guest i32 write failed");
+    };
+    const auto readU32 = [&](uint64_t address) {
+        uint32_t value = 0;
+        Require(memory->TryRead(address, reinterpret_cast<uint8_t*>(&value), sizeof(value)),
+            "guest u32 read failed");
+        return value;
+    };
+    const int32_t invalidArgument =
+        static_cast<int32_t>(HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+    const int32_t memoryFault =
+        static_cast<int32_t>(HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    const int32_t notFound =
+        static_cast<int32_t>(HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_FOUND);
+
+    // sceSysmoduleLoadModule: the 11 observed module IDs succeed, unknown IDs
+    // still fail with NOT_FOUND, and known module exports exist as success stubs.
+    for (uint64_t moduleId : {uint64_t{0x83}, uint64_t{0x9d}, uint64_t{0xa0},
+                              uint64_t{0xa4}, uint64_t{0xa8}, uint64_t{0xab},
+                              uint64_t{0xb4}, uint64_t{0xba}, uint64_t{0x105},
+                              uint64_t{0x10d}, uint64_t{0x113}}) {
+        context.SetReg(HLE::CpuRegister::Rdi, moduleId);
+        Require(invoke("g8cM39EUZ6o") == 0,
+            "sceSysmoduleLoadModule rejected a known module ID");
+    }
+    context.SetReg(HLE::CpuRegister::Rdi, 0x1234);
+    Require(invoke("g8cM39EUZ6o") == errorValue(notFound),
+        "sceSysmoduleLoadModule did not return NOT_FOUND for an unknown module ID");
+    HLE::ExportedFunction stub;
+    Require(manager.TryGetExport("ts6GlZOKRrE", HLE::Generation::Gen5, stub) &&
+            manager.TryGetExport("6bwFkosYRQg", HLE::Generation::Gen5, stub) &&
+            manager.TryGetExport("kFhuwHrIUqs", HLE::Generation::Gen5, stub),
+        "known sysmodule export stubs were not registered");
+    Require(invoke("ts6GlZOKRrE") == 0, "known sysmodule export stub did not return 0");
+
+    // SaveDataInitialize3 / UserServiceInitialize / NpGameIntentInitialize:
+    // references accept null or non-null parameters and return 0.
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    Require(invoke("TywrFKCoLGY") == 0, "SaveDataInitialize3(null) failed");
+    context.SetReg(HLE::CpuRegister::Rdi, scratch + 0x100);
+    Require(invoke("TywrFKCoLGY") == 0, "SaveDataInitialize3(non-null) failed");
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    Require(invoke("j3YMu1MVNNo") == 0, "UserServiceInitialize(null) failed");
+    context.SetReg(HLE::CpuRegister::Rdi, scratch + 0x100);
+    Require(invoke("j3YMu1MVNNo") == 0, "UserServiceInitialize(non-null) failed");
+    writeU64(scratch + 0x100, 0x28);
+    context.SetReg(HLE::CpuRegister::Rdi, scratch + 0x100);
+    Require(invoke("m87BHxt-H60") == 0, "NpGameIntentInitialize(init_param) failed");
+
+    // CommonDialogInitialize: no arguments and idempotent.
+    Require(invoke("uoUpLGNkygk") == 0 && invoke("uoUpLGNkygk") == 0,
+        "CommonDialogInitialize was not idempotent");
+
+    // NetCtlRegisterCallback: stores the callback, writes id 0/1, never invokes.
+    const uint64_t callbackIdAddress = scratch + 0x140;
+    context.SetReg(HLE::CpuRegister::Rdi, 0x802970970);
+    context.SetReg(HLE::CpuRegister::Rsi, 0x1111);
+    context.SetReg(HLE::CpuRegister::Rdx, callbackIdAddress);
+    Require(invoke("UJ+Z7Q+4ck0") == 0 && readU32(callbackIdAddress) == 0,
+        "NetCtlRegisterCallback first registration failed");
+    context.SetReg(HLE::CpuRegister::Rdi, 0x802970978);
+    context.SetReg(HLE::CpuRegister::Rsi, 0x2222);
+    context.SetReg(HLE::CpuRegister::Rdx, callbackIdAddress + 4);
+    Require(invoke("UJ+Z7Q+4ck0") == 0 && readU32(callbackIdAddress + 4) == 1,
+        "NetCtlRegisterCallback second registration did not get the next id");
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    context.SetReg(HLE::CpuRegister::Rsi, 0);
+    context.SetReg(HLE::CpuRegister::Rdx, callbackIdAddress + 8);
+    Require(invoke("UJ+Z7Q+4ck0") == errorValue(static_cast<int32_t>(0x80412107u)),
+        "NetCtlRegisterCallback accepted a null function");
+    context.SetReg(HLE::CpuRegister::Rdi, 0x802970970);
+    context.SetReg(HLE::CpuRegister::Rdx, 0);
+    Require(invoke("UJ+Z7Q+4ck0") == errorValue(static_cast<int32_t>(0x80412107u)),
+        "NetCtlRegisterCallback accepted a null callback id pointer");
+    context.SetReg(HLE::CpuRegister::Rdx, 0x600000000000ULL);
+    Require(invoke("UJ+Z7Q+4ck0") == errorValue(memoryFault),
+        "NetCtlRegisterCallback accepted an unwritable callback id pointer");
+
+    // NpEntitlementAccessGetSkuFlag: writes full SKU flag 3, rejects null/bad out.
+    const uint64_t skuFlagAddress = scratch + 0x150;
+    writeI32(skuFlagAddress, -1);
+    context.SetReg(HLE::CpuRegister::Rdi, skuFlagAddress);
+    Require(invoke("lPDO62PpJIA") == 0 && readU32(skuFlagAddress) == 3,
+        "NpEntitlementAccessGetSkuFlag did not write the full SKU flag");
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    Require(invoke("lPDO62PpJIA") == errorValue(static_cast<int32_t>(0x817D0002u)),
+        "NpEntitlementAccessGetSkuFlag accepted a null pointer");
+    context.SetReg(HLE::CpuRegister::Rdi, 0x600000000000ULL);
+    Require(invoke("lPDO62PpJIA") == errorValue(memoryFault),
+        "NpEntitlementAccessGetSkuFlag accepted an unwritable pointer");
+
+    // NpCreateAsyncRequest: validates param size >= 24 and returns positive ids.
+    const uint64_t asyncParam = scratch + 0x200;
+    writeU64(asyncParam, 24);
+    writeU64(asyncParam + 8, 0x7F);
+    writeI32(static_cast<uint64_t>(asyncParam + 16), 700);
+    context.SetReg(HLE::CpuRegister::Rdi, asyncParam);
+    const uint64_t firstRequestId = invoke("eiqMCt9UshI");
+    Require(static_cast<int32_t>(firstRequestId) > 0,
+        "NpCreateAsyncRequest did not return a positive request id");
+    context.SetReg(HLE::CpuRegister::Rdi, asyncParam);
+    const uint64_t secondRequestId = invoke("eiqMCt9UshI");
+    Require(static_cast<int32_t>(secondRequestId) > static_cast<int32_t>(firstRequestId),
+        "NpCreateAsyncRequest request ids did not advance");
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    Require(invoke("eiqMCt9UshI") == errorValue(static_cast<int32_t>(0x80550003u)),
+        "NpCreateAsyncRequest accepted a null parameter");
+    writeU64(asyncParam, 8);
+    context.SetReg(HLE::CpuRegister::Rdi, asyncParam);
+    Require(invoke("eiqMCt9UshI") == errorValue(static_cast<int32_t>(0x80550011u)),
+        "NpCreateAsyncRequest accepted a short parameter");
+    context.SetReg(HLE::CpuRegister::Rdi, 0x600000000000ULL);
+    Require(invoke("eiqMCt9UshI") == errorValue(memoryFault),
+        "NpCreateAsyncRequest accepted an unreadable parameter");
+
+    // SystemServiceParamGetInt: writes default 0 and reports the asked id.
+    const uint64_t systemParamOut = scratch + 0x160;
+    writeI32(systemParamOut, -1);
+    context.SetReg(HLE::CpuRegister::Rdi, 1);
+    context.SetReg(HLE::CpuRegister::Rsi, systemParamOut);
+    Require(invoke("fZo48un7LK4") == 0 && readU32(systemParamOut) == 0,
+        "SystemServiceParamGetInt did not write the default 0");
+    context.SetReg(HLE::CpuRegister::Rdi, 1);
+    context.SetReg(HLE::CpuRegister::Rsi, 0);
+    Require(invoke("fZo48un7LK4") == errorValue(static_cast<int32_t>(0x80A10003u)),
+        "SystemServiceParamGetInt accepted a null output pointer");
+    context.SetReg(HLE::CpuRegister::Rsi, 0x600000000000ULL);
+    Require(invoke("fZo48un7LK4") == errorValue(memoryFault),
+        "SystemServiceParamGetInt accepted an unwritable output pointer");
+
+    // KernelIsAddressSanitizerEnabled always reports disabled.
+    Require(manager.TryGetExport("jh+8XiK4LeE", HLE::Generation::Gen5, stub),
+        "sceKernelIsAddressSanitizerEnabled was not registered");
+    context.SetReg(HLE::CpuRegister::Rdi, 0x1234);
+    Require(invoke("jh+8XiK4LeE") == 0,
+        "sceKernelIsAddressSanitizerEnabled did not return 0");
+
+    // PthreadAttrGetaffinity: writes a full 64-bit cpuset mask, validates args.
+    const uint64_t attrAddress = scratch + 0x180;
+    const uint64_t maskAddress = scratch + 0x188;
+    writeU64(attrAddress, Libs::Kernel::RuntimeCompat::AllocatePthreadAttrHandle());
+    writeU64(maskAddress, 0);
+    context.SetReg(HLE::CpuRegister::Rdi, attrAddress);
+    context.SetReg(HLE::CpuRegister::Rsi, maskAddress);
+    Require(invoke("8+s5BzZjxSg") == 0 &&
+            readU64(maskAddress) == (std::numeric_limits<uint64_t>::max)(),
+        "PthreadAttrGetaffinity did not write a full 64-bit affinity mask");
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    Require(invoke("8+s5BzZjxSg") == errorValue(invalidArgument),
+        "PthreadAttrGetaffinity accepted a null attr pointer");
+    context.SetReg(HLE::CpuRegister::Rdi, attrAddress);
+    context.SetReg(HLE::CpuRegister::Rsi, 0);
+    Require(invoke("8+s5BzZjxSg") == errorValue(invalidArgument),
+        "PthreadAttrGetaffinity accepted a null mask pointer");
+    writeU64(attrAddress, 0);
+    context.SetReg(HLE::CpuRegister::Rdi, attrAddress);
+    context.SetReg(HLE::CpuRegister::Rsi, maskAddress);
+    Require(invoke("8+s5BzZjxSg") == errorValue(invalidArgument),
+        "PthreadAttrGetaffinity accepted an uninitialized attr");
+    writeU64(attrAddress, Libs::Kernel::RuntimeCompat::AllocatePthreadAttrHandle());
+    context.SetReg(HLE::CpuRegister::Rdi, attrAddress);
+    context.SetReg(HLE::CpuRegister::Rsi, 0x600000000000ULL);
+    Require(invoke("8+s5BzZjxSg") == errorValue(memoryFault),
+        "PthreadAttrGetaffinity accepted an unwritable mask pointer");
+}
+
+void TestPthreadMutexRecursion() {
+    auto memory = std::make_shared<Core::Memory::NativeVirtualMemory>();
+    HLE::ModuleManager manager;
+    Libs::Kernel::KernelExports::RegisterExports(manager);
+    Libs::Kernel::RuntimeCompat::Register(manager);
+    HLE::CpuContext context(*memory, HLE::Generation::Gen5);
+    constexpr uint64_t scratch = 0x22000000;
+    const auto flags = Core::Loader::ProgramHeaderFlags::Read |
+        Core::Loader::ProgramHeaderFlags::Write;
+    memory->Map(scratch, 0x4000, 0, nullptr, 0, flags);
+    const auto invoke = [&](const char* nid) {
+        HLE::ExportedFunction function;
+        Require(manager.TryGetExport(nid, HLE::Generation::Gen5, function),
+            std::string("missing export ") + nid);
+        const auto result = HLE::InvokeHleHandler(function, context);
+        Require(!result.threw, std::string("export threw: ") + nid);
+        return result.guestRax;
+    };
+    const auto errorValue = [](int32_t code) {
+        return static_cast<uint64_t>(static_cast<int64_t>(code));
+    };
+    const uint64_t permissionDenied = errorValue(
+        static_cast<int32_t>(HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_PERMISSION_DENIED));
+    const uint64_t attrAddress = scratch + 0x100;
+    const uint64_t mutexStorage = scratch + 0x110;
+    const uint64_t previousThread = HLE::GuestThreadExecution::CurrentGuestThreadHandle();
+    HLE::GuestThreadExecution::SetCurrentGuestThreadHandle(1);
+
+    context.SetReg(HLE::CpuRegister::Rdi, attrAddress);
+    context.SetReg(HLE::CpuRegister::Rsi, 2); // PTHREAD_MUTEX_RECURSIVE
+    Require(invoke("iMp8QpE+XO4") == 0, "scePthreadMutexattrSettype failed");
+    int32_t type = 0;
+    Require(memory->TryRead(attrAddress, reinterpret_cast<uint8_t*>(&type), sizeof(type)) && type == 2,
+        "mutex attribute type was not stored");
+    context.SetReg(HLE::CpuRegister::Rdi, mutexStorage);
+    context.SetReg(HLE::CpuRegister::Rsi, attrAddress);
+    Require(invoke("cmo1RIYva9o") == 0, "scePthreadMutexInit failed");
+    uint64_t objectHandle = 0;
+    Require(memory->TryRead(mutexStorage, reinterpret_cast<uint8_t*>(&objectHandle), sizeof(objectHandle)) &&
+            objectHandle != 0,
+        "scePthreadMutexInit did not write a handle");
+
+    // Recursive depth 2: both unlocks must succeed and keep ownership until
+    // the depth reaches zero, matching Kyty and SharpEmu.
+    context.SetReg(HLE::CpuRegister::Rdi, mutexStorage);
+    Require(invoke("9UK1vLZQft4") == 0 && invoke("9UK1vLZQft4") == 0,
+        "recursive mutex lock did not nest");
+    context.SetReg(HLE::CpuRegister::Rdi, mutexStorage);
+    Require(invoke("tn3VlD0hG60") == 0 && invoke("tn3VlD0hG60") == 0,
+        "recursive mutex unlock failed at nested depth");
+
+    // Unlock of an unlocked mutex: Layra and Kyty return PERMISSION_DENIED.
+    context.SetReg(HLE::CpuRegister::Rdi, mutexStorage);
+    Require(invoke("tn3VlD0hG60") == permissionDenied,
+        "unlock of an unlocked mutex did not return PERMISSION_DENIED");
+
+    // Non-owner unlock: both Kyty and SharpEmu return PERMISSION_DENIED.
+    context.SetReg(HLE::CpuRegister::Rdi, mutexStorage);
+    Require(invoke("9UK1vLZQft4") == 0, "mutex lock before non-owner unlock failed");
+    HLE::GuestThreadExecution::SetCurrentGuestThreadHandle(2);
+    context.SetReg(HLE::CpuRegister::Rdi, mutexStorage);
+    Require(invoke("tn3VlD0hG60") == permissionDenied,
+        "non-owner unlock did not return PERMISSION_DENIED");
+    HLE::GuestThreadExecution::SetCurrentGuestThreadHandle(1);
+    context.SetReg(HLE::CpuRegister::Rdi, mutexStorage);
+    Require(invoke("tn3VlD0hG60") == 0,
+        "owner unlock failed after a rejected non-owner unlock");
+    HLE::GuestThreadExecution::SetCurrentGuestThreadHandle(previousThread);
+}
+
+void TestKernelFileExports() {
+    namespace fs = std::filesystem;
+    auto root = fs::temp_directory_path() /
+        ("layra_hle_kernel_files_" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::error_code ignored;
+    fs::create_directories(root, ignored);
+    Require(!ignored && fs::is_directory(root),
+        "could not create the kernel file export test root");
+    {
+        std::ofstream asset(root / "data.bin", std::ios::binary);
+        asset << "hello";
+    }
+    auto files = std::make_shared<Libs::Kernel::GuestFileSystem>();
+    std::string mountError;
+    Require(files->ConfigureMounts({{"/app0", root, true}}, mountError),
+        "could not configure guest filesystem mounts: " + mountError);
+    HLE::ModuleManager manager;
+    Libs::Kernel::KernelFileExports::RegisterExports(manager, files);
+    auto memory = std::make_shared<Core::Memory::NativeVirtualMemory>();
+    constexpr uint64_t scratch = 0x23000000;
+    const auto flags = Core::Loader::ProgramHeaderFlags::Read |
+        Core::Loader::ProgramHeaderFlags::Write;
+    memory->Map(scratch, 0x4000, 0, nullptr, 0, flags);
+    HLE::CpuContext context(*memory, HLE::Generation::Gen5);
+    context.fsBase = scratch + 0x3000;
+    const auto invoke = [&](const char* nid) {
+        HLE::ExportedFunction function;
+        Require(manager.TryGetExport(nid, HLE::Generation::Gen5, function),
+            std::string("missing export ") + nid);
+        const auto result = HLE::InvokeHleHandler(function, context);
+        Require(!result.threw, std::string("export threw: ") + nid);
+        return result.guestRax;
+    };
+    const auto readErrno = [&]() {
+        int32_t value = 0;
+        Require(memory->TryRead(context.fsBase + 0x40,
+                reinterpret_cast<uint8_t*>(&value), sizeof(value)),
+            "guest errno slot was not readable");
+        return value;
+    };
+    const char path[] = "/app0/data.bin";
+    Require(memory->TryWrite(scratch + 0x100,
+            reinterpret_cast<const uint8_t*>(path), sizeof(path)),
+        "guest path was not writable");
+    const uint64_t openPath = scratch + 0x100;
+    const uint64_t readBuffer = scratch + 0x200;
+    context.SetReg(HLE::CpuRegister::Rdi, openPath);
+    context.SetReg(HLE::CpuRegister::Rsi, 0); // O_RDONLY
+    context.SetReg(HLE::CpuRegister::Rdx, 0);
+    const uint64_t fd = invoke("6c3rCVE-fTU");
+    Require(fd > 0, "_open did not return a guest descriptor");
+
+    context.SetReg(HLE::CpuRegister::Rdi, fd);
+    context.SetReg(HLE::CpuRegister::Rsi, readBuffer);
+    context.SetReg(HLE::CpuRegister::Rdx, 5);
+    Require(invoke("DRuBt2pvICk") == 5, "_read did not return the byte count");
+    char contents[5]{};
+    Require(memory->TryRead(readBuffer, reinterpret_cast<uint8_t*>(contents), sizeof(contents)) &&
+            std::memcmp(contents, "hello", sizeof(contents)) == 0,
+        "_read returned the wrong file contents");
+
+    // EOF returns 0; a zero-length read with a null buffer succeeds.
+    context.SetReg(HLE::CpuRegister::Rdi, fd);
+    context.SetReg(HLE::CpuRegister::Rsi, readBuffer);
+    context.SetReg(HLE::CpuRegister::Rdx, 5);
+    Require(invoke("DRuBt2pvICk") == 0, "_read at EOF did not return 0");
+
+    // Open a second descriptor to prove a null buffer faults without consuming
+    // data (KernelRead rolls the host position back).
+    context.SetReg(HLE::CpuRegister::Rdi, openPath);
+    context.SetReg(HLE::CpuRegister::Rsi, 0);
+    context.SetReg(HLE::CpuRegister::Rdx, 0);
+    const uint64_t secondFd = invoke("6c3rCVE-fTU");
+    Require(secondFd > 0 && secondFd != fd, "_open did not return a distinct descriptor");
+    context.SetReg(HLE::CpuRegister::Rdi, secondFd);
+    context.SetReg(HLE::CpuRegister::Rsi, 0);
+    context.SetReg(HLE::CpuRegister::Rdx, 5);
+    Require(invoke("DRuBt2pvICk") == static_cast<uint64_t>(-1) && readErrno() == EFAULT,
+        "_read with a null buffer did not report EFAULT");
+    context.SetReg(HLE::CpuRegister::Rdi, secondFd);
+    context.SetReg(HLE::CpuRegister::Rsi, readBuffer);
+    context.SetReg(HLE::CpuRegister::Rdx, 5);
+    Require(invoke("DRuBt2pvICk") == 5,
+        "_read after a faulted write did not preserve the file position");
+
+    context.SetReg(HLE::CpuRegister::Rdi, secondFd);
+    Require(invoke("NNtFaKJbPt0") == 0, "_close failed for the second descriptor");
+    context.SetReg(HLE::CpuRegister::Rdi, fd);
+    Require(invoke("NNtFaKJbPt0") == 0, "_close failed for the first descriptor");
+    context.SetReg(HLE::CpuRegister::Rdi, fd);
+    Require(invoke("NNtFaKJbPt0") == static_cast<uint64_t>(-1) && readErrno() == EBADF,
+        "_close did not reject an already-closed descriptor");
+
+    files->CloseHandles();
+    fs::remove_all(root, ignored);
+}
 
 void TestPthreadAttrGet() {
     auto memory = std::make_shared<Core::Memory::NativeVirtualMemory>();
@@ -2566,6 +2940,9 @@ int main(int argc, char** argv) {
         if (selected == "all" || selected == "libc-internal") TestKernelCompatAdditions();
         if (selected == "all" || selected == "abi") TestAbiAndGuestMemory();
         if (selected == "all" || selected == "exports") TestRegisteredExports();
+        if (selected == "all" || selected == "exports") TestInitClusterHandlers();
+        if (selected == "all" || selected == "exports") TestPthreadMutexRecursion();
+        if (selected == "all" || selected == "exports") TestKernelFileExports();
         if (selected == "all" || selected == "exports") TestPthreadAttrGet();
         if (selected == "all" || selected == "exports" || selected == "time") TestUtcLocaltimeConversion();
         if (selected == "all" || selected == "exports" || selected == "module-info") TestGetModuleInfoFromAddr();

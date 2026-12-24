@@ -130,6 +130,7 @@ std::shared_ptr<LayraRuntime> LayraRuntime::CreateDefault(RuntimeOptions options
         LOG_WARNING("RUNTIME", "Graphics test exports requested without graphics enabled.");
     }
     mm->RegisterExport(HLE::MakeTlsGetAddrExport());
+    Libs::Kernel::KernelExports::RegisterSysmoduleExportStubs(*mm);
     HLE::HleDiagnostics::WriteInfo(HLE::HleDiagnostic::Registration,
         "Registered " + std::to_string(mm->Count()) + " HLE exports before registry freeze.");
     for (const auto& issue : mm->RegistrationIssues()) {

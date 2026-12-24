@@ -49,6 +49,8 @@ bool WaitCancellable(HLE::CpuContext& ctx, std::condition_variable& condition,
 struct HostMutex {
     std::recursive_mutex host;
     std::atomic<uint64_t> owner{0};
+    std::atomic<uint32_t> recursion{0};
+    int32_t type = 0;
 };
 
 struct HostCond {
@@ -208,6 +210,174 @@ std::shared_ptr<HostEventFlag> FindEventFlag(uint64_t handle) {
     auto found = g_eventFlags.find(handle);
     return found == g_eventFlags.end() ? nullptr : found->second;
 }
+
+// The 11 sysmodule IDs observed in PPSA03390 startup, mapped to the libraries
+// from psdevwiki. Unknown IDs stay NOT_FOUND. Exports below come from the
+// pinned KytyPS5 and SharpEmu reference export tables.
+bool IsKnownSysmoduleId(uint64_t moduleId) {
+    switch (moduleId & 0xFFFF) {
+    case 0x83:  // libScePlayGo
+    case 0x9d:  // libSceNpAuth
+    case 0xa0:  // libSceSaveDataDialog
+    case 0xa4:  // libSceMsgDialog
+    case 0xa8:  // libSceNpCommerce
+    case 0xab:  // libSceWebBrowserDialog
+    case 0xb4:  // libSceAppContent
+    case 0xba:  // libSceRandom
+    case 0x105: // libSceNpUniversalDataSystem
+    case 0x10d: // libScePlayerInvitationDialog
+    case 0x113: // libSceNpEntitlementAccess
+        return true;
+    default:
+        return false;
+    }
+}
+
+int SysmoduleSuccessStub(HLE::CpuContext& ctx) {
+    ctx.SetReg(HLE::CpuRegister::Rax, 0);
+    return 0;
+}
+
+struct SysmoduleExportStub {
+    const char* nid;
+    const char* name;
+    const char* library;
+};
+
+constexpr SysmoduleExportStub kSysmoduleExportStubs[] = {
+    // libScePlayGo (module 0x83)
+    {"ts6GlZOKRrE", "scePlayGoInitialize", "libScePlayGo"},
+    {"M1Gma1ocrGE", "scePlayGoOpen", "libScePlayGo"},
+    {"MPe0EeBGM-E", "scePlayGoTerminate", "libScePlayGo"},
+    {"Uco1I0dlDi8", "scePlayGoClose", "libScePlayGo"},
+    {"73fF1MFU8hA", "scePlayGoGetChunkId", "libScePlayGo"},
+    {"8-e7E989rCU", "scePlayGoGetInstallChunkId", "libScePlayGo"},
+    {"g4AZyxpSAlA", "scePlayGoGetOptionalChunk", "libScePlayGo"},
+    {"IfiN+-oeVWI", "scePlayGoGetSupportedOptionalChunk", "libScePlayGo"},
+    {"HVAa744ecdw", "scePlayGoPrefetchOptionalChunk", "libScePlayGo"},
+    {"v6EZ-YWRdMs", "scePlayGoGetEta", "libScePlayGo"},
+    {"rvBSfTimejE", "scePlayGoGetInstallSpeed", "libScePlayGo"},
+    {"3OMbYZBaa50", "scePlayGoGetLanguageMask", "libScePlayGo"},
+    {"uWIYLFkkwqk", "scePlayGoGetLocus", "libScePlayGo"},
+    {"-RJWNMK3fC8", "scePlayGoGetProgress", "libScePlayGo"},
+    {"Nn7zKwnA5q0", "scePlayGoGetToDoList", "libScePlayGo"},
+    {"-Q1-u1a7p0g", "scePlayGoPrefetch", "libScePlayGo"},
+    {"4AAcTU9R3XM", "scePlayGoSetInstallSpeed", "libScePlayGo"},
+    {"LosLlHOpNqQ", "scePlayGoSetLanguageMask", "libScePlayGo"},
+    {"gUPGiOQ1tmQ", "scePlayGoSetToDoList", "libScePlayGo"},
+    // libSceNpAuth (module 0x9d)
+    {"6bwFkosYRQg", "sceNpAuthCreateRequest", "libSceNpAuth"},
+    {"N+mr7GjTvr8", "sceNpAuthCreateAsyncRequest", "libSceNpAuth"},
+    {"H8wG9Bk-nPc", "sceNpAuthDeleteRequest", "libSceNpAuth"},
+    {"cE7wIsqXdZ8", "sceNpAuthAbortRequest", "libSceNpAuth"},
+    {"SK-S7daqJSE", "sceNpAuthWaitAsync", "libSceNpAuth"},
+    {"gjSyfzSsDcE", "sceNpAuthPollAsync", "libSceNpAuth"},
+    {"KI4dHLlTNl0", "sceNpAuthGetAuthorizationCodeV3", "libSceNpAuth"},
+    {"RdsFVsgSpZY", "sceNpAuthGetIdTokenV3", "libSceNpAuth"},
+    // libSceSaveDataDialog (module 0xa0)
+    {"s9e3+YpRnzw", "sceSaveDataDialogInitialize", "libSceSaveDataDialog"},
+    {"4tPhsP6FpDI", "sceSaveDataDialogOpen", "libSceSaveDataDialog"},
+    {"ERKzksauAJA", "sceSaveDataDialogGetStatus", "libSceSaveDataDialog"},
+    {"KK3Bdg1RWK0", "sceSaveDataDialogUpdateStatus", "libSceSaveDataDialog"},
+    {"en7gNVnh878", "sceSaveDataDialogIsReadyToDisplay", "libSceSaveDataDialog"},
+    {"yEiJ-qqr6Cg", "sceSaveDataDialogGetResult", "libSceSaveDataDialog"},
+    {"fH46Lag88XY", "sceSaveDataDialogClose", "libSceSaveDataDialog"},
+    {"YuH2FA7azqQ", "sceSaveDataDialogTerminate", "libSceSaveDataDialog"},
+    {"V-uEeFKARJU", "sceSaveDataDialogProgressBarInc", "libSceSaveDataDialog"},
+    {"hay1CfTmLyA", "sceSaveDataDialogProgressBarSetValue", "libSceSaveDataDialog"},
+    // libSceMsgDialog (module 0xa4)
+    {"lDqxaY1UbEo", "sceMsgDialogInitialize", "libSceMsgDialog"},
+    {"ePw-kqZmelo", "sceMsgDialogTerminate", "libSceMsgDialog"},
+    {"b06Hh0DPEaE", "sceMsgDialogOpen", "libSceMsgDialog"},
+    {"CWVW78Qc3fI", "sceMsgDialogGetStatus", "libSceMsgDialog"},
+    {"6fIC3XKt2k0", "sceMsgDialogUpdateStatus", "libSceMsgDialog"},
+    {"Lr8ovHH9l6A", "sceMsgDialogGetResult", "libSceMsgDialog"},
+    {"HTrcDKlFKuM", "sceMsgDialogClose", "libSceMsgDialog"},
+    {"wTpfglkmv34", "sceMsgDialogProgressBarSetValue", "libSceMsgDialog"},
+    {"Gc5k1qcK4fs", "sceMsgDialogProgressBarInc", "libSceMsgDialog"},
+    {"6H-71OdrpXM", "sceMsgDialogProgressBarSetMsg", "libSceMsgDialog"},
+    // libSceNpCommerce (module 0xa8)
+    {"0aR2aWmQal4", "sceNpCommerceDialogInitialize", "libSceNpCommerce"},
+    {"m-I92Ab50W8", "sceNpCommerceDialogTerminate", "libSceNpCommerce"},
+    {"DfSCDRA3EjY", "sceNpCommerceDialogOpen", "libSceNpCommerce"},
+    {"IXmfUaze9So", "sceNpCommerceDialogOpen2", "libSceNpCommerce"},
+    {"LR5cwFMMCVE", "sceNpCommerceDialogUpdateStatus", "libSceNpCommerce"},
+    {"r42bWcQbtZY", "sceNpCommerceDialogGetResult", "libSceNpCommerce"},
+    // libSceWebBrowserDialog (module 0xab)
+    {"jqb7HntFQFc", "sceWebBrowserDialogInitialize", "libSceWebBrowserDialog"},
+    {"FraP7debcdg", "sceWebBrowserDialogOpen", "libSceWebBrowserDialog"},
+    {"O7dIZQrwVFY", "sceWebBrowserDialogOpenForPredeterminedContent", "libSceWebBrowserDialog"},
+    {"CFTG6a8TjOU", "sceWebBrowserDialogGetStatus", "libSceWebBrowserDialog"},
+    {"h1dR-t5ISgg", "sceWebBrowserDialogUpdateStatus", "libSceWebBrowserDialog"},
+    {"PSK+Eik919Q", "sceWebBrowserDialogClose", "libSceWebBrowserDialog"},
+    {"vCaW0fgVQmc", "sceWebBrowserDialogGetResult", "libSceWebBrowserDialog"},
+    {"Wit4LjeoeX4", "sceWebBrowserDialogGetEvent", "libSceWebBrowserDialog"},
+    {"uYELOMVnmNQ", "sceWebBrowserDialogNavigate", "libSceWebBrowserDialog"},
+    {"RLhKBOoNyXY", "sceWebBrowserDialogSetZoom", "libSceWebBrowserDialog"},
+    {"ocHtyBwHfys", "sceWebBrowserDialogTerminate", "libSceWebBrowserDialog"},
+    // libSceAppContent (module 0xb4)
+    {"R9lA82OraNs", "sceAppContentInitialize", "libSceAppContent"},
+    {"xnd8BJzAxmk", "sceAppContentGetAddcontInfoList", "libSceAppContent"},
+    {"99b82IKXpH4", "sceAppContentAppParamGetInt", "libSceAppContent"},
+    {"VANhIWcqYak", "sceAppContentAddcontMount", "libSceAppContent"},
+    {"buYbeLOGWmA", "sceAppContentTemporaryDataMount2", "libSceAppContent"},
+    {"SaKib2Ug0yI", "sceAppContentTemporaryDataGetAvailableSpaceKb", "libSceAppContent"},
+    {"Gl6w5i0JokY", "sceAppContentDownloadDataGetAvailableSpaceKb", "libSceAppContent"},
+    // libSceRandom (module 0xba)
+    {"PI7jIZj4pcE", "sceRandomGetRandomNumber", "libSceRandom"},
+    // libSceNpUniversalDataSystem (module 0x105)
+    {"sjaobBgqeB4", "sceNpUniversalDataSystemInitialize", "libSceNpUniversalDataSystem"},
+    {"47UAEuQl+iI", "sceNpUniversalDataSystemTerminate", "libSceNpUniversalDataSystem"},
+    {"5zBnau1uIEo", "sceNpUniversalDataSystemCreateContext", "libSceNpUniversalDataSystem"},
+    {"wB7IWzGp2v0", "sceNpUniversalDataSystemDestroyContext", "libSceNpUniversalDataSystem"},
+    {"hT0IAEvN+M0", "sceNpUniversalDataSystemCreateHandle", "libSceNpUniversalDataSystem"},
+    {"AUIHb7jUX3I", "sceNpUniversalDataSystemDestroyHandle", "libSceNpUniversalDataSystem"},
+    {"jZCqWFgMehE", "sceNpUniversalDataSystemAbortHandle", "libSceNpUniversalDataSystem"},
+    {"tpFJ8LIKvPw", "sceNpUniversalDataSystemRegisterContext", "libSceNpUniversalDataSystem"},
+    {"s6W4Zl4Slgk", "sceNpUniversalDataSystemCreateEventPropertyObject", "libSceNpUniversalDataSystem"},
+    {"kKUH0Viib3c", "sceNpUniversalDataSystemDestroyEventPropertyObject", "libSceNpUniversalDataSystem"},
+    {"Hm7qubT3b70", "sceNpUniversalDataSystemCreateEventPropertyArray", "libSceNpUniversalDataSystem"},
+    {"W-0xwY0ZMjw", "sceNpUniversalDataSystemDestroyEventPropertyArray", "libSceNpUniversalDataSystem"},
+    {"p+GcLqwpL9M", "sceNpUniversalDataSystemCreateEvent", "libSceNpUniversalDataSystem"},
+    {"wG+84pnNIuo", "sceNpUniversalDataSystemDestroyEvent", "libSceNpUniversalDataSystem"},
+    {"CzkKf7ahIyU", "sceNpUniversalDataSystemPostEvent", "libSceNpUniversalDataSystem"},
+    {"su7jW3VDDb4", "sceNpUniversalDataSystemGetMemoryStat", "libSceNpUniversalDataSystem"},
+    {"MfDb+4Nln64", "sceNpUniversalDataSystemEventPropertyObjectSetString", "libSceNpUniversalDataSystem"},
+    {"YE4dbtbz6OE", "sceNpUniversalDataSystemEventPropertyObjectSetInt32", "libSceNpUniversalDataSystem"},
+    {"AzD4irAcKE4", "sceNpUniversalDataSystemEventPropertyObjectSetUInt32", "libSceNpUniversalDataSystem"},
+    {"56QLTqx911s", "sceNpUniversalDataSystemEventPropertyObjectSetInt64", "libSceNpUniversalDataSystem"},
+    {"xvsP5Yz6FmY", "sceNpUniversalDataSystemEventPropertyObjectSetUInt64", "libSceNpUniversalDataSystem"},
+    {"lbPlT4+QVcE", "sceNpUniversalDataSystemEventPropertyObjectSetFloat32", "libSceNpUniversalDataSystem"},
+    {"4Fu8tHW+u-k", "sceNpUniversalDataSystemEventPropertyObjectSetFloat64", "libSceNpUniversalDataSystem"},
+    {"Fidd8vWgyVE", "sceNpUniversalDataSystemEventPropertyObjectSetBool", "libSceNpUniversalDataSystem"},
+    {"74ASEqxSnkM", "sceNpUniversalDataSystemEventPropertyObjectSetObject", "libSceNpUniversalDataSystem"},
+    {"Wxbg5x3pTXA", "sceNpUniversalDataSystemEventPropertyObjectSetArray", "libSceNpUniversalDataSystem"},
+    {"4llLk7YJRTE", "sceNpUniversalDataSystemEventPropertyArraySetString", "libSceNpUniversalDataSystem"},
+    {"JmgwKm96Lq4", "sceNpUniversalDataSystemEventPropertyArraySetFloat32", "libSceNpUniversalDataSystem"},
+    {"0+l4QSWCM4E", "sceNpUniversalDataSystemEventPropertyArraySetBool", "libSceNpUniversalDataSystem"},
+    {"XY14n3jNIpE", "sceNpUniversalDataSystemEventPropertyArraySetObject", "libSceNpUniversalDataSystem"},
+    {"rdi9BAfDLq8", "sceNpUniversalDataSystemEventPropertyArraySetArray", "libSceNpUniversalDataSystem"},
+    // libScePlayerInvitationDialog (module 0x10d)
+    {"kFhuwHrIUqs", "scePlayerInvitationDialogUpdateStatus", "libScePlayerInvitationDialog"},
+    // libSceNpEntitlementAccess (module 0x113)
+    {"jO8DM8oyego", "sceNpEntitlementAccessInitialize", "libSceNpEntitlementAccess"},
+    {"lPDO62PpJIA", "sceNpEntitlementAccessGetSkuFlag", "libSceNpEntitlementAccess"},
+    {"y7JD1gfwyfA", "sceNpEntitlementAccessGetGameTrialsFlag", "libSceNpEntitlementAccess"},
+    {"TFyU+KFBv54", "sceNpEntitlementAccessGetAddcontEntitlementInfoList", "libSceNpEntitlementAccess"},
+    {"xddD23+8TfQ", "sceNpEntitlementAccessGetAddcontEntitlementInfo", "libSceNpEntitlementAccess"},
+    {"5LiMEPuW0DQ", "sceNpEntitlementAccessGetEntitlementKey", "libSceNpEntitlementAccess"},
+    {"IQtb-TaIjSM", "sceNpEntitlementAccessGenerateTransactionId", "libSceNpEntitlementAccess"},
+    {"uCZf2L27th8", "sceNpEntitlementAccessRequestUnifiedEntitlementInfoList", "libSceNpEntitlementAccess"},
+    {"brbRxzr7qyI", "sceNpEntitlementAccessRequestServiceEntitlementInfoList", "libSceNpEntitlementAccess"},
+    {"jautSRs4OdQ", "sceNpEntitlementAccessRequestUnifiedEntitlementInfo", "libSceNpEntitlementAccess"},
+    {"eOxGbG3sPb0", "sceNpEntitlementAccessRequestConsumeUnifiedEntitlement", "libSceNpEntitlementAccess"},
+    {"nAEqawEZG5s", "sceNpEntitlementAccessPollUnifiedEntitlementInfoList", "libSceNpEntitlementAccess"},
+    {"aFv8qms6XTM", "sceNpEntitlementAccessPollServiceEntitlementInfoList", "libSceNpEntitlementAccess"},
+    {"M4XlLFnzQaQ", "sceNpEntitlementAccessPollUnifiedEntitlementInfo", "libSceNpEntitlementAccess"},
+    {"69u+XqsoNd0", "sceNpEntitlementAccessPollConsumeEntitlement", "libSceNpEntitlementAccess"},
+    {"HFcQl9TMcFQ", "sceNpEntitlementAccessAbortRequest", "libSceNpEntitlementAccess"},
+    {"Z0eQj8m7XA8", "sceNpEntitlementAccessDeleteRequest", "libSceNpEntitlementAccess"},
+};
 } // namespace
 
 void KernelExports::SetDynamicSymbolResolver(DynamicSymbolResolver resolver) {
@@ -240,6 +410,7 @@ void KernelExports::RegisterExports(HLE::ModuleManager& manager) {
     manager.RegisterExport({"959qrazPIrg", "sceKernelGetProcParam", "libKernel", Generation::Gen4 | Generation::Gen5, GetProcParam});
     manager.RegisterExport({"py6L8jiVAN8", "sceKernelGetSanitizerMallocReplaceExternal", "libKernel", Generation::Gen4 | Generation::Gen5, GetSanitizerMallocReplaceExternal});
     manager.RegisterExport({"bnZxYgAFeA0", "sceKernelGetSanitizerNewReplaceExternal", "libKernel", Generation::Gen4 | Generation::Gen5, GetSanitizerNewReplaceExternal});
+    manager.RegisterExport({"jh+8XiK4LeE", "sceKernelIsAddressSanitizerEnabled", "libKernel", Generation::Gen4 | Generation::Gen5, KernelIsAddressSanitizerEnabled});
     manager.RegisterExport({"p5EcQeEeJAE", "_sceKernelRtldSetApplicationHeapAPI", "libKernel", Generation::Gen4 | Generation::Gen5, RtldSetApplicationHeapAPI});
     manager.RegisterExport({"8zLSfEfW5AU", "sceCoredumpRegisterCoredumpHandler", "libSceCoredump", Generation::Gen4 | Generation::Gen5, CoredumpRegisterHandler});
     // SharpEmu-derived KernelExceptionCompatExports.cs NIDs. The handler ABI is
@@ -248,8 +419,6 @@ void KernelExports::RegisterExports(HLE::ModuleManager& manager) {
     manager.RegisterExport({"Qhv5ARAoOEc", "sceKernelRemoveExceptionHandler", "libKernel", Generation::Gen4 | Generation::Gen5, RemoveExceptionHandler});
     manager.RegisterExport({"il03nluKfMk", "sceKernelRaiseException", "libKernel", Generation::Gen4 | Generation::Gen5, RaiseException});
     manager.RegisterExport({"bzQExy189ZI", "_init_env", "libc", Generation::Gen4 | Generation::Gen5, InitEnv});
-    // Diagnostic-only tap: logs args and return address, preserves the
-    // unresolved-import error, and does not load a sysmodule.
     manager.RegisterExport({"g8cM39EUZ6o", "sceSysmoduleLoadModule", "libSceSysmodule", Generation::Gen4 | Generation::Gen5, SysmoduleLoadModule});
 
     // Verified pthread/synchronization NIDs from the pinned SharpEmu reference.
@@ -302,6 +471,16 @@ void KernelExports::RegisterExports(HLE::ModuleManager& manager) {
     manager.RegisterExport({"7uhBFWRAS60", "sceKernelClearEventFlag", "libKernel", Generation::Gen4 | Generation::Gen5, KernelClearEventFlag});
     manager.RegisterExport({"JTvBflhYazQ", "sceKernelWaitEventFlag", "libKernel", Generation::Gen4 | Generation::Gen5, KernelWaitEventFlag});
     manager.RegisterExport({"9lvj5DjHZiA", "sceKernelPollEventFlag", "libKernel", Generation::Gen4 | Generation::Gen5, KernelPollEventFlag});
+}
+
+void KernelExports::RegisterSysmoduleExportStubs(HLE::ModuleManager& manager) {
+    using namespace HLE;
+    for (const auto& stub : kSysmoduleExportStubs) {
+        ExportedFunction existing;
+        if (manager.TryGetExport(stub.nid, Generation::Gen5, existing)) continue;
+        manager.RegisterExport({stub.nid, stub.name, stub.library,
+            Generation::Gen4 | Generation::Gen5, SysmoduleSuccessStub});
+    }
 }
 
 int KernelExports::KernelGetCompiledSdkVersion(HLE::CpuContext& ctx) {
@@ -392,6 +571,12 @@ int KernelExports::GetSanitizerNewReplaceExternal(HLE::CpuContext& ctx) {
     // with no registered replacements, so all pointers remain null.
     ctx.SetReg(HLE::CpuRegister::Rax,
         HLE::HleDataSymbols::SanitizerNewReplaceTableAddress());
+    return 0;
+}
+
+int KernelExports::KernelIsAddressSanitizerEnabled(HLE::CpuContext& ctx) {
+    (void)ctx;
+    ctx.SetReg(HLE::CpuRegister::Rax, 0);
     return 0;
 }
 
@@ -491,16 +676,19 @@ int KernelExports::SysmoduleLoadModule(HLE::CpuContext& ctx) {
     const uint64_t moduleId = ctx[HLE::CpuRegister::Rdi];
     uint64_t caller = 0;
     (void)ctx.TryReadUInt64(ctx[HLE::CpuRegister::Rsp], caller);
+    const bool known = IsKnownSysmoduleId(moduleId);
     std::ostringstream message;
-    message << "sceSysmoduleLoadModule diagnostic hit (NID g8cM39EUZ6o): module_id=0x"
+    message << "sceSysmoduleLoadModule hit (NID g8cM39EUZ6o): module_id=0x"
             << std::hex << (moduleId & 0xFFFF) << " args=" << std::hex
             << ctx[HLE::CpuRegister::Rdi] << "," << ctx[HLE::CpuRegister::Rsi] << ","
             << ctx[HLE::CpuRegister::Rdx] << "," << ctx[HLE::CpuRegister::Rcx] << ","
             << ctx[HLE::CpuRegister::R8] << "," << ctx[HLE::CpuRegister::R9]
-            << " caller=0x" << caller;
+            << " caller=0x" << caller << (known ? " -> OK" : " -> NOT_FOUND");
     HLE::HleDiagnostics::WriteInfo(HLE::HleDiagnostic::ImportResolution, message.str());
-    // Do not implement sysmodule loading yet; keep the previous unresolved
-    // import result rather than claiming the module loaded.
+    if (known) {
+        ctx.SetReg(HLE::CpuRegister::Rax, 0);
+        return 0;
+    }
     ctx.SetReturn(HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_FOUND);
     return static_cast<int>(HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_FOUND);
 }
@@ -678,10 +866,16 @@ int KernelExports::PthreadYield(HLE::CpuContext& ctx) {
 int KernelExports::PthreadMutexInit(HLE::CpuContext& ctx) {
     const uint64_t address = ctx[HLE::CpuRegister::Rdi];
     if (address == 0) return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+    int32_t type = 0;
+    const uint64_t attributeAddress = ctx[HLE::CpuRegister::Rsi];
+    if (attributeAddress != 0 &&
+        !ctx.Memory().TryRead(attributeAddress, reinterpret_cast<uint8_t*>(&type), sizeof(type)))
+        return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
     uint64_t objectAddress = 0;
     if (!AllocateSyncObject(ctx, objectAddress))
         return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
     auto mutex = std::make_shared<HostMutex>();
+    mutex->type = type;
     {
         std::lock_guard<std::mutex> lock(g_syncMutex);
         g_mutexes[objectAddress] = mutex;
@@ -742,7 +936,13 @@ int KernelExports::PthreadMutexLock(HLE::CpuContext& ctx) {
             return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_CANCELED);
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    mutex->owner.store(CurrentGuestThread(), std::memory_order_release);
+    const uint64_t current = CurrentGuestThread();
+    if (mutex->owner.load(std::memory_order_acquire) == current) {
+        mutex->recursion.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        mutex->recursion.store(1, std::memory_order_relaxed);
+        mutex->owner.store(current, std::memory_order_release);
+    }
     return ReturnOk(ctx);
 }
 
@@ -753,7 +953,13 @@ int KernelExports::PthreadMutexTrylock(HLE::CpuContext& ctx) {
     auto mutex = FindMutex(objectAddress);
     if (!mutex) return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_FOUND);
     if (!mutex->host.try_lock()) return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_BUSY);
-    mutex->owner.store(CurrentGuestThread(), std::memory_order_release);
+    const uint64_t current = CurrentGuestThread();
+    if (mutex->owner.load(std::memory_order_acquire) == current) {
+        mutex->recursion.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        mutex->recursion.store(1, std::memory_order_relaxed);
+        mutex->owner.store(current, std::memory_order_release);
+    }
     return ReturnOk(ctx);
 }
 
@@ -763,8 +969,18 @@ int KernelExports::PthreadMutexUnlock(HLE::CpuContext& ctx) {
         return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
     auto mutex = FindMutex(objectAddress);
     if (!mutex) return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_FOUND);
+    // Kyty NativeMutexUnlock and SharpEmu PthreadMutexUnlockCore both report
+    // PERMISSION_DENIED (0x80020001) when a non-owner unlocks the mutex.
     if (mutex->owner.load(std::memory_order_acquire) != CurrentGuestThread())
         return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_PERMISSION_DENIED);
+    // Kyty and SharpEmu keep ownership while the recursive depth is > 1 and
+    // only release the mutex on the final unlock.
+    const uint32_t depth = mutex->recursion.load(std::memory_order_relaxed);
+    if (depth > 1) {
+        mutex->recursion.store(depth - 1, std::memory_order_relaxed);
+        return ReturnOk(ctx);
+    }
+    mutex->recursion.store(0, std::memory_order_relaxed);
     mutex->owner.store(0, std::memory_order_release);
     mutex->host.unlock();
     return ReturnOk(ctx);
@@ -812,12 +1028,14 @@ int KernelExports::PthreadCondWait(HLE::CpuContext& ctx) {
     if (!condition || !mutex) return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_FOUND);
     std::unique_lock<std::mutex> conditionLock(condition->gate);
     const uint64_t observed = condition->sequence;
+    mutex->recursion.store(0, std::memory_order_relaxed);
     mutex->owner.store(0, std::memory_order_release);
     mutex->host.unlock();
     const bool woken = WaitCancellable(ctx, condition->condition, conditionLock,
         [&] { return condition->sequence != observed; });
     conditionLock.unlock();
     mutex->host.lock();
+    mutex->recursion.store(1, std::memory_order_relaxed);
     mutex->owner.store(CurrentGuestThread(), std::memory_order_release);
     if (!woken)
         return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_CANCELED);

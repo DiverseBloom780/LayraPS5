@@ -47,6 +47,9 @@ public:
     };
 
     static void RegisterExports(HLE::ModuleManager& manager);
+    /// Registers success stubs for exports of the sysmodule libraries that
+    /// sceSysmoduleLoadModule accepts. Call before ModuleManager::Freeze().
+    static void RegisterSysmoduleExportStubs(HLE::ModuleManager& manager);
     static void SetDynamicSymbolResolver(DynamicSymbolResolver resolver);
     static void SetProcessState(const ProcessState& state);
     static ProcessState GetProcessState();
@@ -61,6 +64,7 @@ private:
     static int GetProcParam(HLE::CpuContext& ctx);
     static int GetSanitizerMallocReplaceExternal(HLE::CpuContext& ctx);
     static int GetSanitizerNewReplaceExternal(HLE::CpuContext& ctx);
+    static int KernelIsAddressSanitizerEnabled(HLE::CpuContext& ctx);
     static int RtldSetApplicationHeapAPI(HLE::CpuContext& ctx);
     static int CoredumpRegisterHandler(HLE::CpuContext& ctx);
     static int InstallExceptionHandler(HLE::CpuContext& ctx);

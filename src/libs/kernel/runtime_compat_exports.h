@@ -1590,6 +1590,150 @@ inline int CxaGuardAbort(CpuContext& ctx) {
     return 0;
 }
 
+constexpr int32_t kNetCtlErrorInvalidAddress = static_cast<int32_t>(0x80412107u);
+constexpr int32_t kNetCtlErrorCallbackMax = static_cast<int32_t>(0x80412103u);
+constexpr int32_t kNpErrorInvalidArgument = static_cast<int32_t>(0x80550003u);
+constexpr int32_t kNpErrorInvalidSize = static_cast<int32_t>(0x80550011u);
+constexpr int32_t kNpEntitlementErrorParameter = static_cast<int32_t>(0x817D0002u);
+constexpr int32_t kSystemServiceErrorParameter = static_cast<int32_t>(0x80A10003u);
+constexpr int kNetCtlCallbackMax = 8;
+
+struct NetCtlCallbackRecord {
+    uint64_t function = 0;
+    uint64_t argument = 0;
+};
+
+inline std::mutex& NetCtlCallbackMutex() {
+    static std::mutex value;
+    return value;
+}
+
+inline NetCtlCallbackRecord* NetCtlCallbacks() {
+    static NetCtlCallbackRecord value[kNetCtlCallbackMax]{};
+    return value;
+}
+
+inline int SaveDataInitialize3(CpuContext& ctx) {
+    // Kyty and SharpEmu accept a null or non-null init pointer and return 0.
+    (void)ctx[CpuRegister::Rdi];
+    ctx.SetReg(CpuRegister::Rax, 0);
+    return 0;
+}
+
+inline int UserServiceInitialize(CpuContext& ctx) {
+    // Kyty and SharpEmu accept a null or non-null parameter pointer.
+    (void)ctx[CpuRegister::Rdi];
+    ctx.SetReg(CpuRegister::Rax, 0);
+    return 0;
+}
+
+inline int NpGameIntentInitialize(CpuContext& ctx) {
+    // Kyty and SharpEmu log/accept the optional init parameter and return 0.
+    (void)ctx[CpuRegister::Rdi];
+    ctx.SetReg(CpuRegister::Rax, 0);
+    return 0;
+}
+
+inline int CommonDialogInitialize(CpuContext& ctx) {
+    // No arguments; idempotent in SharpEmu so repeated subsystem init succeeds.
+    (void)ctx;
+    ctx.SetReg(CpuRegister::Rax, 0);
+    return 0;
+}
+
+inline int NetCtlRegisterCallback(CpuContext& ctx) {
+    const uint64_t function = ctx[CpuRegister::Rdi];
+    const uint64_t argument = ctx[CpuRegister::Rsi];
+    const uint64_t callbackIdAddress = ctx[CpuRegister::Rdx];
+    if (function == 0 || callbackIdAddress == 0)
+        return ctx.SetReturn(kNetCtlErrorInvalidAddress);
+    std::lock_guard<std::mutex> lock(NetCtlCallbackMutex());
+    NetCtlCallbackRecord* callbacks = NetCtlCallbacks();
+    int callbackId = -1;
+    for (int index = 0; index < kNetCtlCallbackMax; ++index) {
+        if (callbacks[index].function == 0) {
+            callbackId = index;
+            break;
+        }
+    }
+    if (callbackId < 0) return ctx.SetReturn(kNetCtlErrorCallbackMax);
+    const uint32_t serializedId = static_cast<uint32_t>(callbackId);
+    if (!Detail::Write(ctx, callbackIdAddress, &serializedId, sizeof(serializedId)))
+        return ctx.SetReturn(OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    callbacks[callbackId].function = function;
+    callbacks[callbackId].argument = argument;
+    ctx.SetReg(CpuRegister::Rax, 0);
+    return 0;
+}
+
+inline int NpEntitlementAccessGetSkuFlag(CpuContext& ctx) {
+    const uint64_t skuFlagAddress = ctx[CpuRegister::Rdi];
+    if (skuFlagAddress == 0) return ctx.SetReturn(kNpEntitlementErrorParameter);
+    // Kyty and SharpEmu both report NP_ENTITLEMENT_ACCESS_SKU_FLAG_FULL (3).
+    const uint32_t skuFlag = 3;
+    if (!Detail::Write(ctx, skuFlagAddress, &skuFlag, sizeof(skuFlag)))
+        return ctx.SetReturn(OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    ctx.SetReg(CpuRegister::Rax, 0);
+    return 0;
+}
+
+inline int NpCreateAsyncRequest(CpuContext& ctx) {
+    const uint64_t parameterAddress = ctx[CpuRegister::Rdi];
+    if (parameterAddress == 0) return ctx.SetReturn(kNpErrorInvalidArgument);
+    uint64_t parameterSize = 0;
+    if (!Detail::Read(ctx, parameterAddress, &parameterSize, sizeof(parameterSize)))
+        return ctx.SetReturn(OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    // sizeof(NpCreateAsyncRequestParameter) = 24 bytes (Kyty network.cpp).
+    if (parameterSize < 24) return ctx.SetReturn(kNpErrorInvalidSize);
+    static std::atomic<int32_t> nextRequestId{1};
+    const int32_t requestId = nextRequestId.fetch_add(1, std::memory_order_relaxed);
+    ctx.SetReg(CpuRegister::Rax,
+        static_cast<uint64_t>(static_cast<uint32_t>(requestId)));
+    return 0;
+}
+
+inline int SystemServiceParamGetInt(CpuContext& ctx) {
+    const int32_t paramId = static_cast<int32_t>(ctx[CpuRegister::Rdi]);
+    const uint64_t valueAddress = ctx[CpuRegister::Rsi];
+    if (valueAddress == 0) return ctx.SetReturn(kSystemServiceErrorParameter);
+    const int32_t value = 0;
+    if (!Detail::Write(ctx, valueAddress, &value, sizeof(value)))
+        return ctx.SetReturn(OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    static std::mutex loggedMutex;
+    static std::map<int32_t, bool> loggedIds;
+    bool firstRequest = false;
+    {
+        std::lock_guard<std::mutex> lock(loggedMutex);
+        firstRequest = loggedIds.emplace(paramId, true).second;
+    }
+    if (firstRequest) {
+        HleDiagnostics::WriteInfo(HleDiagnostic::ImportResolution,
+            "sceSystemServiceParamGetInt param_id=" + std::to_string(paramId) +
+            " -> default 0");
+    }
+    ctx.SetReg(CpuRegister::Rax, 0);
+    return 0;
+}
+
+inline int PthreadAttrGetaffinity(CpuContext& ctx) {
+    const uint64_t attrAddress = ctx[CpuRegister::Rdi];
+    const uint64_t outMaskAddress = ctx[CpuRegister::Rsi];
+    if (attrAddress == 0 || outMaskAddress == 0)
+        return ctx.SetReturn(OrbisGen2Result::ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+    uint64_t attrHandle = 0;
+    if (!Detail::Read(ctx, attrAddress, &attrHandle, sizeof(attrHandle)))
+        return ctx.SetReturn(OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    if (attrHandle == 0)
+        return ctx.SetReturn(OrbisGen2Result::ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+    // KernelCpumask is a 64-bit mask (Kyty pthread.h). An attribute without a
+    // narrowed CPU set reports all CPUs in that 8-byte cpuset.
+    const uint64_t mask = (std::numeric_limits<uint64_t>::max)();
+    if (!Detail::Write(ctx, outMaskAddress, &mask, sizeof(mask)))
+        return ctx.SetReturn(OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    ctx.SetReg(CpuRegister::Rax, 0);
+    return 0;
+}
+
 inline int PthreadMutexattrInit(CpuContext& ctx) {
     const uint64_t address = ctx[CpuRegister::Rdi];
     if (address == 0) return Detail::Invalid(ctx);
@@ -3010,8 +3154,10 @@ inline int AllocateMainDirectMemory(CpuContext& ctx) {
     const uint64_t alignment = ctx[CpuRegister::Rsi];
     const uint64_t outAddress = ctx[CpuRegister::Rcx];
     if (outAddress == 0 || length == 0) return Detail::Invalid(ctx);
-    constexpr uint64_t kDirectBase = 0x0000500000000000ull;
-    constexpr uint64_t kDirectLimit = 0x0000504000000000ull;
+    // Match the reference hint-less mapping base (Kyty GUEST_DEFAULT_MAP_BASE);
+    // Sony libc expects direct-memory heap mappings at or above this address.
+    constexpr uint64_t kDirectBase = 0x0000000200000000ull;
+    constexpr uint64_t kDirectLimit = 0x0000000600000000ull;
     const uint64_t selected = AllocateGuestRange(ctx, length, alignment, kDirectBase, kDirectLimit);
     if (selected == 0) {
         ctx.SetReg(CpuRegister::Rax, 0);
@@ -3042,8 +3188,8 @@ inline int MapDirectMemory(CpuContext& ctx) {
     if (!ctx.Memory().TryRead(pointer, raw, sizeof(raw))) return Detail::MemoryFault(ctx);
     uint64_t requested = 0;
     std::memcpy(&requested, raw, sizeof(requested));
-    constexpr uint64_t kDirectBase = 0x0000500000000000ull;
-    constexpr uint64_t kDirectLimit = 0x0000504000000000ull;
+    constexpr uint64_t kDirectBase = 0x0000000200000000ull;
+    constexpr uint64_t kDirectLimit = 0x0000000600000000ull;
     uint64_t selected = requested;
     if (selected == 0 || (flags & 0x0010u) == 0) {
         // A non-fixed hint is advisory; use the requested address when it is
@@ -3082,8 +3228,8 @@ inline int GetDirectMemorySize(CpuContext& ctx) {
 
 namespace Detail {
 constexpr uint64_t kDirectMemoryBytes = 16ull * 1024ull * 1024ull;
-constexpr uint64_t kDirectVirtualBase = 0x0000500000000000ull;
-constexpr uint64_t kDirectVirtualLimit = 0x0000504000000000ull;
+constexpr uint64_t kDirectVirtualBase = 0x0000000200000000ull;
+constexpr uint64_t kDirectVirtualLimit = 0x0000000600000000ull;
 
 struct DirectAllocation {
     uint64_t physical = 0;
@@ -3336,8 +3482,8 @@ constexpr uint64_t kDirectBytes = 16ull * 1024ull * 1024ull * 1024ull;
 constexpr uint64_t kFlexibleBytes = 448ull * 1024ull * 1024ull;
 constexpr uint64_t kBackingBytes = kDirectBytes + kFlexibleBytes;
 constexpr uint64_t kPage = 0x4000;
-constexpr uint64_t kVirtualBase = 0x0000500000000000ull;
-constexpr uint64_t kVirtualLimit = 0x0000504000000000ull;
+constexpr uint64_t kVirtualBase = 0x0000000200000000ull;
+constexpr uint64_t kVirtualLimit = 0x0000000600000000ull;
 constexpr uint64_t kFixed = 0x0010u;
 constexpr uint64_t kProtCpuRead = 0x01;
 constexpr uint64_t kProtCpuWrite = 0x02;
@@ -4479,6 +4625,16 @@ inline void Register(ModuleManager& manager) {
     manager.RegisterExport({"DzES9hQF4f4", "scePthreadAttrSetschedparam", "libKernel", gen, PthreadAttrSetValue});
     manager.RegisterExport({"3qxgM4ezETA", "scePthreadAttrSetaffinity", "libKernel", gen, PthreadAttrSetValue});
     manager.RegisterExport({"-Wreprtu0Qs", "scePthreadAttrSetdetachstate", "libKernel", gen, PthreadAttrSetValue});
+    manager.RegisterExport({"8+s5BzZjxSg", "scePthreadAttrGetaffinity", "libKernel", gen, PthreadAttrGetaffinity});
+
+    manager.RegisterExport({"TywrFKCoLGY", "sceSaveDataInitialize3", "libSceSaveData", gen, SaveDataInitialize3});
+    manager.RegisterExport({"j3YMu1MVNNo", "sceUserServiceInitialize", "libSceUserService", gen, UserServiceInitialize});
+    manager.RegisterExport({"m87BHxt-H60", "sceNpGameIntentInitialize", "libSceNpGameIntent", gen, NpGameIntentInitialize});
+    manager.RegisterExport({"uoUpLGNkygk", "sceCommonDialogInitialize", "libSceCommonDialog", gen, CommonDialogInitialize});
+    manager.RegisterExport({"UJ+Z7Q+4ck0", "sceNetCtlRegisterCallback", "libSceNetCtl", gen, NetCtlRegisterCallback});
+    manager.RegisterExport({"lPDO62PpJIA", "sceNpEntitlementAccessGetSkuFlag", "libSceNpEntitlementAccess", gen, NpEntitlementAccessGetSkuFlag});
+    manager.RegisterExport({"eiqMCt9UshI", "sceNpCreateAsyncRequest", "libSceNpManager", gen, NpCreateAsyncRequest});
+    manager.RegisterExport({"fZo48un7LK4", "sceSystemServiceParamGetInt", "libSceSystemService", gen, SystemServiceParamGetInt});
 }
 
 } // namespace Layra::Libs::Kernel::RuntimeCompat

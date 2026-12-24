@@ -91,8 +91,14 @@ void KernelFileExports::RegisterExports(ModuleManager& manager,
     const auto posixOpen = [fileSystem](CpuContext& ctx) {
         return PosixOpen(ctx, *fileSystem);
     };
+    const auto posixRead = [fileSystem](CpuContext& ctx) {
+        return PosixRead(ctx, *fileSystem);
+    };
     const auto posixWrite = [fileSystem](CpuContext& ctx) {
         return PosixWrite(ctx, *fileSystem);
+    };
+    const auto posixClose = [fileSystem](CpuContext& ctx) {
+        return PosixClose(ctx, *fileSystem);
     };
 
     manager.RegisterExport({"1G3lF1Gg1k8", "sceKernelOpen", "libKernel",
@@ -113,6 +119,10 @@ void KernelFileExports::RegisterExports(ModuleManager& manager,
         Generation::Gen4 | Generation::Gen5, posixOpen});
     manager.RegisterExport({"FxVZqBAA7ks", "_write", "libKernel",
         Generation::Gen4 | Generation::Gen5, posixWrite});
+    manager.RegisterExport({"DRuBt2pvICk", "_read", "libKernel",
+        Generation::Gen4 | Generation::Gen5, posixRead});
+    manager.RegisterExport({"NNtFaKJbPt0", "_close", "libKernel",
+        Generation::Gen4 | Generation::Gen5, posixClose});
 }
 
 int KernelFileExports::KernelOpen(CpuContext& ctx, GuestFileSystem& files) {
@@ -226,8 +236,16 @@ int KernelFileExports::PosixOpen(CpuContext& ctx, GuestFileSystem& files) {
     return KernelOpen(ctx, files);
 }
 
+int KernelFileExports::PosixRead(CpuContext& ctx, GuestFileSystem& files) {
+    return KernelRead(ctx, files);
+}
+
 int KernelFileExports::PosixWrite(CpuContext& ctx, GuestFileSystem& files) {
     return WriteGuest(ctx, files, true);
+}
+
+int KernelFileExports::PosixClose(CpuContext& ctx, GuestFileSystem& files) {
+    return KernelClose(ctx, files);
 }
 
 int KernelFileExports::KernelLseek(CpuContext& ctx, GuestFileSystem& files) {
