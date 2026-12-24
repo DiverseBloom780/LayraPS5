@@ -729,7 +729,7 @@ void TestInitClusterHandlers() {
     for (uint64_t moduleId : {uint64_t{0x83}, uint64_t{0x9d}, uint64_t{0xa0},
                               uint64_t{0xa4}, uint64_t{0xa8}, uint64_t{0xab},
                               uint64_t{0xb4}, uint64_t{0xba}, uint64_t{0x105},
-                              uint64_t{0x10d}, uint64_t{0x113}}) {
+                              uint64_t{0x10d}, uint64_t{0x112}, uint64_t{0x113}}) {
         context.SetReg(HLE::CpuRegister::Rdi, moduleId);
         Require(invoke("g8cM39EUZ6o") == 0,
             "sceSysmoduleLoadModule rejected a known module ID");
@@ -823,6 +823,184 @@ void TestInitClusterHandlers() {
     context.SetReg(HLE::CpuRegister::Rdi, 0x600000000000ULL);
     Require(invoke("eiqMCt9UshI") == errorValue(memoryFault),
         "NpCreateAsyncRequest accepted an unreadable parameter");
+
+    // UserServiceGetInitialUser: writes SharpEmu PrimaryUserId 0x10000000,
+    // returns 0, and rejects null or unwritable output.
+    const uint64_t initialUserAddress = scratch + 0x1A0;
+    writeI32(initialUserAddress, 0);
+    context.SetReg(HLE::CpuRegister::Rdi, initialUserAddress);
+    Require(invoke("CdWp0oHWGr0") == 0 && readU32(initialUserAddress) == 0x10000000u,
+        "UserServiceGetInitialUser did not write the initial user 0x10000000");
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    Require(invoke("CdWp0oHWGr0") ==
+            errorValue(static_cast<int32_t>(0x80960005u)),
+        "UserServiceGetInitialUser accepted a null pointer");
+    context.SetReg(HLE::CpuRegister::Rdi, 0x600000000000ULL);
+    Require(invoke("CdWp0oHWGr0") == errorValue(memoryFault),
+        "UserServiceGetInitialUser accepted an unwritable pointer");
+
+    // NpCheckNpReachability: offline SharpEmu semantics return SIGNED_OUT for
+    // a positive request id and INVALID_ARGUMENT for a non-positive id.
+    context.SetReg(HLE::CpuRegister::Rdi, firstRequestId);
+    context.SetReg(HLE::CpuRegister::Rsi, 0x10000000);
+    Require(invoke("KfGZg2y73oM") ==
+            errorValue(static_cast<int32_t>(0x80550006u)),
+        "NpCheckNpReachability did not return SIGNED_OUT");
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    Require(invoke("KfGZg2y73oM") ==
+            errorValue(static_cast<int32_t>(0x80550003u)),
+        "NpCheckNpReachability accepted request id 0");
+    context.SetReg(HLE::CpuRegister::Rdi, static_cast<uint64_t>(-2));
+    Require(invoke("KfGZg2y73oM") ==
+            errorValue(static_cast<int32_t>(0x80550003u)),
+        "NpCheckNpReachability accepted a negative request id");
+
+    // NetPoolCreate: positive monotonic ids, optional name, size validation.
+    const uint64_t poolNameAddress = scratch + 0x300;
+    const char poolName[] = "atlas-pool";
+    Require(memory->TryWrite(poolNameAddress,
+            reinterpret_cast<const uint8_t*>(poolName), sizeof(poolName)),
+        "could not seed pool name");
+    context.SetReg(HLE::CpuRegister::Rdi, poolNameAddress);
+    context.SetReg(HLE::CpuRegister::Rsi, 0xC0000);
+    context.SetReg(HLE::CpuRegister::Rdx, 0);
+    const uint64_t firstPoolId = invoke("dgJBaeJnGpo");
+    Require(static_cast<int32_t>(firstPoolId) > 0,
+        "NetPoolCreate did not return a positive pool id");
+    context.SetReg(HLE::CpuRegister::Rdi, poolNameAddress);
+    context.SetReg(HLE::CpuRegister::Rsi, 0x200000);
+    context.SetReg(HLE::CpuRegister::Rdx, 0);
+    const uint64_t secondPoolId = invoke("dgJBaeJnGpo");
+    Require(static_cast<int32_t>(secondPoolId) > static_cast<int32_t>(firstPoolId),
+        "NetPoolCreate pool ids did not advance");
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    context.SetReg(HLE::CpuRegister::Rsi, 0x4000);
+    context.SetReg(HLE::CpuRegister::Rdx, 0);
+    const uint64_t thirdPoolId = invoke("dgJBaeJnGpo");
+    Require(static_cast<int32_t>(thirdPoolId) > static_cast<int32_t>(secondPoolId),
+        "NetPoolCreate did not accept a null optional name");
+    context.SetReg(HLE::CpuRegister::Rdi, poolNameAddress);
+    context.SetReg(HLE::CpuRegister::Rsi, 0);
+    context.SetReg(HLE::CpuRegister::Rdx, 0);
+    Require(invoke("dgJBaeJnGpo") ==
+            errorValue(static_cast<int32_t>(0x80410116u)),
+        "NetPoolCreate accepted zero size");
+    context.SetReg(HLE::CpuRegister::Rsi, static_cast<uint64_t>(-1));
+    Require(invoke("dgJBaeJnGpo") ==
+            errorValue(static_cast<int32_t>(0x80410116u)),
+        "NetPoolCreate accepted negative size");
+
+    // NetGetMemoryPoolStats: writes 32-byte stats with pool_size at 0.
+    const uint64_t poolStatsAddress = scratch + 0x340;
+    for (uint64_t offset = 0; offset < 32; offset += 8)
+        writeU64(poolStatsAddress + offset, 0xCCCCCCCCCCCCCCCCULL);
+    context.SetReg(HLE::CpuRegister::Rdi, firstPoolId);
+    context.SetReg(HLE::CpuRegister::Rsi, poolStatsAddress);
+    Require(invoke("rMyh97BU5pY") == 0 &&
+            readU64(poolStatsAddress) == 0xC0000 &&
+            readU32(poolStatsAddress + 8) == 0 &&
+            readU32(poolStatsAddress + 16) == 0 &&
+            readU32(poolStatsAddress + 28) == 0,
+        "NetGetMemoryPoolStats did not write the pool size and zero stats");
+    context.SetReg(HLE::CpuRegister::Rdi, firstPoolId);
+    context.SetReg(HLE::CpuRegister::Rsi, 0);
+    Require(invoke("rMyh97BU5pY") ==
+            errorValue(static_cast<int32_t>(0x80410116u)),
+        "NetGetMemoryPoolStats accepted a null output pointer");
+    context.SetReg(HLE::CpuRegister::Rdi, firstPoolId);
+    context.SetReg(HLE::CpuRegister::Rsi, 0x600000000000ULL);
+    Require(invoke("rMyh97BU5pY") ==
+            errorValue(static_cast<int32_t>(0x8041010Eu)),
+        "NetGetMemoryPoolStats accepted an unwritable output pointer");
+    context.SetReg(HLE::CpuRegister::Rdi, 0x7FFFFFFF);
+    context.SetReg(HLE::CpuRegister::Rsi, poolStatsAddress);
+    Require(invoke("rMyh97BU5pY") ==
+            errorValue(static_cast<int32_t>(0x80410109u)),
+        "NetGetMemoryPoolStats accepted an unknown pool id");
+
+    // NetPoolDestroy: removes the pool; subsequent destroy/stats fail EBADF.
+    context.SetReg(HLE::CpuRegister::Rdi, firstPoolId);
+    Require(invoke("K7RlrTkI-mw") == 0, "NetPoolDestroy failed for a live pool");
+    context.SetReg(HLE::CpuRegister::Rdi, firstPoolId);
+    Require(invoke("K7RlrTkI-mw") ==
+            errorValue(static_cast<int32_t>(0x80410109u)),
+        "NetPoolDestroy did not reject a destroyed pool");
+    context.SetReg(HLE::CpuRegister::Rdi, firstPoolId);
+    context.SetReg(HLE::CpuRegister::Rsi, poolStatsAddress);
+    Require(invoke("rMyh97BU5pY") ==
+            errorValue(static_cast<int32_t>(0x80410109u)),
+        "NetGetMemoryPoolStats still found a destroyed pool");
+    context.SetReg(HLE::CpuRegister::Rdi, secondPoolId);
+    context.SetReg(HLE::CpuRegister::Rsi, poolStatsAddress);
+    Require(invoke("rMyh97BU5pY") == 0 && readU64(poolStatsAddress) == 0x200000,
+        "NetGetMemoryPoolStats lookup by surviving pool id failed");
+    context.SetReg(HLE::CpuRegister::Rdi, thirdPoolId);
+    Require(invoke("K7RlrTkI-mw") == 0, "NetPoolDestroy failed for null-name pool");
+
+    // SslInit / Http2Init / NpWebApi2Initialize: create ids per SharpEmu.
+    context.SetReg(HLE::CpuRegister::Rdi, 0xC0000);
+    const uint64_t sslId = invoke("hdpVEUDFW3s");
+    Require(static_cast<int32_t>(sslId) > 0, "SslInit did not return a positive id");
+    context.SetReg(HLE::CpuRegister::Rdi, 0xC0000);
+    const uint64_t secondSslId = invoke("hdpVEUDFW3s");
+    Require(static_cast<int32_t>(secondSslId) > static_cast<int32_t>(sslId),
+        "SslInit ids did not advance");
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    Require(invoke("hdpVEUDFW3s") ==
+            errorValue(static_cast<int32_t>(0x8095F008u)),
+        "SslInit accepted zero pool size");
+
+    context.SetReg(HLE::CpuRegister::Rdi, static_cast<int32_t>(firstPoolId));
+    context.SetReg(HLE::CpuRegister::Rsi, static_cast<int32_t>(sslId));
+    context.SetReg(HLE::CpuRegister::Rdx, 0xC0000);
+    context.SetReg(HLE::CpuRegister::Rcx, 8);
+    const uint64_t http2Id = invoke("3JCe3lCbQ8A");
+    Require(static_cast<int32_t>(http2Id) > 0, "Http2Init did not return a positive id");
+    context.SetReg(HLE::CpuRegister::Rdi, static_cast<int32_t>(firstPoolId));
+    context.SetReg(HLE::CpuRegister::Rsi, static_cast<int32_t>(sslId));
+    context.SetReg(HLE::CpuRegister::Rdx, 0xC0000);
+    context.SetReg(HLE::CpuRegister::Rcx, 8);
+    const uint64_t secondHttp2Id = invoke("3JCe3lCbQ8A");
+    Require(static_cast<int32_t>(secondHttp2Id) > static_cast<int32_t>(http2Id),
+        "Http2Init ids did not advance");
+    context.SetReg(HLE::CpuRegister::Rdx, 0);
+    context.SetReg(HLE::CpuRegister::Rcx, 8);
+    Require(invoke("3JCe3lCbQ8A") ==
+            errorValue(static_cast<int32_t>(0x817B11FEu)),
+        "Http2Init accepted zero pool size");
+    context.SetReg(HLE::CpuRegister::Rdx, 0xC0000);
+    context.SetReg(HLE::CpuRegister::Rcx, 0);
+    Require(invoke("3JCe3lCbQ8A") ==
+            errorValue(static_cast<int32_t>(0x817B11FEu)),
+        "Http2Init accepted zero max requests");
+
+    context.SetReg(HLE::CpuRegister::Rdi, static_cast<int32_t>(http2Id));
+    context.SetReg(HLE::CpuRegister::Rsi, 0x80000);
+    const uint64_t webApi2Id = invoke("+o9816YQhqQ");
+    Require(static_cast<int32_t>(webApi2Id) > 0,
+        "NpWebApi2Initialize did not return a positive id");
+    context.SetReg(HLE::CpuRegister::Rdi, static_cast<int32_t>(http2Id));
+    context.SetReg(HLE::CpuRegister::Rsi, 0x80000);
+    const uint64_t secondWebApi2Id = invoke("+o9816YQhqQ");
+    Require(static_cast<int32_t>(secondWebApi2Id) > static_cast<int32_t>(webApi2Id),
+        "NpWebApi2Initialize ids did not advance");
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    Require(invoke("+o9816YQhqQ") ==
+            errorValue(static_cast<int32_t>(0x80553402u)),
+        "NpWebApi2Initialize accepted zero http context id");
+    context.SetReg(HLE::CpuRegister::Rdi, static_cast<int32_t>(http2Id));
+    context.SetReg(HLE::CpuRegister::Rsi, 0);
+    Require(invoke("+o9816YQhqQ") ==
+            errorValue(static_cast<int32_t>(0x80553402u)),
+        "NpWebApi2Initialize accepted zero pool size");
+
+    // NpSessionSignalingInitialize: SharpEmu accepts the param and returns 0.
+    context.SetReg(HLE::CpuRegister::Rdi, scratch + 0x220);
+    Require(invoke("ysmw6J-P8Ak") == 0,
+        "NpSessionSignalingInitialize(non-null) failed");
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    Require(invoke("ysmw6J-P8Ak") == 0,
+        "NpSessionSignalingInitialize(null) failed");
 
     // SystemServiceParamGetInt: writes default 0 and reports the asked id.
     const uint64_t systemParamOut = scratch + 0x160;

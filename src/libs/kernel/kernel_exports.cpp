@@ -211,9 +211,11 @@ std::shared_ptr<HostEventFlag> FindEventFlag(uint64_t handle) {
     return found == g_eventFlags.end() ? nullptr : found->second;
 }
 
-// The 11 sysmodule IDs observed in PPSA03390 startup, mapped to the libraries
+// The sysmodule IDs observed in PPSA03390 startup, mapped to the libraries
 // from psdevwiki. Unknown IDs stay NOT_FOUND. Exports below come from the
-// pinned KytyPS5 and SharpEmu reference export tables.
+// pinned KytyPS5 and SharpEmu reference export tables. Kyty and SharpEmu
+// accept any module ID as a successful load; 0x112 is added here after the
+// SSL/Http2/NpWebApi2 init cluster in the observed startup sequence.
 bool IsKnownSysmoduleId(uint64_t moduleId) {
     switch (moduleId & 0xFFFF) {
     case 0x83:  // libScePlayGo
@@ -226,6 +228,7 @@ bool IsKnownSysmoduleId(uint64_t moduleId) {
     case 0xba:  // libSceRandom
     case 0x105: // libSceNpUniversalDataSystem
     case 0x10d: // libScePlayerInvitationDialog
+    case 0x112: // observed init-cluster module load after NpWebApi2 init
     case 0x113: // libSceNpEntitlementAccess
         return true;
     default:

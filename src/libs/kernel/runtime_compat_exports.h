@@ -1593,7 +1593,15 @@ inline int CxaGuardAbort(CpuContext& ctx) {
 constexpr int32_t kNetCtlErrorInvalidAddress = static_cast<int32_t>(0x80412107u);
 constexpr int32_t kNetCtlErrorCallbackMax = static_cast<int32_t>(0x80412103u);
 constexpr int32_t kNpErrorInvalidArgument = static_cast<int32_t>(0x80550003u);
+constexpr int32_t kNpErrorSignedOut = static_cast<int32_t>(0x80550006u);
 constexpr int32_t kNpErrorInvalidSize = static_cast<int32_t>(0x80550011u);
+constexpr int32_t kNetErrorBadFileDescriptor = static_cast<int32_t>(0x80410109u);
+constexpr int32_t kNetErrorFault = static_cast<int32_t>(0x8041010Eu);
+constexpr int32_t kNetErrorInvalidArgument = static_cast<int32_t>(0x80410116u);
+constexpr int32_t kSslErrorOutOfSize = static_cast<int32_t>(0x8095F008u);
+constexpr int32_t kHttp2ErrorInvalidValue = static_cast<int32_t>(0x817B11FEu);
+constexpr int32_t kNpWebApi2ErrorInvalidArgument = static_cast<int32_t>(0x80553402u);
+constexpr int32_t kUserServiceErrorInvalidArgument = static_cast<int32_t>(0x80960005u);
 constexpr int32_t kNpEntitlementErrorParameter = static_cast<int32_t>(0x817D0002u);
 constexpr int32_t kSystemServiceErrorParameter = static_cast<int32_t>(0x80A10003u);
 constexpr int kNetCtlCallbackMax = 8;
@@ -1689,6 +1697,232 @@ inline int NpCreateAsyncRequest(CpuContext& ctx) {
     const int32_t requestId = nextRequestId.fetch_add(1, std::memory_order_relaxed);
     ctx.SetReg(CpuRegister::Rax,
         static_cast<uint64_t>(static_cast<uint32_t>(requestId)));
+    return 0;
+}
+
+inline std::mutex& NpRequestResultMutex() {
+    static std::mutex value;
+    return value;
+}
+
+inline std::map<int32_t, int32_t>& NpRequestResults() {
+    static std::map<int32_t, int32_t> value;
+    return value;
+}
+
+inline int NpCheckNpReachability(CpuContext& ctx) {
+    const int32_t requestId = static_cast<int32_t>(ctx[CpuRegister::Rdi]);
+    const int32_t userId = static_cast<int32_t>(ctx[CpuRegister::Rsi]);
+    if (requestId <= 0) return ctx.SetReturn(kNpErrorInvalidArgument);
+    // SharpEmu offline profile: the account is signed out, so reachability
+    // completes with SIGNED_OUT and records that result for sceNpPollAsync.
+    {
+        std::lock_guard<std::mutex> lock(NpRequestResultMutex());
+        NpRequestResults()[requestId] = kNpErrorSignedOut;
+    }
+    HleDiagnostics::WriteInfo(HleDiagnostic::ImportResolution,
+        "sceNpCheckNpReachability request_id=" + std::to_string(requestId) +
+        " user_id=0x" + [&] {
+            char text[16]{};
+            std::snprintf(text, sizeof(text), "%x", static_cast<uint32_t>(userId));
+            return std::string(text);
+        }() + " -> signed_out");
+    return ctx.SetReturn(kNpErrorSignedOut);
+}
+
+inline int UserServiceGetInitialUser(CpuContext& ctx) {
+    const uint64_t outUserIdAddress = ctx[CpuRegister::Rdi];
+    if (outUserIdAddress == 0) return ctx.SetReturn(kUserServiceErrorInvalidArgument);
+    // SharpEmu UserServiceExports.cs PrimaryUserId: retail user ids encode the
+    // local slot in 0x10000000 (slot 0); small emulator-local ids break Unity.
+    const int32_t userId = 0x10000000;
+    if (!Detail::Write(ctx, outUserIdAddress, &userId, sizeof(userId)))
+        return ctx.SetReturn(OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    HleDiagnostics::WriteInfo(HleDiagnostic::ImportResolution,
+        "sceUserServiceGetInitialUser -> 0x10000000");
+    ctx.SetReg(CpuRegister::Rax, 0);
+    return 0;
+}
+
+struct NetPoolInfo {
+    std::string name;
+    int32_t size = 0;
+    int32_t flags = 0;
+};
+
+inline std::mutex& NetPoolMutex() {
+    static std::mutex value;
+    return value;
+}
+
+inline std::map<int32_t, NetPoolInfo>& NetPools() {
+    static std::map<int32_t, NetPoolInfo> value;
+    return value;
+}
+
+inline int NetPoolCreate(CpuContext& ctx) {
+    const uint64_t nameAddress = ctx[CpuRegister::Rdi];
+    const int32_t size = static_cast<int32_t>(ctx[CpuRegister::Rsi]);
+    const int32_t flags = static_cast<int32_t>(ctx[CpuRegister::Rdx]);
+    if (size <= 0) return ctx.SetReturn(kNetErrorInvalidArgument);
+    std::string name;
+    if (nameAddress != 0 && !ctx.TryReadNullTerminatedUtf8(nameAddress, 256, name)) {
+        name.clear();
+    }
+    static std::atomic<int32_t> nextPoolId{0};
+    int32_t poolId = nextPoolId.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (poolId <= 0) poolId = nextPoolId.fetch_add(1, std::memory_order_relaxed) + 1;
+    {
+        std::lock_guard<std::mutex> lock(NetPoolMutex());
+        NetPools()[poolId] = {name, size, flags};
+    }
+    HleDiagnostics::WriteInfo(HleDiagnostic::ImportResolution,
+        "sceNetPoolCreate name='" + name + "' size=0x" + [&] {
+            char text[16]{};
+            std::snprintf(text, sizeof(text), "%x", static_cast<uint32_t>(size));
+            return std::string(text);
+        }() + " flags=0x" + [&] {
+            char text[16]{};
+            std::snprintf(text, sizeof(text), "%x", static_cast<uint32_t>(flags));
+            return std::string(text);
+        }() + " -> id=" + std::to_string(poolId));
+    ctx.SetReg(CpuRegister::Rax, static_cast<uint64_t>(static_cast<uint32_t>(poolId)));
+    return 0;
+}
+
+inline int NetPoolDestroy(CpuContext& ctx) {
+    const int32_t poolId = static_cast<int32_t>(ctx[CpuRegister::Rdi]);
+    {
+        std::lock_guard<std::mutex> lock(NetPoolMutex());
+        auto& pools = NetPools();
+        auto it = pools.find(poolId);
+        if (it == pools.end()) return ctx.SetReturn(kNetErrorBadFileDescriptor);
+        pools.erase(it);
+    }
+    ctx.SetReg(CpuRegister::Rax, 0);
+    return 0;
+}
+
+inline int NetGetMemoryPoolStats(CpuContext& ctx) {
+    const int32_t poolId = static_cast<int32_t>(ctx[CpuRegister::Rdi]);
+    const uint64_t statsAddress = ctx[CpuRegister::Rsi];
+    int32_t poolSize = 0;
+    {
+        std::lock_guard<std::mutex> lock(NetPoolMutex());
+        auto& pools = NetPools();
+        auto it = pools.find(poolId);
+        if (it == pools.end()) return ctx.SetReturn(kNetErrorBadFileDescriptor);
+        poolSize = it->second.size;
+    }
+    if (statsAddress == 0) return ctx.SetReturn(kNetErrorInvalidArgument);
+    // 32-byte SceNetMemoryPoolStats: pool_size at offset 0, peak/current zero.
+    uint8_t stats[32]{};
+    const uint64_t poolSize64 = static_cast<uint64_t>(poolSize);
+    std::memcpy(stats, &poolSize64, sizeof(poolSize64));
+    if (!Detail::Write(ctx, statsAddress, stats, sizeof(stats)))
+        return ctx.SetReturn(kNetErrorFault);
+    ctx.SetReg(CpuRegister::Rax, 0);
+    return 0;
+}
+
+inline std::mutex& SslContextMutex() {
+    static std::mutex value;
+    return value;
+}
+
+inline std::map<int32_t, uint64_t>& SslContexts() {
+    static std::map<int32_t, uint64_t> value;
+    return value;
+}
+
+inline int SslInit(CpuContext& ctx) {
+    const uint64_t poolSize = ctx[CpuRegister::Rdi];
+    if (poolSize == 0) return ctx.SetReturn(kSslErrorOutOfSize);
+    static std::atomic<int32_t> nextContextId{0};
+    int32_t contextId = nextContextId.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (contextId <= 0) contextId = nextContextId.fetch_add(1, std::memory_order_relaxed) + 1;
+    {
+        std::lock_guard<std::mutex> lock(SslContextMutex());
+        SslContexts()[contextId] = poolSize;
+    }
+    HleDiagnostics::WriteInfo(HleDiagnostic::ImportResolution,
+        "sceSslInit pool_size=" + std::to_string(poolSize) +
+        " -> id=" + std::to_string(contextId));
+    ctx.SetReg(CpuRegister::Rax, static_cast<uint64_t>(static_cast<uint32_t>(contextId)));
+    return 0;
+}
+
+inline std::mutex& Http2ContextMutex() {
+    static std::mutex value;
+    return value;
+}
+
+inline std::map<int32_t, uint64_t>& Http2Contexts() {
+    static std::map<int32_t, uint64_t> value;
+    return value;
+}
+
+inline int Http2Init(CpuContext& ctx) {
+    const int32_t netId = static_cast<int32_t>(ctx[CpuRegister::Rdi]);
+    const int32_t sslId = static_cast<int32_t>(ctx[CpuRegister::Rsi]);
+    const uint64_t poolSize = ctx[CpuRegister::Rdx];
+    const int32_t maxRequests = static_cast<int32_t>(ctx[CpuRegister::Rcx]);
+    if (poolSize == 0 || maxRequests <= 0) return ctx.SetReturn(kHttp2ErrorInvalidValue);
+    static std::atomic<int32_t> nextContextId{0};
+    int32_t contextId = nextContextId.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (contextId <= 0) contextId = nextContextId.fetch_add(1, std::memory_order_relaxed) + 1;
+    {
+        std::lock_guard<std::mutex> lock(Http2ContextMutex());
+        Http2Contexts()[contextId] = poolSize;
+    }
+    HleDiagnostics::WriteInfo(HleDiagnostic::ImportResolution,
+        "sceHttp2Init net_id=" + std::to_string(netId) +
+        " ssl_id=" + std::to_string(sslId) +
+        " pool_size=" + std::to_string(poolSize) +
+        " max_requests=" + std::to_string(maxRequests) +
+        " -> id=" + std::to_string(contextId));
+    ctx.SetReg(CpuRegister::Rax, static_cast<uint64_t>(static_cast<uint32_t>(contextId)));
+    return 0;
+}
+
+inline std::mutex& NpWebApi2ContextMutex() {
+    static std::mutex value;
+    return value;
+}
+
+inline std::map<int32_t, uint64_t>& NpWebApi2Contexts() {
+    static std::map<int32_t, uint64_t> value;
+    return value;
+}
+
+inline int NpWebApi2Initialize(CpuContext& ctx) {
+    const int32_t httpContextId = static_cast<int32_t>(ctx[CpuRegister::Rdi]);
+    const uint64_t poolSize = ctx[CpuRegister::Rsi];
+    if (httpContextId <= 0 || poolSize == 0) {
+        return ctx.SetReturn(kNpWebApi2ErrorInvalidArgument);
+    }
+    static std::atomic<int32_t> nextContextId{0};
+    int32_t contextId = nextContextId.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (contextId <= 0) contextId = nextContextId.fetch_add(1, std::memory_order_relaxed) + 1;
+    {
+        std::lock_guard<std::mutex> lock(NpWebApi2ContextMutex());
+        NpWebApi2Contexts()[contextId] = poolSize;
+    }
+    HleDiagnostics::WriteInfo(HleDiagnostic::ImportResolution,
+        "sceNpWebApi2Initialize http_context_id=" + std::to_string(httpContextId) +
+        " pool_size=" + std::to_string(poolSize) +
+        " -> id=" + std::to_string(contextId));
+    ctx.SetReg(CpuRegister::Rax, static_cast<uint64_t>(static_cast<uint32_t>(contextId)));
+    return 0;
+}
+
+inline int NpSessionSignalingInitialize(CpuContext& ctx) {
+    // SharpEmu NpSessionSignalingExports.cs returns OK unconditionally;
+    // Kyty only rejects a duplicate init without real signaling traffic.
+    (void)ctx[CpuRegister::Rdi];
+    HleDiagnostics::WriteInfo(HleDiagnostic::ImportResolution,
+        "sceNpSessionSignalingInitialize -> 0");
+    ctx.SetReg(CpuRegister::Rax, 0);
     return 0;
 }
 
@@ -3478,9 +3712,29 @@ namespace DirectV2 {
 // Reference layout (SharpEmu GuestMemoryLayout): 16 GiB direct memory plus
 // 448 MiB flexible memory. The values are guest physical accounting, not host
 // commit charge; the backing store commits pages only when they are touched.
+// LAYRA_DIRECT_MEMORY_SIZE is a diagnostic-only override (bytes, decimal or
+// 0x hex) and leaves the default at 16 GiB when unset or invalid.
 constexpr uint64_t kDirectBytes = 16ull * 1024ull * 1024ull * 1024ull;
 constexpr uint64_t kFlexibleBytes = 448ull * 1024ull * 1024ull;
-constexpr uint64_t kBackingBytes = kDirectBytes + kFlexibleBytes;
+inline uint64_t ParseDirectBytes() {
+    const char* text = std::getenv("LAYRA_DIRECT_MEMORY_SIZE");
+    if (text == nullptr || text[0] == '\0') return kDirectBytes;
+    errno = 0;
+    char* end = nullptr;
+    const unsigned long long parsed = std::strtoull(text, &end, 0);
+    if (errno != 0 || end == text || *end != '\0' || parsed == 0 ||
+        parsed > (std::numeric_limits<uint64_t>::max)() - kFlexibleBytes) {
+        return kDirectBytes;
+    }
+    return static_cast<uint64_t>(parsed);
+}
+inline uint64_t DirectBytes() {
+    static const uint64_t value = ParseDirectBytes();
+    return value;
+}
+inline uint64_t BackingBytes() {
+    return DirectBytes() + kFlexibleBytes;
+}
 constexpr uint64_t kPage = 0x4000;
 constexpr uint64_t kVirtualBase = 0x0000000200000000ull;
 constexpr uint64_t kVirtualLimit = 0x0000000600000000ull;
@@ -3516,7 +3770,7 @@ struct View {
 struct FlexibleRegion {
     uint64_t virtualAddress = 0;
     uint64_t length = 0;
-    uint64_t backingOffset = 0; // relative to kDirectBytes
+    uint64_t backingOffset = 0; // relative to DirectBytes()
 };
 
 struct Pool {
@@ -3528,7 +3782,7 @@ struct Pool {
     uint64_t flexibleUsed = 0;
 
     Pool() {
-        freeRanges.push_back({0, kDirectBytes});
+        freeRanges.push_back({0, DirectBytes()});
         flexibleFree.push_back({0, kFlexibleBytes});
     }
 };
@@ -3673,7 +3927,8 @@ inline bool TryAllocateLocked(uint64_t searchStart, uint64_t searchEnd,
 }
 
 inline bool CoveredLocked(uint64_t start, uint64_t length) {
-    if (length == 0 || start > kDirectBytes || length > kDirectBytes - start) return false;
+    const uint64_t directBytes = DirectBytes();
+    if (length == 0 || start > directBytes || length > directBytes - start) return false;
     auto& allocations = PoolState().allocations;
     uint64_t current = start;
     const uint64_t end = start + length;
@@ -3830,7 +4085,7 @@ inline bool IsFreeOrReserved(CpuContext& ctx, uint64_t address, uint64_t length)
 }
 
 inline int GetSize(CpuContext& ctx) {
-    ctx.SetReg(CpuRegister::Rax, kDirectBytes);
+    ctx.SetReg(CpuRegister::Rax, DirectBytes());
     return 0;
 }
 
@@ -3840,7 +4095,8 @@ inline int AllocateImpl(CpuContext& ctx, const char* operation, uint64_t length,
     if (length == 0 || outAddress == 0) return Fail(ctx, kInvalidArgument);
     if (alignment == 0) alignment = kPage;
     if (!IsPowerOfTwo(alignment) || alignment < 0x1000) return Fail(ctx, kInvalidArgument);
-    if (searchEnd == 0 || searchEnd > kDirectBytes) searchEnd = kDirectBytes;
+    const uint64_t directBytes = DirectBytes();
+    if (searchEnd == 0 || searchEnd > directBytes) searchEnd = directBytes;
     if (searchStart >= searchEnd) searchStart = 0;
     uint64_t selected = 0;
     {
@@ -3897,7 +4153,7 @@ inline int Allocate(CpuContext& ctx) {
     const int32_t memoryType = static_cast<int32_t>(ctx[CpuRegister::R8]);
     const uint64_t outAddress = ctx[CpuRegister::R9];
     const uint64_t start = searchStart < 0 ? 0 : static_cast<uint64_t>(searchStart);
-    const uint64_t end = searchEnd <= 0 ? kDirectBytes : static_cast<uint64_t>(searchEnd);
+    const uint64_t end = searchEnd <= 0 ? DirectBytes() : static_cast<uint64_t>(searchEnd);
     return AllocateImpl(ctx, "sceKernelAllocateDirectMemory", length, alignment,
         memoryType, outAddress, start, end);
 }
@@ -3908,7 +4164,7 @@ inline int AllocateMain(CpuContext& ctx) {
     const int32_t memoryType = static_cast<int32_t>(ctx[CpuRegister::Rdx]);
     const uint64_t outAddress = ctx[CpuRegister::Rcx];
     return AllocateImpl(ctx, "sceKernelAllocateMainDirectMemory", length, alignment,
-        memoryType, outAddress, 0, kDirectBytes);
+        memoryType, outAddress, 0, DirectBytes());
 }
 
 inline int Available(CpuContext& ctx) {
@@ -3929,7 +4185,7 @@ inline int Available(CpuContext& ctx) {
             !Detail::Write(ctx, outSize, &zero, sizeof(zero))) return Fail(ctx, kMemoryFault);
         if (searchStartRaw < 0 || searchEndRaw < 0) return Fail(ctx, kInvalidArgument);
         const uint64_t searchStart = static_cast<uint64_t>(searchStartRaw);
-        const uint64_t searchEnd = (std::min)(static_cast<uint64_t>(searchEndRaw), kDirectBytes);
+        const uint64_t searchEnd = (std::min)(static_cast<uint64_t>(searchEndRaw), DirectBytes());
         if (searchStart >= searchEnd) return Fail(ctx, kNoSpace);
         uint64_t address = 0, length = 0;
         {
@@ -3956,9 +4212,10 @@ inline int Available(CpuContext& ctx) {
 inline int MapImpl(CpuContext& ctx, uint64_t outPointer, uint64_t length,
                    uint64_t protectionValue, uint64_t flags, uint64_t physical,
                    uint64_t alignment, int32_t memoryType, bool inheritType) {
+    const uint64_t directBytes = DirectBytes();
     if (outPointer == 0 || length == 0 || (length & (kPage - 1)) != 0 ||
-        (physical & (kPage - 1)) != 0 || physical > kDirectBytes ||
-        length > kDirectBytes - physical) return Fail(ctx, kInvalidArgument);
+        (physical & (kPage - 1)) != 0 || physical > directBytes ||
+        length > directBytes - physical) return Fail(ctx, kInvalidArgument);
     if (alignment == 0) alignment = kPage;
     if (!IsPowerOfTwo(alignment) || alignment < 0x1000) return Fail(ctx, kInvalidArgument);
     Layra::Core::Loader::ProgramHeaderFlags protection = Layra::Core::Loader::ProgramHeaderFlags::None;
@@ -4007,7 +4264,7 @@ inline int MapImpl(CpuContext& ctx, uint64_t outPointer, uint64_t length,
             NextVirtual() = candidate + length;
         }
     }
-    if (!ctx.Memory().InitializeDirectBacking(kBackingBytes)) return Fail(ctx, kNoSpace);
+    if (!ctx.Memory().InitializeDirectBacking(BackingBytes())) return Fail(ctx, kNoSpace);
     if (!ctx.Memory().MapBacked(selected, length, physical, protection)) return Fail(ctx, kNoSpace);
     {
         std::lock_guard<std::mutex> lock(PoolMutex());
@@ -4252,11 +4509,11 @@ inline int MapNamedFlexibleMemory(CpuContext& ctx) {
         std::lock_guard<std::mutex> lock(PoolMutex());
         FreeFlexibleBackingLocked(backingOffset, length);
     };
-    if (!ctx.Memory().InitializeDirectBacking(kBackingBytes)) {
+    if (!ctx.Memory().InitializeDirectBacking(BackingBytes())) {
         rollbackBacking();
         return Fail(ctx, kNoSpace);
     }
-    if (!ctx.Memory().MapBacked(selected, length, kDirectBytes + backingOffset, protection)) {
+    if (!ctx.Memory().MapBacked(selected, length, DirectBytes() + backingOffset, protection)) {
         rollbackBacking();
         return Fail(ctx, kNoSpace);
     }
@@ -4632,8 +4889,17 @@ inline void Register(ModuleManager& manager) {
     manager.RegisterExport({"m87BHxt-H60", "sceNpGameIntentInitialize", "libSceNpGameIntent", gen, NpGameIntentInitialize});
     manager.RegisterExport({"uoUpLGNkygk", "sceCommonDialogInitialize", "libSceCommonDialog", gen, CommonDialogInitialize});
     manager.RegisterExport({"UJ+Z7Q+4ck0", "sceNetCtlRegisterCallback", "libSceNetCtl", gen, NetCtlRegisterCallback});
+    manager.RegisterExport({"dgJBaeJnGpo", "sceNetPoolCreate", "libSceNet", gen, NetPoolCreate});
+    manager.RegisterExport({"K7RlrTkI-mw", "sceNetPoolDestroy", "libSceNet", gen, NetPoolDestroy});
+    manager.RegisterExport({"rMyh97BU5pY", "sceNetGetMemoryPoolStats", "libSceNet", gen, NetGetMemoryPoolStats});
+    manager.RegisterExport({"hdpVEUDFW3s", "sceSslInit", "libSceSsl", gen, SslInit});
+    manager.RegisterExport({"3JCe3lCbQ8A", "sceHttp2Init", "libSceHttp2", gen, Http2Init});
+    manager.RegisterExport({"+o9816YQhqQ", "sceNpWebApi2Initialize", "libSceNpWebApi2", gen, NpWebApi2Initialize});
+    manager.RegisterExport({"ysmw6J-P8Ak", "sceNpSessionSignalingInitialize", "libSceNpSessionSignaling", gen, NpSessionSignalingInitialize});
+    manager.RegisterExport({"CdWp0oHWGr0", "sceUserServiceGetInitialUser", "libSceUserService", gen, UserServiceGetInitialUser});
     manager.RegisterExport({"lPDO62PpJIA", "sceNpEntitlementAccessGetSkuFlag", "libSceNpEntitlementAccess", gen, NpEntitlementAccessGetSkuFlag});
     manager.RegisterExport({"eiqMCt9UshI", "sceNpCreateAsyncRequest", "libSceNpManager", gen, NpCreateAsyncRequest});
+    manager.RegisterExport({"KfGZg2y73oM", "sceNpCheckNpReachability", "libSceNpManager", gen, NpCheckNpReachability});
     manager.RegisterExport({"fZo48un7LK4", "sceSystemServiceParamGetInt", "libSceSystemService", gen, SystemServiceParamGetInt});
 }
 
