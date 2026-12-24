@@ -6,6 +6,7 @@
 #include "../../logging/log.h"
 #include "../loader/self_loader.h"
 #include "../loader/image_probe.h"
+#include "../loader/module_registry.h"
 #include "../loader/guest_tls.h"
 #include "../../libs/kernel/kernel_exports.h"
 #include "../../libs/kernel/kernel_file_exports.h"
@@ -258,6 +259,7 @@ bool LayraRuntime::Shutdown() {
     if (guestFileSystem_) guestFileSystem_->Reset();
     Libs::VideoOut::VideoOutService::Instance().Reset();
     guestModules_.Clear();
+    Loader::ModuleRegistry::Instance().Reset();
     if (virtualMemory_) virtualMemory_->Clear();
     EmitDiagnostic("runtime", "shutdown", "explicit runtime shutdown finished",
         {{"retained_workers", "false"},
@@ -402,6 +404,7 @@ LayraRuntime::LoadedProcess LayraRuntime::LoadImage(const std::string& ebootPath
     }
     selfLoader_->BeginProcessLoad(*virtualMemory_);
     guestModules_.Clear();
+    Loader::ModuleRegistry::Instance().Reset();
     {
         std::string dataSymbolError;
         if (!hleDataSymbols_.Initialize(*virtualMemory_,
@@ -706,7 +709,10 @@ LayraRuntime::LoadedProcess LayraRuntime::LoadImage(const std::string& ebootPath
             module.tlsAlignment = image->TlsAlignment();
             const std::string loadedPathKey = normalizedPath(pending.path);
             const std::string loadedModuleName = module.name;
+            const bool systemModule = isSystemModule(pending.path.filename().string());
             guestModules_.Add(std::move(module));
+            Loader::ModuleRegistry::Instance().RegisterModule(
+                pending.path.string(), image, false, systemModule);
             for (const auto& [alias, aliasPath] : aliasesByName) {
                 if (aliasPath == loadedPathKey) {
                     guestModules_.AddAlias(alias, loadedModuleName);
@@ -751,17 +757,21 @@ LayraRuntime::LoadedProcess LayraRuntime::LoadImage(const std::string& ebootPath
             if (isHleLibrary(*it) && !guestLibcDependency) it = mainModule.dependencies.erase(it); else ++it;
         }
         guestModules_.Add(std::move(mainModule));
+        Loader::ModuleRegistry::Instance().RegisterModule(
+            path.string(), process.mainImage, true, false);
         LOG_INFO("MODULE", "Loaded guest module graph size=" + std::to_string(guestModules_.Size()));
         return process;
     } catch (const std::exception& error) {
         LOG_ERROR("MODULE", std::string("Rolling back guest module load: ") + error.what());
         virtualMemory_->Clear();
         guestModules_.Clear();
+        Loader::ModuleRegistry::Instance().Reset();
         throw;
     } catch (...) {
         LOG_ERROR("MODULE", "Rolling back guest module load after an unknown exception.");
         virtualMemory_->Clear();
         guestModules_.Clear();
+        Loader::ModuleRegistry::Instance().Reset();
         throw;
     }
 }
@@ -1109,6 +1119,7 @@ RuntimeExecutionResult LayraRuntime::ExecuteReserved(
                 EmitDiagnostic("runtime", "shutdown", "guest memory clear started", {});
                 virtualMemory_->Clear();
                 guestModules_.Clear();
+                Loader::ModuleRegistry::Instance().Reset();
                 EmitDiagnostic("runtime", "shutdown", "guest memory clear finished", {});
             } else {
                 retainVirtualMemoryForWorkers_ = true;

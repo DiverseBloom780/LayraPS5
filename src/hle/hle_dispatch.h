@@ -34,6 +34,10 @@ inline HleInvocationResult InvokeHleHandler(const ExportedFunction& exportFuncti
     const uint64_t traceRcx = context.GetReg(CpuRegister::Rcx);
     const uint64_t traceR8 = context.GetReg(CpuRegister::R8);
     const uint64_t traceR9 = context.GetReg(CpuRegister::R9);
+    uint64_t traceCaller = 0;
+    if (traceCalls) {
+        (void)context.TryReadUInt64(context.GetReg(CpuRegister::Rsp), traceCaller);
+    }
     try {
         const int fallbackResult = exportFunction.handler(context);
         if (!context.WasRaxWritten()) {
@@ -56,7 +60,7 @@ inline HleInvocationResult InvokeHleHandler(const ExportedFunction& exportFuncti
                         static_cast<unsigned long long>(context.GetReg(CpuRegister::Rax)));
                 }
             }
-            std::fprintf(stderr, "[HLE_TRACE] %s %s args=%llx,%llx,%llx,%llx,%llx,%llx rax=%llx\n",
+            std::fprintf(stderr, "[HLE_TRACE] %s %s args=%llx,%llx,%llx,%llx,%llx,%llx rax=%llx thread=%llu caller=0x%llx\n",
                 exportFunction.libraryName.c_str(), exportFunction.name.c_str(),
                 static_cast<unsigned long long>(traceRdi),
                 static_cast<unsigned long long>(traceRsi),
@@ -64,7 +68,9 @@ inline HleInvocationResult InvokeHleHandler(const ExportedFunction& exportFuncti
                 static_cast<unsigned long long>(traceRcx),
                 static_cast<unsigned long long>(traceR8),
                 static_cast<unsigned long long>(traceR9),
-                static_cast<unsigned long long>(context.GetReg(CpuRegister::Rax)));
+                static_cast<unsigned long long>(context.GetReg(CpuRegister::Rax)),
+                static_cast<unsigned long long>(context.guestThreadId),
+                static_cast<unsigned long long>(traceCaller));
             std::fflush(stderr);
         }
     } catch (const std::exception& error) {

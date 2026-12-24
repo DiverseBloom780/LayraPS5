@@ -7,6 +7,7 @@
 #include "hle/hle_data_symbols.h"
 #include "core/memory/virtual_memory.h"
 #include "core/loader/guest_tls.h"
+#include "core/loader/module_registry.h"
 #include "libs/kernel/kernel_exports.h"
 #include "libs/kernel/runtime_compat_exports.h"
 #include "libs/libc_internal/libc_internal_exports.h"
@@ -245,6 +246,396 @@ void TestRegisteredExports() {
     Libs::Kernel::KernelExports::ResetProcessState();
     Require(Libs::Kernel::KernelExports::GetProcessState().rtldThreadAtexitCount == 0,
             "ResetProcessState did not clear the rtld thread atexit count");
+}
+
+void TestUtcLocaltimeConversion() {
+    using namespace Libs::Kernel::RuntimeCompat;
+    HLE::ModuleManager manager;
+    Libs::Kernel::RuntimeCompat::Register(manager);
+    HLE::ExportedFunction forwardExport;
+    HLE::ExportedFunction inverseExport;
+    Require(manager.TryGetExport("-o5uEDpN+oY", HLE::Generation::Gen5, forwardExport),
+        "sceKernelConvertUtcToLocaltime was not registered");
+    Require(manager.TryGetExport("0NTHN1NKONI", HLE::Generation::Gen5, inverseExport),
+        "sceKernelConvertLocaltimeToUtc was not registered");
+    Require(forwardExport.name == "sceKernelConvertUtcToLocaltime" &&
+            inverseExport.name == "sceKernelConvertLocaltimeToUtc",
+        "convert exports have unexpected names");
+
+    constexpr int64_t kWinterUtc = 1705320000LL; // 2024-01-15 12:00:00 UTC
+    constexpr int64_t kSummerUtc = 1721044800LL; // 2024-07-15 12:00:00 UTC
+    const Detail::HostTimezone easternStandard{-18000, 0};
+    const Detail::HostTimezone easternDaylight{-18000, 3600};
+    const Detail::HostTimezone positiveEast{7200, 0};
+    Require(Detail::UtcToLocalWithZone(kWinterUtc, easternStandard) == kWinterUtc - 18000,
+        "negative east offset sign is inverted");
+    Require(Detail::UtcToLocalWithZone(kSummerUtc, easternDaylight) == kSummerUtc - 14400,
+        "DST offset was not added to the standard offset");
+    Require(Detail::UtcToLocalWithZone(kWinterUtc, positiveEast) == kWinterUtc + 7200,
+        "positive east offset sign is inverted");
+    Detail::GuestTimesec sample{};
+    Detail::FillTimesec(kSummerUtc, easternDaylight, sample);
+    Require(sizeof(sample) == 16 && sample.westSec == static_cast<uint32_t>(-18000) &&
+            sample.dstSec == 3600,
+        "timesec layout or DST fields are wrong");
+    Detail::FillTimesec(kWinterUtc, easternStandard, sample);
+    Require(sample.westSec == static_cast<uint32_t>(-18000) && sample.dstSec == 0,
+        "standard-time timesec fields are wrong");
+    Require(Detail::LocalToUtcWithZone(
+            Detail::UtcToLocalWithZone(kSummerUtc, easternDaylight), easternDaylight) == kSummerUtc,
+        "deterministic local/UTC round-trip failed");
+
+    TestMemory memory;
+    memory.Map(TestMemory::kBase, 0x1000, 0, nullptr, 0,
+        Core::Loader::ProgramHeaderFlags::Read | Core::Loader::ProgramHeaderFlags::Write);
+    HLE::CpuContext context(memory, HLE::Generation::Gen5);
+    const uint64_t localAddress = TestMemory::kBase + 0x100;
+    const uint64_t timesecAddress = TestMemory::kBase + 0x180;
+    const uint64_t dstSecondsAddress = TestMemory::kBase + 0x200;
+    const uint64_t inverseUtcAddress = TestMemory::kBase + 0x240;
+    const uint64_t inverseTimesecAddress = TestMemory::kBase + 0x280;
+    const uint64_t inverseDstAddress = TestMemory::kBase + 0x2C0;
+    const uint64_t badTailAddress = TestMemory::kBase + 0xFF8;
+    const uint64_t badDstAddress = TestMemory::kBase + 0xFFC;
+
+    const auto writeBytes = [&](uint64_t address, const void* source, size_t size) {
+        Require(memory.TryWrite(address, static_cast<const uint8_t*>(source), size),
+            "could not seed test memory");
+    };
+    const auto readBytes = [&](uint64_t address, void* destination, size_t size) {
+        Require(memory.TryRead(address, static_cast<uint8_t*>(destination), size),
+            "could not read test memory");
+    };
+    const auto callForward = [&](int64_t utc, uint64_t local, uint64_t timesec, uint64_t dst) {
+        context.SetReg(HLE::CpuRegister::Rdi, static_cast<uint64_t>(utc));
+        context.SetReg(HLE::CpuRegister::Rsi, local);
+        context.SetReg(HLE::CpuRegister::Rdx, timesec);
+        context.SetReg(HLE::CpuRegister::Rcx, dst);
+        return HLE::InvokeHleHandler(forwardExport, context);
+    };
+    const auto callInverse = [&](int64_t local, uint64_t utc, uint64_t timesec, uint64_t dst) {
+        context.SetReg(HLE::CpuRegister::Rdi, static_cast<uint64_t>(local));
+        context.SetReg(HLE::CpuRegister::Rsi, 0);
+        context.SetReg(HLE::CpuRegister::Rdx, utc);
+        context.SetReg(HLE::CpuRegister::Rcx, timesec);
+        context.SetReg(HLE::CpuRegister::R8, dst);
+        return HLE::InvokeHleHandler(inverseExport, context);
+    };
+    const auto expectError = [&](const HLE::HleInvocationResult& result, int32_t code,
+                                 const char* message) {
+        Require(!result.threw && static_cast<int32_t>(result.guestRax) == code, message);
+    };
+
+    const std::array<uint8_t, 16> zeroTimesec{};
+    for (const int64_t utc : {kWinterUtc, kSummerUtc}) {
+        Detail::HostTimezone expectedZone{};
+        Require(Detail::HostTimezoneAtUtc(utc, expectedZone),
+            "host timezone lookup failed for test instant");
+        const int64_t expectedLocal = Detail::UtcToLocalWithZone(utc, expectedZone);
+        const int64_t sentinel = 0x1122334455667788LL;
+        writeBytes(localAddress, &sentinel, sizeof(sentinel));
+        writeBytes(timesecAddress, zeroTimesec.data(), zeroTimesec.size());
+        const auto forward = callForward(utc, localAddress, timesecAddress, dstSecondsAddress);
+        Require(!forward.threw && forward.guestRax == 0,
+            "sceKernelConvertUtcToLocaltime failed on a valid call");
+        int64_t localValue = 0;
+        Detail::GuestTimesec timesec{};
+        int64_t dstValue = 0;
+        readBytes(localAddress, &localValue, sizeof(localValue));
+        readBytes(timesecAddress, &timesec, sizeof(timesec));
+        readBytes(dstSecondsAddress, &dstValue, sizeof(dstValue));
+        Require(localValue == expectedLocal,
+            "converted local time disagrees with the host timezone at the instant");
+        Require(timesec.t == utc, "timesec.t did not preserve the UTC instant");
+        Require(static_cast<int32_t>(timesec.westSec) == expectedZone.standardEastSeconds,
+            "timesec west_sec is not the standard offset east of UTC");
+        Require(static_cast<int32_t>(timesec.dstSec) == expectedZone.dstSeconds,
+            "timesec dst_sec is not the DST seconds in effect");
+        Require(dstValue == expectedZone.dstSeconds,
+            "dst_seconds output did not match the DST seconds in effect");
+
+        const int64_t utcSentinel = 0x0102030405060708LL;
+        writeBytes(inverseUtcAddress, &utcSentinel, sizeof(utcSentinel));
+        writeBytes(inverseTimesecAddress, zeroTimesec.data(), zeroTimesec.size());
+        const int32_t inverseDstSentinel = -12345;
+        writeBytes(inverseDstAddress, &inverseDstSentinel, sizeof(inverseDstSentinel));
+        const auto inverse = callInverse(localValue, inverseUtcAddress,
+            inverseTimesecAddress, inverseDstAddress);
+        Require(!inverse.threw && inverse.guestRax == 0,
+            "sceKernelConvertLocaltimeToUtc failed on a round-trip call");
+        int64_t utcValue = 0;
+        Detail::GuestTimesec inverseTimesec{};
+        int32_t inverseDst = 0;
+        readBytes(inverseUtcAddress, &utcValue, sizeof(utcValue));
+        readBytes(inverseTimesecAddress, &inverseTimesec, sizeof(inverseTimesec));
+        readBytes(inverseDstAddress, &inverseDst, sizeof(inverseDst));
+        Require(utcValue == utc, "local-to-UTC round-trip changed the UTC instant");
+        Require(inverseTimesec.t == utc && inverseTimesec.westSec == timesec.westSec &&
+                inverseTimesec.dstSec == timesec.dstSec,
+            "inverse timesec fields do not match the forward conversion");
+        Require(inverseDst == expectedZone.dstSeconds,
+            "inverse dst_seconds output is wrong");
+    }
+
+    // Optional rcx=0 is accepted, as the retail libc caller passes zero.
+    writeBytes(localAddress, zeroTimesec.data(), 8);
+    writeBytes(timesecAddress, zeroTimesec.data(), 16);
+    auto result = callForward(kWinterUtc, localAddress, timesecAddress, 0);
+    Require(!result.threw && result.guestRax == 0,
+        "sceKernelConvertUtcToLocaltime rejected a null optional dst pointer");
+    writeBytes(inverseUtcAddress, zeroTimesec.data(), 8);
+    writeBytes(inverseTimesecAddress, zeroTimesec.data(), 16);
+    result = callInverse(kWinterUtc, inverseUtcAddress, inverseTimesecAddress,
+        inverseDstAddress);
+    Require(!result.threw && result.guestRax == 0,
+        "inverse conversion failed with a null rsi reserved argument");
+
+    const int64_t localSentinel = 0x0F1E2D3C4B5A6978LL;
+    const std::array<uint8_t, 16> timesecSentinel = {
+        0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+        0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F};
+    const std::array<uint8_t, 8> tailSentinel = {
+        0x10, 0x11, 0x12, 0x13, 0x10, 0x11, 0x12, 0x13};
+    const auto resetSentinels = [&]() {
+        writeBytes(localAddress, &localSentinel, sizeof(localSentinel));
+        writeBytes(timesecAddress, timesecSentinel.data(), timesecSentinel.size());
+        writeBytes(dstSecondsAddress, &localSentinel, sizeof(localSentinel));
+        writeBytes(badTailAddress, timesecSentinel.data(), 8);
+        writeBytes(badDstAddress, timesecSentinel.data(), 4);
+    };
+    const auto requireForwardUntouched = [&](const char* message) {
+        int64_t localValue = 0;
+        std::array<uint8_t, 16> timesecValue{};
+        int64_t dstValue = 0;
+        readBytes(localAddress, &localValue, sizeof(localValue));
+        readBytes(timesecAddress, timesecValue.data(), timesecValue.size());
+        readBytes(dstSecondsAddress, &dstValue, sizeof(dstValue));
+        std::array<uint8_t, 8> tailValue{};
+        readBytes(badTailAddress, tailValue.data(), tailValue.size());
+        std::array<uint8_t, 4> dstTailValue{};
+        readBytes(badDstAddress, dstTailValue.data(), dstTailValue.size());
+        Require(localValue == localSentinel, std::string(message) + ": local");
+        Require(timesecValue == timesecSentinel, std::string(message) + ": timesec");
+        Require(dstValue == localSentinel, std::string(message) + ": dst");
+        Require(tailValue == tailSentinel, std::string(message) + ": tail");
+        Require(std::memcmp(dstTailValue.data(), timesecSentinel.data(), dstTailValue.size()) == 0,
+            std::string(message) + ": dst tail");
+    };
+
+    resetSentinels();
+    result = callForward(kWinterUtc, 0, timesecAddress, 0);
+    expectError(result, Detail::kErrorEfault, "null local_time did not return EFAULT");
+    requireForwardUntouched("null local_time wrote partial output");
+
+    resetSentinels();
+    result = callForward(kWinterUtc, localAddress, 0, 0);
+    expectError(result, Detail::kErrorEfault, "null timesec did not return EFAULT");
+    requireForwardUntouched("null timesec wrote partial output");
+
+    resetSentinels();
+    result = callForward(kWinterUtc, localAddress, badTailAddress, 0);
+    expectError(result, Detail::kErrorEfault, "cross-page timesec did not return EFAULT");
+    requireForwardUntouched("cross-page timesec wrote partial output");
+
+    resetSentinels();
+    result = callForward(kWinterUtc, localAddress, timesecAddress, badDstAddress);
+    expectError(result, Detail::kErrorEfault, "bad optional dst pointer did not return EFAULT");
+    requireForwardUntouched("bad optional dst pointer wrote partial output");
+
+    resetSentinels();
+    result = callForward(kWinterUtc, 0x900000u, timesecAddress, 0);
+    expectError(result, Detail::kErrorEfault, "unmapped local_time did not return EFAULT");
+    requireForwardUntouched("unmapped local_time wrote partial output");
+
+    const int64_t inverseUtcSentinel = 0x7766554433221100LL;
+    writeBytes(inverseUtcAddress, &inverseUtcSentinel, sizeof(inverseUtcSentinel));
+    writeBytes(inverseTimesecAddress, timesecSentinel.data(), timesecSentinel.size());
+    result = callInverse(kWinterUtc, 0, inverseTimesecAddress, inverseDstAddress);
+    expectError(result, Detail::kErrorEfault, "inverse null utc pointer did not return EFAULT");
+    std::array<uint8_t, 16> inverseTimesecValue{};
+    readBytes(inverseTimesecAddress, inverseTimesecValue.data(), inverseTimesecValue.size());
+    Require(inverseTimesecValue == timesecSentinel, "inverse null utc wrote partial output");
+
+    writeBytes(inverseUtcAddress, &inverseUtcSentinel, sizeof(inverseUtcSentinel));
+    result = callInverse(kWinterUtc, inverseUtcAddress, 0, inverseDstAddress);
+    expectError(result, Detail::kErrorEfault, "inverse null timesec pointer did not return EFAULT");
+    int64_t inverseUtcValue = 0;
+    readBytes(inverseUtcAddress, &inverseUtcValue, sizeof(inverseUtcValue));
+    Require(inverseUtcValue == inverseUtcSentinel, "inverse null timesec wrote partial output");
+}
+
+void TestGetModuleInfoFromAddr() {
+    using namespace Libs::Kernel::RuntimeCompat;
+    HLE::ModuleManager manager;
+    Libs::Kernel::RuntimeCompat::Register(manager);
+    HLE::ExportedFunction infoExport;
+    Require(manager.TryGetExport("f7KBOafysXo", HLE::Generation::Gen5, infoExport),
+        "sceKernelGetModuleInfoFromAddr was not registered");
+    Require(infoExport.name == "sceKernelGetModuleInfoFromAddr",
+        "module info export has an unexpected name");
+
+    constexpr uint64_t kEbootBase = 0x800000000ull;
+    constexpr uint64_t kEbootSize = 0x200000ull;
+    constexpr uint64_t kLibcBase = 0x806000000ull;
+    constexpr uint64_t kLibcSize = 0x400000ull;
+    const auto makeImage = [](uint64_t base, uint64_t size) {
+        std::vector<Core::Memory::VirtualMemoryRegion> regions;
+        regions.emplace_back(base, size, 0, 0,
+            Core::Loader::ProgramHeaderFlags::Read |
+            Core::Loader::ProgramHeaderFlags::Execute);
+        return std::make_shared<Core::Loader::SelfImage>(
+            false, Core::Loader::ElfHeader{},
+            std::vector<Core::Loader::ProgramHeader>{}, std::move(regions),
+            std::unordered_map<uint64_t, std::string>{},
+            std::unordered_map<std::string, uint64_t>{},
+            std::vector<Core::Loader::ImportedSymbolRelocation>{},
+            std::vector<uint64_t>{}, std::vector<uint64_t>{}, uint64_t{0}, base);
+    };
+    Core::Loader::ModuleRegistry::Instance().Reset();
+    const int32_t libcHandle = Core::Loader::ModuleRegistry::Instance().RegisterModule(
+        "C:/fake/sce_module/libc.prx", makeImage(kLibcBase, kLibcSize), false, true);
+    const int32_t ebootHandle = Core::Loader::ModuleRegistry::Instance().RegisterModule(
+        "C:/fake/eboot.bin", makeImage(kEbootBase, kEbootSize), true, false);
+    Require(libcHandle != ebootHandle && libcHandle > 0 && ebootHandle > 0,
+        "fake loader handles were not assigned");
+
+    TestMemory memory;
+    memory.Map(TestMemory::kBase, 0x1000, 0, nullptr, 0,
+        Core::Loader::ProgramHeaderFlags::Read | Core::Loader::ProgramHeaderFlags::Write);
+    HLE::CpuContext context(memory, HLE::Generation::Gen5);
+    constexpr size_t kInfoSize = 0x1A8;
+    const uint64_t infoAddress = TestMemory::kBase + 0x300;
+    const auto invoke = [&](uint64_t address, uint64_t flags, uint64_t info) {
+        context.SetReg(HLE::CpuRegister::Rdi, address);
+        context.SetReg(HLE::CpuRegister::Rsi, flags);
+        context.SetReg(HLE::CpuRegister::Rdx, info);
+        return HLE::InvokeHleHandler(infoExport, context);
+    };
+    const auto fillInfo = [&](uint8_t value) {
+        std::array<uint8_t, kInfoSize> bytes;
+        bytes.fill(value);
+        Require(memory.TryWrite(infoAddress, bytes.data(), bytes.size()),
+            "could not seed module info buffer");
+    };
+    const auto readInfo = [&]() {
+        std::array<uint8_t, kInfoSize> bytes{};
+        Require(memory.TryRead(infoAddress, bytes.data(), bytes.size()),
+            "could not read module info buffer");
+        return bytes;
+    };
+    const auto isAllZero = [](const uint8_t* data, size_t begin, size_t end) {
+        for (size_t i = begin; i < end; ++i) if (data[i] != 0) return false;
+        return true;
+    };
+    const auto expectFailure = [&](uint64_t address, uint64_t flags, int32_t code,
+                                   const char* message) {
+        fillInfo(0xA5);
+        const auto result = invoke(address, flags, infoAddress);
+        Require(!result.threw && static_cast<int32_t>(result.guestRax) == code, message);
+        const auto bytes = readInfo();
+        Require(isAllZero(bytes.data(), 0, bytes.size()),
+            "module info failure did not clear the struct");
+    };
+    const auto readU64 = [](const uint8_t* data, size_t offset) {
+        uint64_t value = 0;
+        std::memcpy(&value, data + offset, sizeof(value));
+        return value;
+    };
+    const auto readU32 = [](const uint8_t* data, size_t offset) {
+        uint32_t value = 0;
+        std::memcpy(&value, data + offset, sizeof(value));
+        return value;
+    };
+    const auto readI32 = [](const uint8_t* data, size_t offset) {
+        int32_t value = 0;
+        std::memcpy(&value, data + offset, sizeof(value));
+        return value;
+    };
+
+    fillInfo(0xCC);
+    auto result = invoke(kEbootBase + 0x1234, 1, infoAddress);
+    Require(!result.threw && result.guestRax == 0, "eboot module info flags=1 failed");
+    auto info = readInfo();
+    Require(readU64(info.data(), 0) == kInfoSize, "module info st_size is not 0x1A8");
+    const char expectedEbootName[] = "eboot.bin";
+    Require(std::memcmp(info.data() + 0x08, expectedEbootName, sizeof(expectedEbootName)) == 0,
+        "module info eboot name is wrong");
+    Require(isAllZero(info.data(), 0x08 + sizeof(expectedEbootName), 0x108),
+        "module info name bytes beyond the terminator were not zeroed");
+    Require(readI32(info.data(), 0x108) == ebootHandle,
+        "module info eboot id is not the loader handle");
+    Require(isAllZero(info.data(), 0x10C, 0x160),
+        "module info wrote invented extended fields");
+    Require(readU64(info.data(), 0x160) == kEbootBase,
+        "module info eboot base address is wrong");
+    Require(readU32(info.data(), 0x168) == kEbootSize,
+        "module info eboot size is wrong");
+    Require(isAllZero(info.data(), 0x16C, 0x1A0),
+        "module info segment 0 protection or extra segments were not zeroed");
+    Require(readU32(info.data(), 0x1A0) == 1,
+        "module info segment_count is not one");
+    Require(isAllZero(info.data(), 0x1A4, kInfoSize),
+        "module info trailing bytes were not zeroed");
+
+    fillInfo(0xCC);
+    result = invoke(kLibcBase + 0x2345, 1, infoAddress);
+    Require(!result.threw && result.guestRax == 0, "libc module info flags=1 failed");
+    info = readInfo();
+    const char expectedLibcName[] = "libc.prx";
+    Require(readU64(info.data(), 0) == kInfoSize &&
+            std::memcmp(info.data() + 0x08, expectedLibcName, sizeof(expectedLibcName)) == 0,
+        "libc module info header or name is wrong");
+    Require(readI32(info.data(), 0x108) == libcHandle,
+        "libc module info id is not the loader handle");
+    Require(readU64(info.data(), 0x160) == kLibcBase &&
+            readU32(info.data(), 0x168) == kLibcSize,
+        "libc module info base or size is wrong");
+    Require(isAllZero(info.data(), 0x10C, 0x160) &&
+            isAllZero(info.data(), 0x16C, 0x1A0),
+        "libc module info wrote extended fields");
+
+    fillInfo(0xCC);
+    result = invoke(kEbootBase + 0x1234, 2, infoAddress);
+    Require(!result.threw && result.guestRax == 0,
+        "eboot module info flags=2 should accept the main module");
+    info = readInfo();
+    Require(readI32(info.data(), 0x108) == ebootHandle,
+        "flags=2 eboot id changed");
+
+    expectFailure(kEbootBase, 0, Detail::kErrorEinval,
+        "invalid flags=0 did not return EINVAL");
+    expectFailure(kEbootBase, 3, Detail::kErrorEinval,
+        "invalid flags=3 did not return EINVAL");
+    expectFailure(kEbootBase, static_cast<uint64_t>(-1), Detail::kErrorEinval,
+        "invalid flags=-1 did not return EINVAL");
+    expectFailure(kLibcBase + 0x2345, 2, Detail::kErrorEsrch,
+        "flags=2 did not refuse the system module libc with ESRCH");
+    expectFailure(0x900000000ull, 1, Detail::kErrorEsrch,
+        "unmapped address did not return ESRCH with flags=1");
+    expectFailure(0x900000000ull, 2, Detail::kErrorEsrch,
+        "unmapped address did not return ESRCH with flags=2");
+
+    fillInfo(0xCC);
+    result = invoke(kEbootBase + 0x1234, 1, 0);
+    Require(!result.threw && static_cast<int32_t>(result.guestRax) == Detail::kErrorEfault,
+        "null module info pointer did not return EFAULT");
+    const auto untouchedInfo = readInfo();
+    Require(untouchedInfo[0] == 0xCC && untouchedInfo[0x1A7] == 0xCC,
+        "null module info pointer changed unrelated memory");
+
+    const uint64_t badTailAddress = TestMemory::kBase + 0xFF8;
+    const std::array<uint8_t, 8> tailSentinel = {1, 2, 3, 4, 5, 6, 7, 8};
+    Require(memory.TryWrite(badTailAddress, tailSentinel.data(), tailSentinel.size()),
+        "could not seed module info tail");
+    result = invoke(kEbootBase + 0x1234, 1, badTailAddress);
+    Require(!result.threw && static_cast<int32_t>(result.guestRax) == Detail::kErrorEfault,
+        "cross-page module info pointer did not return EFAULT");
+    std::array<uint8_t, 8> tailValue{};
+    Require(memory.TryRead(badTailAddress, tailValue.data(), tailValue.size()) &&
+            tailValue == tailSentinel,
+        "cross-page module info pointer wrote partial output");
+
+    Core::Loader::ModuleRegistry::Instance().Reset();
 }
 
 class PthreadAttrTestScheduler final : public HLE::IGuestThreadScheduler {
@@ -2176,6 +2567,8 @@ int main(int argc, char** argv) {
         if (selected == "all" || selected == "abi") TestAbiAndGuestMemory();
         if (selected == "all" || selected == "exports") TestRegisteredExports();
         if (selected == "all" || selected == "exports") TestPthreadAttrGet();
+        if (selected == "all" || selected == "exports" || selected == "time") TestUtcLocaltimeConversion();
+        if (selected == "all" || selected == "exports" || selected == "module-info") TestGetModuleInfoFromAddr();
         if (selected == "all" || selected == "exports" || selected == "tls") TestTlsGetAddr();
         if (selected == "all" || selected == "videoout") TestVideoOutRegistry();
         #ifdef _WIN32
@@ -2187,6 +2580,7 @@ int main(int argc, char** argv) {
         #endif
         if (selected != "all" && selected != "registry" && selected != "data-symbols" &&
             selected != "libc-internal" && selected != "abi" && selected != "exports"
+            && selected != "time" && selected != "module-info"
             && selected != "tls" && selected != "videoout"
             #ifdef _WIN32
             && selected != "e2e"

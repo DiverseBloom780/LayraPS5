@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -35,6 +36,11 @@
 #include "../../hle/module_manager.h"
 #include "../../hle/orbis_result.h"
 #include "../../hle/generation.h"
+#include "../../core/loader/module_registry.h"
+#ifndef _WIN32
+#include <sys/time.h>
+extern "C" long timezone;
+#endif
 
 namespace Layra::Libs::Kernel::RuntimeCompat {
 
@@ -89,6 +95,211 @@ inline bool Write(CpuContext& ctx, uint64_t address, const void* source, size_t 
 
 inline bool Bounded(uint64_t address, uint64_t length) {
     return length <= std::numeric_limits<uint64_t>::max() - address;
+}
+
+constexpr int32_t kErrorEsrch = static_cast<int32_t>(0x80020003u);
+constexpr int32_t kErrorEfault = static_cast<int32_t>(0x8002000Eu);
+constexpr int32_t kErrorEinval = static_cast<int32_t>(0x80020016u);
+
+inline int KernelError(CpuContext& ctx, int32_t code) {
+    ctx.SetReg(CpuRegister::Rax, static_cast<uint64_t>(static_cast<int64_t>(code)));
+    return code;
+}
+
+inline bool RangeWritable(CpuContext& ctx, uint64_t address, size_t size) {
+    if (address == 0 || size == 0 || size > std::numeric_limits<uint64_t>::max() - address) {
+        return false;
+    }
+    auto regions = ctx.Memory().SnapshotRegions();
+    if (!regions.empty()) {
+        std::sort(regions.begin(), regions.end(),
+            [](const auto& left, const auto& right) {
+                return left.virtualAddress < right.virtualAddress;
+            });
+        const uint64_t end = address + size;
+        uint64_t cursor = address;
+        for (const auto& region : regions) {
+            if (region.reserved || region.memorySize == 0 ||
+                region.virtualAddress > std::numeric_limits<uint64_t>::max() - region.memorySize) {
+                continue;
+            }
+            if ((static_cast<uint32_t>(region.protection) &
+                 static_cast<uint32_t>(Layra::Core::Loader::ProgramHeaderFlags::Write)) == 0) {
+                continue;
+            }
+            const uint64_t regionStart = region.virtualAddress;
+            const uint64_t regionEnd = regionStart + region.memorySize;
+            if (regionEnd <= cursor) continue;
+            if (regionStart > cursor) break;
+            cursor = (std::max)(cursor, regionEnd);
+            if (cursor >= end) return true;
+        }
+        return false;
+    }
+    // Synthetic test memory does not expose its regions; probe both ends.
+    uint8_t probe = 0;
+    return ctx.Memory().TryRead(address, &probe, 1) &&
+        ctx.Memory().TryRead(address + size - 1, &probe, 1);
+}
+
+struct HostTimezone {
+    int32_t standardEastSeconds = 0;
+    int32_t dstSeconds = 0;
+};
+
+inline bool HostTimezoneAtUtc(int64_t utcSeconds, HostTimezone& zone) {
+#ifdef _WIN32
+    _tzset();
+    __time64_t value = static_cast<__time64_t>(utcSeconds);
+    std::tm local{};
+    if (_localtime64_s(&local, &value) != 0) return false;
+    std::tm asUtc = local;
+    asUtc.tm_isdst = 0;
+    const int64_t localAsUtc = static_cast<int64_t>(_mkgmtime64(&asUtc));
+    const int64_t totalEast = localAsUtc - utcSeconds;
+    const int64_t standardEast = -static_cast<int64_t>(_timezone);
+    int64_t dstSeconds = local.tm_isdst > 0 ? totalEast - standardEast : 0;
+    if (dstSeconds < 0) dstSeconds = 0;
+    zone.standardEastSeconds = static_cast<int32_t>(standardEast);
+    zone.dstSeconds = static_cast<int32_t>(dstSeconds);
+    return true;
+#else
+    tzset();
+    const std::time_t value = static_cast<std::time_t>(utcSeconds);
+    std::tm local{};
+    if (localtime_r(&value, &local) == nullptr) return false;
+    const int64_t totalEast = static_cast<int64_t>(local.tm_gmtoff);
+    const int64_t standardEast = -static_cast<int64_t>(timezone);
+    int64_t dstSeconds = local.tm_isdst > 0 ? totalEast - standardEast : 0;
+    if (dstSeconds < 0) dstSeconds = 0;
+    zone.standardEastSeconds = static_cast<int32_t>(standardEast);
+    zone.dstSeconds = static_cast<int32_t>(dstSeconds);
+    return true;
+#endif
+}
+
+inline bool HostUtcFromLocal(int64_t localSeconds, int64_t& utcSeconds) {
+#ifdef _WIN32
+    _tzset();
+    __time64_t wall = static_cast<__time64_t>(localSeconds);
+    std::tm local{};
+    if (_gmtime64_s(&local, &wall) != 0) return false;
+    local.tm_isdst = -1;
+    utcSeconds = static_cast<int64_t>(_mktime64(&local));
+    return true;
+#else
+    tzset();
+    const std::time_t value = static_cast<std::time_t>(localSeconds);
+    std::tm local{};
+    if (gmtime_r(&value, &local) == nullptr) return false;
+    local.tm_isdst = -1;
+    utcSeconds = static_cast<int64_t>(std::mktime(&local));
+    return true;
+#endif
+}
+
+struct GuestTimesec {
+    int64_t t = 0;
+    uint32_t westSec = 0;
+    uint32_t dstSec = 0;
+};
+static_assert(sizeof(GuestTimesec) == 16, "Orbis timesec must be 16 bytes");
+
+inline void FillTimesec(int64_t baseSeconds, const HostTimezone& zone, GuestTimesec& out) {
+    out.t = baseSeconds;
+    out.westSec = static_cast<uint32_t>(zone.standardEastSeconds);
+    out.dstSec = static_cast<uint32_t>(zone.dstSeconds);
+}
+
+inline int64_t UtcToLocalWithZone(int64_t utcSeconds, const HostTimezone& zone) {
+    const uint64_t result = static_cast<uint64_t>(utcSeconds) +
+        static_cast<uint64_t>(static_cast<int64_t>(zone.standardEastSeconds)) +
+        static_cast<uint64_t>(static_cast<int64_t>(zone.dstSeconds));
+    return static_cast<int64_t>(result);
+}
+
+inline int64_t LocalToUtcWithZone(int64_t localSeconds, const HostTimezone& zone) {
+    const uint64_t result = static_cast<uint64_t>(localSeconds) -
+        static_cast<uint64_t>(static_cast<int64_t>(zone.standardEastSeconds)) -
+        static_cast<uint64_t>(static_cast<int64_t>(zone.dstSeconds));
+    return static_cast<int64_t>(result);
+}
+
+inline bool ModuleExtent(const Layra::Core::Loader::LoadedModule& module,
+                         uint64_t& base, uint64_t& size) {
+    base = module.imageBase;
+    size = 0;
+    uint64_t minBase = std::numeric_limits<uint64_t>::max();
+    uint64_t maxEnd = 0;
+    if (module.image) {
+        for (const auto& region : module.image->MappedRegions()) {
+            if (region.memorySize == 0 ||
+                region.virtualAddress > std::numeric_limits<uint64_t>::max() - region.memorySize) {
+                continue;
+            }
+            minBase = (std::min)(minBase, region.virtualAddress);
+            maxEnd = (std::max)(maxEnd, region.virtualAddress + region.memorySize);
+        }
+    }
+    if (minBase == std::numeric_limits<uint64_t>::max() || maxEnd <= minBase) {
+        return base != 0;
+    }
+    if (base == 0 || maxEnd <= base) base = minBase;
+    size = maxEnd - base;
+    return true;
+}
+
+inline std::string ModuleLocationText(uint64_t address) {
+    Layra::Core::Loader::LoadedModule module;
+    if (!Layra::Core::Loader::ModuleRegistry::Instance().TryGetModuleByAddress(address, module)) {
+        return "unmapped";
+    }
+    uint64_t base = 0, size = 0;
+    ModuleExtent(module, base, size);
+    if (base == 0 || address < base) return module.name;
+    char text[320]{};
+    std::snprintf(text, sizeof(text), "%s+0x%llx", module.name.c_str(),
+        static_cast<unsigned long long>(address - base));
+    return text;
+}
+
+constexpr uint64_t kDirectTracePhysical = 0xc0100000ull;
+constexpr uint64_t kDirectTraceLength = 0x10000ull;
+
+inline bool RangesOverlap(uint64_t leftAddress, uint64_t leftLength,
+                          uint64_t rightAddress, uint64_t rightLength) {
+    if (leftLength == 0 || rightLength == 0) return false;
+    if (leftAddress > std::numeric_limits<uint64_t>::max() - leftLength ||
+        rightAddress > std::numeric_limits<uint64_t>::max() - rightLength) return false;
+    return leftAddress < rightAddress + rightLength &&
+        rightAddress < leftAddress + leftLength;
+}
+
+inline bool DirectTraceEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("LAYRA_HLE_TRACE");
+        return value != nullptr && value[0] == '1';
+    }();
+    return enabled;
+}
+
+inline void TraceDirectCall(CpuContext& ctx, const char* operation,
+                            const std::string& args, const std::string& result) {
+    if (!DirectTraceEnabled()) return;
+    static std::atomic<uint64_t> sequence{0};
+    const uint64_t seq = sequence.fetch_add(1, std::memory_order_relaxed) + 1;
+    uint64_t caller = 0;
+    (void)ctx.TryReadUInt64(ctx[CpuRegister::Rsp], caller);
+    const std::string location = ModuleLocationText(caller);
+    const uint64_t thread = ctx.guestThreadId != 0
+        ? ctx.guestThreadId : GuestThreadExecution::CurrentGuestThreadHandle();
+    std::fprintf(stderr,
+        "[DIRECT_TRACE] seq=%llu op=%s thread=%llu caller=0x%llx (%s) args={%s} result={%s}\n",
+        static_cast<unsigned long long>(seq), operation,
+        static_cast<unsigned long long>(thread),
+        static_cast<unsigned long long>(caller), location.c_str(),
+        args.c_str(), result.c_str());
+    std::fflush(stderr);
 }
 } // namespace Detail
 
@@ -1756,6 +1967,139 @@ inline int GetTimeOfDay(CpuContext& ctx) {
     return 0;
 }
 
+/// sceKernelConvertUtcToLocaltime(utc, local_time*, timesec*, dst_seconds*)
+/// converts an absolute UTC second count using the host timezone rules at that
+/// instant. Output is {int64 t; uint32 west_sec; uint32 dst_sec} where west_sec
+/// is the standard offset seconds east of UTC and dst_sec is the DST adjustment
+/// in effect. Required outputs are validated before any write; rcx is optional
+/// because the retail libc caller passes zero there.
+inline int ConvertUtcToLocaltime(CpuContext& ctx) {
+    const int64_t utcSeconds = static_cast<int64_t>(ctx[CpuRegister::Rdi]);
+    const uint64_t localTimeAddress = ctx[CpuRegister::Rsi];
+    const uint64_t timesecAddress = ctx[CpuRegister::Rdx];
+    const uint64_t dstSecondsAddress = ctx[CpuRegister::Rcx];
+    if (localTimeAddress == 0 || timesecAddress == 0 ||
+        !Detail::RangeWritable(ctx, localTimeAddress, sizeof(int64_t)) ||
+        !Detail::RangeWritable(ctx, timesecAddress, sizeof(Detail::GuestTimesec)) ||
+        (dstSecondsAddress != 0 &&
+         !Detail::RangeWritable(ctx, dstSecondsAddress, sizeof(uint64_t)))) {
+        return Detail::KernelError(ctx, Detail::kErrorEfault);
+    }
+    Detail::HostTimezone zone{};
+    if (!Detail::HostTimezoneAtUtc(utcSeconds, zone)) {
+        return Detail::KernelError(ctx, Detail::kErrorEinval);
+    }
+    const int64_t localSeconds = Detail::UtcToLocalWithZone(utcSeconds, zone);
+    Detail::GuestTimesec timesec{};
+    Detail::FillTimesec(utcSeconds, zone, timesec);
+    const uint64_t dstOut = static_cast<uint64_t>(static_cast<int64_t>(zone.dstSeconds));
+    if (!Detail::Write(ctx, localTimeAddress, &localSeconds, sizeof(localSeconds)) ||
+        !Detail::Write(ctx, timesecAddress, &timesec, sizeof(timesec)) ||
+        (dstSecondsAddress != 0 &&
+         !Detail::Write(ctx, dstSecondsAddress, &dstOut, sizeof(dstOut)))) {
+        return Detail::KernelError(ctx, Detail::kErrorEfault);
+    }
+    ctx.SetReg(CpuRegister::Rax, 0);
+    return 0;
+}
+
+/// sceKernelConvertLocaltimeToUtc(local_time, reserved, utc_time*,
+/// timesec*, dst_seconds*). The inverse resolves the local wall time through
+/// host timezone rules, then reports the UTC instant and the offsets in effect
+/// at that instant.
+inline int ConvertLocaltimeToUtc(CpuContext& ctx) {
+    const int64_t localSeconds = static_cast<int64_t>(ctx[CpuRegister::Rdi]);
+    const uint64_t utcTimeAddress = ctx[CpuRegister::Rdx];
+    const uint64_t timeResultAddress = ctx[CpuRegister::Rcx];
+    const uint64_t dstSecondsAddress = ctx[CpuRegister::R8];
+    if (utcTimeAddress == 0 || timeResultAddress == 0 ||
+        !Detail::RangeWritable(ctx, utcTimeAddress, sizeof(int64_t)) ||
+        !Detail::RangeWritable(ctx, timeResultAddress, sizeof(Detail::GuestTimesec)) ||
+        (dstSecondsAddress != 0 &&
+         !Detail::RangeWritable(ctx, dstSecondsAddress, sizeof(int32_t)))) {
+        return Detail::KernelError(ctx, Detail::kErrorEfault);
+    }
+    int64_t utcSeconds = 0;
+    if (!Detail::HostUtcFromLocal(localSeconds, utcSeconds)) {
+        return Detail::KernelError(ctx, Detail::kErrorEinval);
+    }
+    Detail::HostTimezone zone{};
+    if (!Detail::HostTimezoneAtUtc(utcSeconds, zone)) {
+        return Detail::KernelError(ctx, Detail::kErrorEinval);
+    }
+    Detail::GuestTimesec timesec{};
+    Detail::FillTimesec(utcSeconds, zone, timesec);
+    const int32_t dstOut = zone.dstSeconds;
+    if (!Detail::Write(ctx, utcTimeAddress, &utcSeconds, sizeof(utcSeconds)) ||
+        !Detail::Write(ctx, timeResultAddress, &timesec, sizeof(timesec)) ||
+        (dstSecondsAddress != 0 &&
+         !Detail::Write(ctx, dstSecondsAddress, &dstOut, sizeof(dstOut)))) {
+        return Detail::KernelError(ctx, Detail::kErrorEfault);
+    }
+    ctx.SetReg(CpuRegister::Rax, 0);
+    return 0;
+}
+
+/// Minimal-real sceKernelGetModuleInfoFromAddr. Writes the 0x1A8-byte module
+/// info buffer with st_size, name, stable handle id, one {base,size} segment
+/// and segment_count=1; all other bytes stay zero. Flags 1 accepts any module,
+/// flags 2 refuses system modules. Failures clear the caller's buffer.
+inline int GetModuleInfoFromAddr(CpuContext& ctx) {
+    constexpr size_t kModuleInfoSize = 0x1A8;
+    constexpr size_t kNameOffset = 0x08;
+    constexpr size_t kNameMaxBytes = 256;
+    constexpr size_t kIdOffset = 0x108;
+    constexpr size_t kSegmentOffset = 0x160;
+    constexpr size_t kSegmentCountOffset = 0x1A0;
+    const uint64_t queriedAddress = ctx[CpuRegister::Rdi];
+    const int64_t flags = static_cast<int64_t>(ctx[CpuRegister::Rsi]);
+    const uint64_t infoAddress = ctx[CpuRegister::Rdx];
+    if (infoAddress == 0) {
+        return Detail::KernelError(ctx, Detail::kErrorEfault);
+    }
+    if (!Detail::RangeWritable(ctx, infoAddress, kModuleInfoSize)) {
+        return Detail::KernelError(ctx, Detail::kErrorEfault);
+    }
+    const auto clearInfo = [&]() {
+        uint8_t zeros[kModuleInfoSize]{};
+        (void)ctx.Memory().TryWrite(infoAddress, zeros, sizeof(zeros));
+    };
+    if (flags != 1 && flags != 2) {
+        clearInfo();
+        return Detail::KernelError(ctx, Detail::kErrorEinval);
+    }
+    Layra::Core::Loader::LoadedModule module;
+    if (!Layra::Core::Loader::ModuleRegistry::Instance().TryGetModuleByAddress(
+            queriedAddress, module) ||
+        (flags == 2 && module.isSystemModule)) {
+        clearInfo();
+        return Detail::KernelError(ctx, Detail::kErrorEsrch);
+    }
+    uint8_t payload[kModuleInfoSize]{};
+    const uint64_t structSize = kModuleInfoSize;
+    std::memcpy(payload + 0, &structSize, sizeof(structSize));
+    const size_t nameLength = (std::min)(module.name.size(), kNameMaxBytes - 1);
+    if (nameLength != 0) {
+        std::memcpy(payload + kNameOffset, module.name.data(), nameLength);
+    }
+    const int32_t id = module.handle;
+    std::memcpy(payload + kIdOffset, &id, sizeof(id));
+    uint64_t base = 0, size = 0;
+    (void)Detail::ModuleExtent(module, base, size);
+    const uint32_t segmentSize = static_cast<uint32_t>((std::min)(
+        size, static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())));
+    std::memcpy(payload + kSegmentOffset, &base, sizeof(base));
+    std::memcpy(payload + kSegmentOffset + 8, &segmentSize, sizeof(segmentSize));
+    const uint32_t segmentCount = 1;
+    std::memcpy(payload + kSegmentCountOffset, &segmentCount, sizeof(segmentCount));
+    if (!ctx.Memory().TryWrite(infoAddress, payload, sizeof(payload))) {
+        clearInfo();
+        return Detail::KernelError(ctx, Detail::kErrorEfault);
+    }
+    ctx.SetReg(CpuRegister::Rax, 0);
+    return 0;
+}
+
 /// Dinkumware's internal wide-character classifier. The guest ctype table
 /// exposes the classic C locale, so ASCII classification is exact here.
 inline int Iswctype(CpuContext& ctx) {
@@ -3344,8 +3688,8 @@ inline int GetSize(CpuContext& ctx) {
     return 0;
 }
 
-inline int AllocateImpl(CpuContext& ctx, uint64_t length, uint64_t alignment,
-                        int32_t memoryType, uint64_t outAddress,
+inline int AllocateImpl(CpuContext& ctx, const char* operation, uint64_t length,
+                        uint64_t alignment, int32_t memoryType, uint64_t outAddress,
                         uint64_t searchStart, uint64_t searchEnd) {
     if (length == 0 || outAddress == 0) return Fail(ctx, kInvalidArgument);
     if (alignment == 0) alignment = kPage;
@@ -3359,14 +3703,43 @@ inline int AllocateImpl(CpuContext& ctx, uint64_t length, uint64_t alignment,
             return Fail(ctx, kNoSpace);
         }
     }
+    const bool tracesTarget = Detail::RangesOverlap(selected, length,
+        Detail::kDirectTracePhysical, Detail::kDirectTraceLength);
+    char args[256]{};
+    if (tracesTarget) {
+        std::snprintf(args, sizeof(args),
+            "searchStart=0x%llx searchEnd=0x%llx length=0x%llx alignment=0x%llx "
+            "memoryType=0x%x out=0x%llx",
+            static_cast<unsigned long long>(searchStart),
+            static_cast<unsigned long long>(searchEnd),
+            static_cast<unsigned long long>(length),
+            static_cast<unsigned long long>(alignment),
+            static_cast<unsigned>(memoryType & 0xffffffffu),
+            static_cast<unsigned long long>(outAddress));
+    }
     const int64_t physical = static_cast<int64_t>(selected);
     if (!Detail::Write(ctx, outAddress, &physical, sizeof(physical))) {
         std::lock_guard<std::mutex> lock(PoolMutex());
         RemoveAllocationPiecesLocked(selected, length);
         AddFreeLocked(selected, length);
-        return Fail(ctx, kMemoryFault);
+        Fail(ctx, kMemoryFault);
+        if (tracesTarget) {
+            char result[200]{};
+            std::snprintf(result, sizeof(result),
+                "ret=0x%llx physical=0x%llx rolled_back=1",
+                static_cast<unsigned long long>(ctx[CpuRegister::Rax]),
+                static_cast<unsigned long long>(selected));
+            Detail::TraceDirectCall(ctx, operation, args, result);
+        }
+        return 0;
     }
     ctx.SetReg(CpuRegister::Rax, 0);
+    if (tracesTarget) {
+        char result[200]{};
+        std::snprintf(result, sizeof(result), "ret=0x0 physical=0x%llx",
+            static_cast<unsigned long long>(selected));
+        Detail::TraceDirectCall(ctx, operation, args, result);
+    }
     return 0;
 }
 
@@ -3379,7 +3752,8 @@ inline int Allocate(CpuContext& ctx) {
     const uint64_t outAddress = ctx[CpuRegister::R9];
     const uint64_t start = searchStart < 0 ? 0 : static_cast<uint64_t>(searchStart);
     const uint64_t end = searchEnd <= 0 ? kDirectBytes : static_cast<uint64_t>(searchEnd);
-    return AllocateImpl(ctx, length, alignment, memoryType, outAddress, start, end);
+    return AllocateImpl(ctx, "sceKernelAllocateDirectMemory", length, alignment,
+        memoryType, outAddress, start, end);
 }
 
 inline int AllocateMain(CpuContext& ctx) {
@@ -3387,7 +3761,8 @@ inline int AllocateMain(CpuContext& ctx) {
     const uint64_t alignment = ctx[CpuRegister::Rsi];
     const int32_t memoryType = static_cast<int32_t>(ctx[CpuRegister::Rdx]);
     const uint64_t outAddress = ctx[CpuRegister::Rcx];
-    return AllocateImpl(ctx, length, alignment, memoryType, outAddress, 0, kDirectBytes);
+    return AllocateImpl(ctx, "sceKernelAllocateMainDirectMemory", length, alignment,
+        memoryType, outAddress, 0, kDirectBytes);
 }
 
 inline int Available(CpuContext& ctx) {
@@ -3604,7 +3979,42 @@ inline int VirtualQuery(CpuContext& ctx) {
 }
 
 inline int MapNamed(CpuContext& ctx) {
-    return Map(ctx);
+    const uint64_t outPointer = ctx[CpuRegister::Rdi];
+    const uint64_t length = ctx[CpuRegister::Rsi];
+    const uint64_t protection = ctx[CpuRegister::Rdx];
+    const uint64_t flags = ctx[CpuRegister::Rcx];
+    const uint64_t physical = ctx[CpuRegister::R8];
+    const uint64_t alignment = ctx[CpuRegister::R9];
+    const bool tracesTarget = Detail::RangesOverlap(physical, length,
+        Detail::kDirectTracePhysical, Detail::kDirectTraceLength);
+    uint64_t requested = 0;
+    const bool requestedValid = outPointer != 0 &&
+        Detail::Read(ctx, outPointer, &requested, sizeof(requested));
+    const int result = Map(ctx);
+    const uint64_t resultRax = ctx[CpuRegister::Rax];
+    if (tracesTarget) {
+        uint64_t selected = 0;
+        const bool selectedValid = resultRax == 0 && outPointer != 0 &&
+            Detail::Read(ctx, outPointer, &selected, sizeof(selected));
+        char args[256]{};
+        std::snprintf(args, sizeof(args),
+            "out=0x%llx length=0x%llx prot=0x%llx flags=0x%llx physical=0x%llx "
+            "alignment=0x%llx requested=0x%llx requestedValid=%d",
+            static_cast<unsigned long long>(outPointer),
+            static_cast<unsigned long long>(length),
+            static_cast<unsigned long long>(protection),
+            static_cast<unsigned long long>(flags),
+            static_cast<unsigned long long>(physical),
+            static_cast<unsigned long long>(alignment),
+            static_cast<unsigned long long>(requested), requestedValid ? 1 : 0);
+        char resultText[200]{};
+        std::snprintf(resultText, sizeof(resultText),
+            "ret=0x%llx selected=0x%llx selectedValid=%d",
+            static_cast<unsigned long long>(resultRax),
+            static_cast<unsigned long long>(selected), selectedValid ? 1 : 0);
+        Detail::TraceDirectCall(ctx, "sceKernelMapNamedDirectMemory", args, resultText);
+    }
+    return result;
 }
 
 inline int Map2(CpuContext& ctx) {
@@ -3736,8 +4146,29 @@ inline void RemoveViewsForPhysical(uint64_t physical, uint64_t length,
 inline int Release(CpuContext& ctx, bool checked) {
     const int64_t startRaw = static_cast<int64_t>(ctx[CpuRegister::Rdi]);
     const uint64_t length = ctx[CpuRegister::Rsi];
+    const bool tracesTarget = startRaw >= 0 && Detail::RangesOverlap(
+        static_cast<uint64_t>(startRaw), length,
+        Detail::kDirectTracePhysical, Detail::kDirectTraceLength);
+    const char* operation = checked
+        ? "sceKernelCheckedReleaseDirectMemory" : "sceKernelReleaseDirectMemory";
+    char args[200]{};
+    if (tracesTarget) {
+        std::snprintf(args, sizeof(args),
+            "physical=0x%llx length=0x%llx checked=%d",
+            static_cast<unsigned long long>(startRaw),
+            static_cast<unsigned long long>(length), checked ? 1 : 0);
+    }
     if (startRaw < 0 || (length & (kPage - 1)) != 0 ||
-        (static_cast<uint64_t>(startRaw) & (kPage - 1)) != 0) return Fail(ctx, kInvalidArgument);
+        (static_cast<uint64_t>(startRaw) & (kPage - 1)) != 0) {
+        Fail(ctx, kInvalidArgument);
+        if (tracesTarget) {
+            char result[96]{};
+            std::snprintf(result, sizeof(result), "ret=0x%llx released=0 invalid=1",
+                static_cast<unsigned long long>(ctx[CpuRegister::Rax]));
+            Detail::TraceDirectCall(ctx, operation, args, result);
+        }
+        return 0;
+    }
     if (length == 0) {
         ctx.SetReg(CpuRegister::Rax, 0);
         return 0;
@@ -3757,15 +4188,39 @@ inline int Release(CpuContext& ctx, bool checked) {
     // A released direct allocation loses its physical backing and its direct
     // bookkeeping, but existing virtual views stay mapped until the guest
     // unmaps them. Titles read those views after release; unmapping them here
-    // creates a fault that the console does not produce.
+    // creates a fault that the console does not produce. The in-tree AnyPS5
+    // release rule (docs/SHARPEMU_REFERENCE.md, PR #686) matches this; note
+    // SharpEmu's TryReleaseDirectMemoryRangeLocked currently unmaps aliases.
     (void)removed;
     if (checked && !released) {
         // Keep the failure visible in guest RAX; InvokeHleHandler preserves an
         // explicit RAX write instead of the handler's int return.
         ctx.SetReg(CpuRegister::Rax, 0x80020002);
-        return 0;
+    } else {
+        ctx.SetReg(CpuRegister::Rax, 0);
     }
-    ctx.SetReg(CpuRegister::Rax, 0);
+    if (tracesTarget) {
+        char head[220]{};
+        std::snprintf(head, sizeof(head),
+            "ret=0x%llx released=%d view_records_removed=%zu aliases_unmapped=0",
+            static_cast<unsigned long long>(ctx[CpuRegister::Rax]),
+            released ? 1 : 0, removed.size());
+        std::string result = head;
+        if (!removed.empty()) {
+            result += " removed=[";
+            for (size_t i = 0; i < removed.size(); ++i) {
+                char item[140]{};
+                std::snprintf(item, sizeof(item),
+                    "%s0x%llx->phys=0x%llx len=0x%llx", i == 0 ? "" : ";",
+                    static_cast<unsigned long long>(removed[i].virtualAddress),
+                    static_cast<unsigned long long>(removed[i].physical),
+                    static_cast<unsigned long long>(removed[i].length));
+                result += item;
+            }
+            result += "]";
+        }
+        Detail::TraceDirectCall(ctx, operation, args, result);
+    }
     return 0;
 }
 
@@ -3778,15 +4233,82 @@ inline int Munmap(CpuContext& ctx) {
     if (address == 0 || length == 0 || (address & 0xFFF) != 0 || (length & 0xFFF) != 0) {
         return Fail(ctx, kInvalidArgument);
     }
-    if (!ctx.Memory().Unmap(address, length)) {
-        return Fail(ctx, 0x80020002ull);
+    bool touchesTarget = false;
+    bool backingRegionMatched = false;
+    std::vector<View> matchedViews;
+    if (Detail::Bounded(address, length)) {
+        const auto regions = ctx.Memory().SnapshotRegions();
+        for (const auto& region : regions) {
+            if (!region.directBacked || region.reserved || region.memorySize == 0) continue;
+            if (!Detail::RangesOverlap(region.virtualAddress, region.memorySize,
+                    address, length)) continue;
+            if (Detail::RangesOverlap(region.backingOffset, region.memorySize,
+                    Detail::kDirectTracePhysical, Detail::kDirectTraceLength)) {
+                touchesTarget = true;
+                backingRegionMatched = true;
+            }
+        }
+        std::lock_guard<std::mutex> lock(PoolMutex());
+        for (const auto& view : PoolState().views) {
+            if (!Detail::RangesOverlap(view.virtualAddress, view.length, address, length)) continue;
+            if (!Detail::RangesOverlap(view.physical, view.length,
+                    Detail::kDirectTracePhysical, Detail::kDirectTraceLength)) continue;
+            touchesTarget = true;
+            matchedViews.push_back(view);
+        }
     }
-    std::lock_guard<std::mutex> lock(PoolMutex());
-    auto& views = PoolState().views;
-    views.erase(std::remove_if(views.begin(), views.end(),
-        [&](const View& view) { return view.virtualAddress == address; }), views.end());
-    ReleaseFlexibleLocked(address);
+    char args[160]{};
+    if (touchesTarget) {
+        std::snprintf(args, sizeof(args), "address=0x%llx length=0x%llx",
+            static_cast<unsigned long long>(address),
+            static_cast<unsigned long long>(length));
+    }
+    const auto viewListText = [&]() {
+        std::string text = "[";
+        for (size_t i = 0; i < matchedViews.size(); ++i) {
+            char item[140]{};
+            std::snprintf(item, sizeof(item),
+                "%s0x%llx->phys=0x%llx len=0x%llx", i == 0 ? "" : ";",
+                static_cast<unsigned long long>(matchedViews[i].virtualAddress),
+                static_cast<unsigned long long>(matchedViews[i].physical),
+                static_cast<unsigned long long>(matchedViews[i].length));
+            text += item;
+        }
+        text += "]";
+        return text;
+    };
+    if (!ctx.Memory().Unmap(address, length)) {
+        Fail(ctx, 0x80020002ull);
+        if (touchesTarget) {
+            char head[240]{};
+            std::snprintf(head, sizeof(head),
+                "ret=0x%llx erased_views=0 matched_views=%zu direct_region=%d",
+                static_cast<unsigned long long>(ctx[CpuRegister::Rax]),
+                matchedViews.size(), backingRegionMatched ? 1 : 0);
+            Detail::TraceDirectCall(ctx, "sceKernelMunmap", args,
+                std::string(head) + " views=" + viewListText());
+        }
+        return 0;
+    }
+    size_t erasedViews = 0;
+    {
+        std::lock_guard<std::mutex> lock(PoolMutex());
+        auto& views = PoolState().views;
+        const size_t before = views.size();
+        views.erase(std::remove_if(views.begin(), views.end(),
+            [&](const View& view) { return view.virtualAddress == address; }), views.end());
+        erasedViews = before - views.size();
+        ReleaseFlexibleLocked(address);
+    }
     ctx.SetReg(CpuRegister::Rax, 0);
+    if (touchesTarget) {
+        char head[240]{};
+        std::snprintf(head, sizeof(head),
+            "ret=0x0 erased_views=%zu matched_views=%zu direct_region=%d",
+            erasedViews, matchedViews.size(), backingRegionMatched ? 1 : 0);
+        Detail::TraceDirectCall(ctx, "sceKernelMunmap", args,
+            std::string(head) + " views=" + viewListText());
+    }
     return 0;
 }
 
@@ -3918,6 +4440,12 @@ inline void Register(ModuleManager& manager) {
     manager.RegisterExport({"OMDRKKAZ8I4", "sceKernelDebugRaiseException", "libKernel", gen,
         DebugRaiseException});
     manager.RegisterExport({"n88vx3C5nW8", "gettimeofday", "libKernel", gen, GetTimeOfDay});
+    manager.RegisterExport({"-o5uEDpN+oY", "sceKernelConvertUtcToLocaltime", "libKernel", gen,
+        ConvertUtcToLocaltime});
+    manager.RegisterExport({"0NTHN1NKONI", "sceKernelConvertLocaltimeToUtc", "libKernel", gen,
+        ConvertLocaltimeToUtc});
+    manager.RegisterExport({"f7KBOafysXo", "sceKernelGetModuleInfoFromAddr", "libKernel", gen,
+        GetModuleInfoFromAddr});
     manager.RegisterExport({"WkkeywLJcgU", "wcslen", "libc", gen, Wcslen});
     manager.RegisterExport({"0nV21JjYCH8", "wcsncpy", "libc", gen, Wcsncpy});
     manager.RegisterExport({"CyXs2l-1kNA", "_Iswctype", "libc", gen, Iswctype});
