@@ -7,6 +7,7 @@
 #include <atomic>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
@@ -15,6 +16,7 @@
 #include <mutex>
 #include <sstream>
 #include <thread>
+#include <utility>
 #include "../guest_cpuid.h"
 #if defined(_MSC_VER)
 #include <intrin.h>
@@ -43,6 +45,9 @@ int32_t GprOffset(uint8_t reg) {
 int32_t FlagsOffset() { return static_cast<int32_t>(offsetof(ExecutionState, flags)); }
 int32_t RipOffset() { return static_cast<int32_t>(offsetof(ExecutionState, rip)); }
 int32_t ScratchOffset() { return static_cast<int32_t>(offsetof(ExecutionState, scratch)); }
+int32_t InstructionIndexOffset() {
+    return static_cast<int32_t>(offsetof(ExecutionState, instructionIndex));
+}
 int32_t XmmOffset(uint8_t reg) {
     return static_cast<int32_t>(offsetof(ExecutionState, ymm) + reg * 32);
 }
@@ -138,9 +143,10 @@ void NotifyMemory(ExecutionState* state, uint64_t address, uint32_t bits, bool w
     observation.beforeValid = beforeValid;
     observation.threadId = state->guestThreadId;
     observation.gpr = state->gpr;
-    observation.rsp = state->gpr[4];
-    observation.rbp = state->gpr[5];
-    state->observer->OnMemoryAccess(observation);
+            observation.rsp = state->gpr[4];
+        observation.rbp = state->gpr[5];
+        observation.instructionIndex = state->instructionIndex;
+        state->observer->OnMemoryAccess(observation);
 }
 
 /// Checked guest memory access used by every emitted memory operand. Keeping
@@ -1341,7 +1347,7 @@ void SaveLegacyFxsaveArea(uint8_t* area, const ExecutionState& state) {
     // not modeled; the abridged tag word marks all eight entries empty rather
     // than leaving zeroed entries that would look like valid zero values.
     std::memset(area, 0, 512);
-    const uint16_t fcw = state.context->fpuControlWord;
+    const uint16_t fcw = state.x87ControlWord;
     std::memcpy(area, &fcw, sizeof(fcw));
     area[4] = 0xFF; // abridged FTW: one empty bit per x87 register
     std::memcpy(area + 24, &state.mxcsr, sizeof(state.mxcsr));
@@ -1419,9 +1425,9 @@ bool ExecuteXrstor(ExecutionState* state, const DecodedInstruction* ins) {
     if (xstateBv & 0x1) {
         uint16_t fcw = 0;
         std::memcpy(&fcw, area.data(), sizeof(fcw));
-        state->context->fpuControlWord = fcw;
+        state->x87ControlWord = fcw;
     } else {
-        state->context->fpuControlWord = kInitialFpuControlWord;
+        state->x87ControlWord = kInitialFpuControlWord;
     }
     if (xstateBv & 0x2) {
         state->mxcsr = incomingMxcsr;
@@ -1485,12 +1491,892 @@ bool ExecuteFxrstor(ExecutionState* state, const DecodedInstruction* ins) {
     }
     uint16_t fcw = 0;
     std::memcpy(&fcw, area.data(), sizeof(fcw));
-    state->context->fpuControlWord = fcw;
+    state->x87ControlWord = fcw;
     state->mxcsr = incomingMxcsr;
     for (unsigned i = 0; i < 16; ++i)
         std::memcpy(&state->ymm[i * 4], area.data() + 160 + i * 16, 16);
     state->rip = ins->nextAddress;
     return true;
+}
+
+// --- x87 core -------------------------------------------------------------
+// The x87 stack stores host doubles. This approximates x87 80-bit extended
+// precision; FLD/FSTP m80 convert through the architectural 80-bit layout,
+// and unit-in-the-last-place differences from extended-only intermediates are
+// accepted. Control word, status word, tag word and TOP model the stack.
+constexpr uint16_t kX87IE = 1u << 0;
+constexpr uint16_t kX87ZE = 1u << 2;
+constexpr uint16_t kX87OE = 1u << 3;
+constexpr uint16_t kX87SF = 1u << 6;
+constexpr uint16_t kX87C0 = 1u << 8;
+constexpr uint16_t kX87C1 = 1u << 9;
+constexpr uint16_t kX87C2 = 1u << 10;
+constexpr uint16_t kX87C3 = 1u << 14;
+constexpr uint16_t kX87ClearOnClex = 0x80FF; // exception flags, SF, ES and B
+
+double X87Indefinite() {
+    return -std::numeric_limits<double>::quiet_NaN();
+}
+
+uint64_t X87DoubleBits(double value) {
+    uint64_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+
+double X87BitsDouble(uint64_t bits) {
+    double value = 0;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+bool X87IsNaN(double value) { return std::isnan(value); }
+
+bool X87IsSNaN(double value) {
+    const uint64_t bits = X87DoubleBits(value);
+    return (bits & 0x7FF0000000000000ULL) == 0x7FF0000000000000ULL &&
+        (bits & 0x000FFFFFFFFFFFFFULL) != 0 &&
+        (bits & 0x0008000000000000ULL) == 0;
+}
+
+double X87QuietNaN(double value) {
+    return X87BitsDouble(X87DoubleBits(value) | 0x0008000000000000ULL);
+}
+
+unsigned X87Tag(const ExecutionState* state, unsigned physical) {
+    return (state->x87TagWord >> (physical * 2)) & 3u;
+}
+
+void X87SetTag(ExecutionState* state, unsigned physical, unsigned tag) {
+    const unsigned shift = physical * 2;
+    state->x87TagWord = static_cast<uint16_t>(
+        (state->x87TagWord & ~(3u << shift)) | ((tag & 3u) << shift));
+}
+
+uint16_t X87Classify(double value) {
+    if (X87IsNaN(value)) return 2; // special
+    if (value == 0.0) return 1;   // zero
+    return 0;                     // valid
+}
+
+void X87SetPhysical(ExecutionState* state, unsigned physical, double value) {
+    state->x87Stack[physical] = value;
+    X87SetTag(state, physical, X87Classify(value));
+}
+
+double X87GetST(const ExecutionState* state, unsigned index) {
+    return state->x87Stack[(state->x87Top + index) & 7u];
+}
+
+void X87SetST(ExecutionState* state, unsigned index, double value) {
+    X87SetPhysical(state, (state->x87Top + index) & 7u, value);
+}
+
+void X87SetTop(ExecutionState* state, unsigned top) {
+    state->x87Top = static_cast<uint8_t>(top & 7u);
+    state->x87StatusWord = static_cast<uint16_t>(
+        (state->x87StatusWord & ~(7u << 11)) | (state->x87Top << 11));
+}
+
+void X87SetInvalid(ExecutionState* state) {
+    state->x87StatusWord = static_cast<uint16_t>(
+        (state->x87StatusWord | kX87IE) & ~kX87C1);
+}
+
+void X87Push(ExecutionState* state, double value) {
+    const unsigned newTop = (state->x87Top - 1u) & 7u;
+    if (X87Tag(state, newTop) != 3u) {
+        // Stack overflow: masked response pushes the indefinite QNaN.
+        state->x87StatusWord = static_cast<uint16_t>(
+            (state->x87StatusWord | kX87IE | kX87SF) & ~kX87C1);
+        value = X87Indefinite();
+    }
+    X87SetTop(state, newTop);
+    X87SetPhysical(state, newTop, value);
+}
+
+void X87Pop(ExecutionState* state) {
+    const unsigned top = state->x87Top;
+    if (X87Tag(state, top) == 3u) {
+        // Stack underflow: masked response marks the register empty and sets IE/SF.
+        state->x87StatusWord = static_cast<uint16_t>(
+            (state->x87StatusWord | kX87IE | kX87SF) & ~kX87C1);
+    }
+    X87SetTag(state, top, 3u);
+    X87SetTop(state, (top + 1u) & 7u);
+}
+
+unsigned X87RoundingControl(const ExecutionState* state) {
+    return (state->x87ControlWord >> 10) & 3u;
+}
+
+/// Rounds to an integral double with the x87 control-word mode:
+/// 0 = nearest-even, 1 = down (-inf), 2 = up (+inf), 3 = truncate toward zero.
+double X87RoundIntegral(double value, unsigned mode) {
+    if (!std::isfinite(value) || std::fabs(value) >= 4503599627370496.0)
+        return value;
+    switch (mode) {
+    case 0: {
+        const double lower = std::floor(value);
+        const double upper = std::ceil(value);
+        const double lowerDistance = value - lower;
+        const double upperDistance = upper - value;
+        if (lowerDistance < upperDistance) return lower;
+        if (upperDistance < lowerDistance) return upper;
+        return std::fmod(lower, 2.0) == 0.0 ? lower : upper;
+    }
+    case 1: return std::floor(value);
+    case 2: return std::ceil(value);
+    default: return std::trunc(value);
+    }
+}
+
+double X87Binary(ExecutionState* state, X87Op op, double a, double b) {
+    if (X87IsNaN(a) || X87IsNaN(b)) {
+        if (X87IsSNaN(a) || X87IsSNaN(b)) state->x87StatusWord |= kX87IE;
+        return X87QuietNaN(X87IsNaN(a) ? a : b);
+    }
+    double result = 0;
+    switch (op) {
+    case X87Op::Fadd:
+        if (std::isinf(a) && std::isinf(b) &&
+            std::signbit(a) != std::signbit(b)) {
+            X87SetInvalid(state);
+            return X87Indefinite();
+        }
+        result = a + b;
+        break;
+    case X87Op::Fsub:
+        if (std::isinf(a) && std::isinf(b) &&
+            std::signbit(a) == std::signbit(b)) {
+            X87SetInvalid(state);
+            return X87Indefinite();
+        }
+        result = a - b;
+        break;
+    case X87Op::Fmul:
+        if ((a == 0.0 && std::isinf(b)) || (b == 0.0 && std::isinf(a))) {
+            X87SetInvalid(state);
+            return X87Indefinite();
+        }
+        result = a * b;
+        break;
+    case X87Op::Fdiv:
+        if (std::isinf(a) && std::isinf(b)) {
+            X87SetInvalid(state);
+            return X87Indefinite();
+        }
+        if (b == 0.0) {
+            if (a == 0.0 || X87IsNaN(a)) {
+                X87SetInvalid(state);
+                return X87Indefinite();
+            }
+            state->x87StatusWord |= kX87ZE;
+            result = a / b;
+            return result;
+        }
+        result = a / b;
+        break;
+    default:
+        return X87Indefinite();
+    }
+    if (std::isfinite(a) && std::isfinite(b) && std::isinf(result))
+        state->x87StatusWord |= kX87OE;
+    return result;
+}
+
+void X87StoreCompareFlags(ExecutionState* state, int result) {
+    // result: -1 less, 0 equal, 1 greater, 2 unordered.
+    state->x87StatusWord = static_cast<uint16_t>(
+        state->x87StatusWord & ~(kX87C0 | kX87C1 | kX87C2 | kX87C3));
+    if (result < 0) state->x87StatusWord |= kX87C0;
+    else if (result == 0) state->x87StatusWord |= kX87C3;
+    else if (result > 1) state->x87StatusWord |= kX87C0 | kX87C2 | kX87C3;
+}
+
+int X87Compare(ExecutionState* state, double a, double b, bool unorderedOnly) {
+    if (X87IsNaN(a) || X87IsNaN(b)) {
+        if (!unorderedOnly || X87IsSNaN(a) || X87IsSNaN(b)) X87SetInvalid(state);
+        return 2;
+    }
+    if (a > b) return 1;
+    if (a < b) return -1;
+    return 0;
+}
+
+void X87StoreEflagsCompare(ExecutionState* state, int result) {
+    state->flags &= ~(kFlagCF | kFlagPF | kFlagZF | kFlagOF | kFlagSF | kFlagAF);
+    if (result < 0) state->flags |= kFlagCF;
+    else if (result == 0) state->flags |= kFlagZF;
+    else if (result > 1) state->flags |= kFlagCF | kFlagPF | kFlagZF;
+    state->x87StatusWord &= ~kX87C1;
+}
+
+void X87DoubleToExtended80(double value, uint8_t out[10]) {
+    const uint64_t bits = X87DoubleBits(value);
+    const bool negative = (bits >> 63) != 0;
+    const uint64_t exponent = (bits >> 52) & 0x7FFULL;
+    const uint64_t mantissa = bits & 0xFFFFFFFFFFFFFULL;
+    uint16_t extendedExponent = 0;
+    uint64_t significand = 0;
+    if (exponent == 0x7FFULL) {
+        extendedExponent = 0x7FFF;
+        if (mantissa == 0) {
+            significand = 0x8000000000000000ULL; // infinity
+        } else {
+            significand = 0x8000000000000000ULL | 0x4000000000000000ULL |
+                (mantissa << 11); // quiet NaN, payload approximated
+        }
+    } else if (exponent == 0 && mantissa == 0) {
+        extendedExponent = 0;
+        significand = 0;
+    } else if (exponent == 0) {
+        // Normalize double subnormals; every double subnormal is a normal
+        // extended-precision value.
+        unsigned shift = 0;
+        uint64_t normalized = mantissa;
+        while ((normalized & 0x0010000000000000ULL) == 0) {
+            normalized <<= 1;
+            ++shift;
+        }
+        extendedExponent = static_cast<uint16_t>(15361 - shift);
+        significand = normalized << 11;
+    } else {
+        const uint64_t biased = exponent + 15360ULL;
+        if (biased >= 0x7FFFULL) {
+            extendedExponent = 0x7FFF;
+            significand = 0x8000000000000000ULL;
+        } else {
+            extendedExponent = static_cast<uint16_t>(biased);
+            significand = 0x8000000000000000ULL | (mantissa << 11);
+        }
+    }
+    for (unsigned i = 0; i < 8; ++i)
+        out[i] = static_cast<uint8_t>((significand >> (i * 8)) & 0xFF);
+    out[8] = static_cast<uint8_t>(extendedExponent & 0xFF);
+    out[9] = static_cast<uint8_t>((extendedExponent >> 8) |
+        (negative ? 0x80 : 0x00));
+}
+
+double X87Extended80ToDouble(const uint8_t in[10]) {
+    uint64_t significand = 0;
+    for (unsigned i = 0; i < 8; ++i)
+        significand |= static_cast<uint64_t>(in[i]) << (i * 8);
+    const uint16_t exponentSign = static_cast<uint16_t>(in[8] | (in[9] << 8));
+    const bool negative = (exponentSign & 0x8000) != 0;
+    const uint16_t exponent = exponentSign & 0x7FFF;
+    const uint64_t signBit = negative ? 0x8000000000000000ULL : 0;
+    if (exponent == 0 && significand == 0)
+        return X87BitsDouble(signBit);
+    if (exponent == 0x7FFF) {
+        if ((significand & 0x7FFFFFFFFFFFFFFFULL) == 0)
+            return X87BitsDouble(signBit | 0x7FF0000000000000ULL);
+        const uint64_t payload = (significand >> 11) & 0xFFFFFFFFFFFFFULL;
+        return X87BitsDouble(signBit | 0x7FF0000000000000ULL |
+            0x0008000000000000ULL | payload);
+    }
+    const int shift = exponent == 0
+        ? 1 - 16383 - 63
+        : static_cast<int>(exponent) - 16383 - 63;
+    double value = std::ldexp(static_cast<double>(significand), shift);
+    if (negative) value = -value;
+    return value;
+}
+
+bool X87LoadMemoryBytes(ExecutionState* state, uint64_t address, uint8_t* out,
+                        size_t bytes) {
+    state->faultAddress = address;
+    state->faultBits = static_cast<uint32_t>(bytes * 8);
+    state->faultWrite = false;
+    if (!state->context->Memory().TryRead(address, out, bytes)) {
+        state->memoryFault = true;
+        return false;
+    }
+    if (state->observer)
+        NotifyMemory(state, address, static_cast<uint32_t>(bytes * 8), false,
+                     out, out, bytes, true);
+    return true;
+}
+
+bool X87StoreMemoryBytes(ExecutionState* state, uint64_t address, const uint8_t* in,
+                         size_t bytes) {
+    state->faultAddress = address;
+    state->faultBits = static_cast<uint32_t>(bytes * 8);
+    state->faultWrite = true;
+    uint8_t before[16]{};
+    const bool beforeValid = state->observer &&
+        state->context->Memory().TryRead(address, before, bytes);
+    if (!state->context->Memory().TryWrite(address, in, bytes)) {
+        state->memoryFault = true;
+        return false;
+    }
+    if (state->observer)
+        NotifyMemory(state, address, static_cast<uint32_t>(bytes * 8), true,
+                     before, in, bytes, beforeValid);
+    return true;
+}
+
+bool X87LoadReal(ExecutionState* state, const DecodedInstruction* ins,
+                 const GuestOperand& operand, double& value) {
+    if (operand.kind == OperandKind::X87) {
+        value = X87GetST(state, operand.reg);
+        return true;
+    }
+    if (operand.kind != OperandKind::Memory) return false;
+    const uint64_t address = CalculateEffectiveAddress(state, ins, operand, true);
+    if (operand.width == 32) {
+        if (!LoadGuestValue(state, address, 32)) return false;
+        const uint32_t bits = static_cast<uint32_t>(state->scratch);
+        float single = 0;
+        std::memcpy(&single, &bits, sizeof(single));
+        value = static_cast<double>(single);
+        return true;
+    }
+    if (operand.width == 64) {
+        if (!LoadGuestValue(state, address, 64)) return false;
+        value = X87BitsDouble(state->scratch);
+        return true;
+    }
+    if (operand.width == 80) {
+        uint8_t bytes[10]{};
+        if (!X87LoadMemoryBytes(state, address, bytes, sizeof(bytes))) return false;
+        value = X87Extended80ToDouble(bytes);
+        return true;
+    }
+    return false;
+}
+
+bool X87LoadInteger(ExecutionState* state, const DecodedInstruction* ins,
+                    const GuestOperand& operand, double& value) {
+    if (operand.kind != OperandKind::Memory) return false;
+    const uint64_t address = CalculateEffectiveAddress(state, ins, operand, true);
+    if (operand.width != 16 && operand.width != 32 && operand.width != 64) return false;
+    if (!LoadGuestValue(state, address, operand.width)) return false;
+    value = static_cast<double>(SignExtend(state->scratch, operand.width));
+    return true;
+}
+
+bool X87StoreReal(ExecutionState* state, const DecodedInstruction* ins,
+                  const GuestOperand& operand, double value) {
+    if (operand.kind == OperandKind::X87) {
+        X87SetST(state, operand.reg, value);
+        return true;
+    }
+    if (operand.kind != OperandKind::Memory) return false;
+    const uint64_t address = CalculateEffectiveAddress(state, ins, operand, true);
+    if (operand.width == 32) {
+        const float single = static_cast<float>(value);
+        uint32_t bits = 0;
+        std::memcpy(&bits, &single, sizeof(bits));
+        return StoreGuestValue(state, address, 32, bits);
+    }
+    if (operand.width == 64)
+        return StoreGuestValue(state, address, 64, X87DoubleBits(value));
+    if (operand.width == 80) {
+        uint8_t bytes[10]{};
+        X87DoubleToExtended80(value, bytes);
+        return X87StoreMemoryBytes(state, address, bytes, sizeof(bytes));
+    }
+    return false;
+}
+
+bool X87StoreInteger(ExecutionState* state, const DecodedInstruction* ins,
+                     const GuestOperand& operand, double value) {
+    if (operand.kind != OperandKind::Memory) return false;
+    const unsigned generation = operand.width;
+    if (generation != 16 && generation != 32 && generation != 64) return false;
+    const double rounded = X87RoundIntegral(value, X87RoundingControl(state));
+    bool invalid = X87IsNaN(value) || std::isinf(value);
+    int64_t converted = 0;
+    if (!invalid) {
+        switch (generation) {
+        case 16:
+            if (rounded < -32768.0 || rounded > 32767.0) invalid = true;
+            else converted = static_cast<int64_t>(rounded);
+            break;
+        case 32:
+            if (rounded < -2147483648.0 || rounded > 2147483647.0) invalid = true;
+            else converted = static_cast<int64_t>(rounded);
+            break;
+        default:
+            if (rounded >= 9223372036854775808.0 ||
+                rounded < -9223372036854775808.0) invalid = true;
+            else converted = static_cast<int64_t>(rounded);
+            break;
+        }
+    }
+    uint64_t result = 0;
+    if (invalid) {
+        state->x87StatusWord = static_cast<uint16_t>(
+            (state->x87StatusWord | kX87IE) & ~kX87C1);
+        result = generation == 16 ? 0x8000ULL :
+            (generation == 32 ? 0x80000000ULL : 0x8000000000000000ULL);
+    } else {
+        result = static_cast<uint64_t>(converted) & WidthMask(generation);
+    }
+    const uint64_t address = CalculateEffectiveAddress(state, ins, operand, true);
+    return StoreGuestValue(state, address, generation, result);
+}
+
+unsigned X87OperandIndex(const DecodedInstruction* ins, unsigned slot) {
+    if (slot >= ins->operandCount) return 0;
+    return ins->operands[slot].kind == OperandKind::X87
+        ? (ins->operands[slot].reg & 7u) : 0u;
+}
+
+bool X87TestCondition(uint64_t flags, Condition condition) {
+    const bool cf = (flags & kFlagCF) != 0;
+    const bool pf = (flags & kFlagPF) != 0;
+    const bool zf = (flags & kFlagZF) != 0;
+    switch (condition) {
+    case Condition::Below: return cf;
+    case Condition::AboveOrEqual: return !cf;
+    case Condition::Equal: return zf;
+    case Condition::NotEqual: return !zf;
+    case Condition::BelowOrEqual: return cf || zf;
+    case Condition::Above: return !cf && !zf;
+    case Condition::Parity: return pf;
+    case Condition::NoParity: return !pf;
+    default: return false;
+    }
+}
+
+bool ExecuteX87(ExecutionState* state, const DecodedInstruction* ins) {
+    auto advance = [&]() {
+        state->rip = ins->nextAddress;
+        return true;
+    };
+    const auto& op0 = ins->operands[0];
+    const unsigned count = ins->operandCount;
+    auto popMany = [&]() { for (unsigned i = 0; i < ins->x87Pop; ++i) X87Pop(state); };
+
+    switch (ins->x87) {
+    case X87Op::Fld: {
+        if (count < 1) return false;
+        double value = 0;
+        if (!X87LoadReal(state, ins, op0, value)) return false;
+        X87Push(state, value);
+        break;
+    }
+    case X87Op::Fst:
+    case X87Op::Fstp: {
+        if (count < 1) return false;
+        if (!X87StoreReal(state, ins, op0, X87GetST(state, 0))) return false;
+        if (ins->x87Pop) popMany();
+        break;
+    }
+    case X87Op::Fild: {
+        if (count < 1) return false;
+        double value = 0;
+        if (!X87LoadInteger(state, ins, op0, value)) return false;
+        X87Push(state, value);
+        break;
+    }
+    case X87Op::Fist:
+    case X87Op::Fistp: {
+        if (count < 1) return false;
+        if (!X87StoreInteger(state, ins, op0, X87GetST(state, 0))) return false;
+        if (ins->x87Pop) popMany();
+        break;
+    }
+    case X87Op::Fiadd:
+    case X87Op::Fisub:
+    case X87Op::Fimul:
+    case X87Op::Fidiv: {
+        if (count < 1) return false;
+        double value = 0;
+        if (!X87LoadInteger(state, ins, op0, value)) return false;
+        X87Op op = ins->x87 == X87Op::Fiadd ? X87Op::Fadd :
+            ins->x87 == X87Op::Fisub ? X87Op::Fsub :
+            ins->x87 == X87Op::Fimul ? X87Op::Fmul : X87Op::Fdiv;
+        X87SetST(state, 0, X87Binary(state, op, X87GetST(state, 0), value));
+        break;
+    }
+    case X87Op::Ficom: {
+        if (count < 1) return false;
+        double value = 0;
+        if (!X87LoadInteger(state, ins, op0, value)) return false;
+        X87StoreCompareFlags(state, X87Compare(state, X87GetST(state, 0), value, false));
+        if (ins->x87Pop) popMany();
+        break;
+    }
+    case X87Op::Fadd:
+    case X87Op::Fsub:
+    case X87Op::Fsubr:
+    case X87Op::Fmul:
+    case X87Op::Fdiv:
+    case X87Op::Fdivr: {
+        if (count == 1 && op0.kind == OperandKind::Memory) {
+            double value = 0;
+            if (!X87LoadReal(state, ins, op0, value)) return false;
+            const double lhs = X87GetST(state, 0);
+            double result = 0;
+            switch (ins->x87) {
+            case X87Op::Fadd: result = X87Binary(state, X87Op::Fadd, lhs, value); break;
+            case X87Op::Fsub: result = X87Binary(state, X87Op::Fsub, lhs, value); break;
+            case X87Op::Fsubr: result = X87Binary(state, X87Op::Fsub, value, lhs); break;
+            case X87Op::Fmul: result = X87Binary(state, X87Op::Fmul, lhs, value); break;
+            case X87Op::Fdiv: result = X87Binary(state, X87Op::Fdiv, lhs, value); break;
+            default: result = X87Binary(state, X87Op::Fdiv, value, lhs); break;
+            }
+            X87SetST(state, 0, result);
+            break;
+        }
+        unsigned dstIndex = 0;
+        unsigned srcIndex = 1;
+        if (count == 2) {
+            dstIndex = X87OperandIndex(ins, 0);
+            srcIndex = X87OperandIndex(ins, 1);
+        } else if (count == 1) {
+            dstIndex = 0;
+            srcIndex = X87OperandIndex(ins, 0);
+        } else {
+            dstIndex = 1;
+            srcIndex = 0;
+        }
+        const double lhs = X87GetST(state, dstIndex);
+        const double rhs = X87GetST(state, srcIndex);
+        double result = 0;
+        switch (ins->x87) {
+        case X87Op::Fadd: result = X87Binary(state, X87Op::Fadd, lhs, rhs); break;
+        case X87Op::Fsub: result = X87Binary(state, X87Op::Fsub, lhs, rhs); break;
+        case X87Op::Fsubr: result = X87Binary(state, X87Op::Fsub, rhs, lhs); break;
+        case X87Op::Fmul: result = X87Binary(state, X87Op::Fmul, lhs, rhs); break;
+        case X87Op::Fdiv: result = X87Binary(state, X87Op::Fdiv, lhs, rhs); break;
+        default: result = X87Binary(state, X87Op::Fdiv, rhs, lhs); break;
+        }
+        X87SetST(state, dstIndex, result);
+        if (ins->x87Pop) popMany();
+        break;
+    }
+    case X87Op::Fcom:
+    case X87Op::Fucom:
+    case X87Op::Fcomi:
+    case X87Op::Fucomi: {
+        double rhs = 0;
+        unsigned lhsIndex = 0;
+        if (count == 1 && op0.kind == OperandKind::Memory) {
+            if (!X87LoadReal(state, ins, op0, rhs)) return false;
+        } else {
+            if (count == 2) {
+                lhsIndex = X87OperandIndex(ins, 0);
+                rhs = X87GetST(state, X87OperandIndex(ins, 1));
+            } else if (count == 1) {
+                rhs = X87GetST(state, X87OperandIndex(ins, 0));
+            } else {
+                rhs = X87GetST(state, 1);
+            }
+        }
+        // FUCOM/FUCOMI accept QNaN operands without raising invalid; FCOM/FCOMI
+        // signal invalid for every NaN operand.
+        const bool quietUnordered = ins->x87 == X87Op::Fucom || ins->x87 == X87Op::Fucomi;
+        const int result = X87Compare(state, X87GetST(state, lhsIndex), rhs, quietUnordered);
+        if (ins->x87 == X87Op::Fcomi || ins->x87 == X87Op::Fucomi)
+            X87StoreEflagsCompare(state, result);
+        else
+            X87StoreCompareFlags(state, result);
+        if (ins->x87Pop) popMany();
+        break;
+    }
+    case X87Op::Fcmov: {
+        unsigned srcIndex = 1;
+        if (count == 1) srcIndex = X87OperandIndex(ins, 0);
+        else if (count == 2) srcIndex = X87OperandIndex(ins, 1);
+        if (X87TestCondition(state->flags, ins->condition))
+            X87SetST(state, 0, X87GetST(state, srcIndex));
+        break;
+    }
+    case X87Op::Fchs: {
+        double value = X87GetST(state, 0);
+        if (X87IsNaN(value)) {
+            if (X87IsSNaN(value)) state->x87StatusWord |= kX87IE;
+            value = X87QuietNaN(value);
+        }
+        X87SetST(state, 0, -value);
+        break;
+    }
+    case X87Op::Fabs: {
+        double value = X87GetST(state, 0);
+        if (X87IsNaN(value)) {
+            if (X87IsSNaN(value)) state->x87StatusWord |= kX87IE;
+            value = X87QuietNaN(value);
+        }
+        X87SetST(state, 0, std::fabs(value));
+        break;
+    }
+    case X87Op::Fsqrt: {
+        const double value = X87GetST(state, 0);
+        double result = 0;
+        if (X87IsNaN(value)) {
+            if (X87IsSNaN(value)) state->x87StatusWord |= kX87IE;
+            result = X87QuietNaN(value);
+        } else if (value == 0.0) {
+            result = value; // preserves the sign of -0.0
+        } else if (value < 0.0) {
+            X87SetInvalid(state);
+            result = X87Indefinite();
+        } else {
+            result = std::sqrt(value);
+        }
+        X87SetST(state, 0, result);
+        break;
+    }
+    case X87Op::Frndint:
+        X87SetST(state, 0, X87RoundIntegral(X87GetST(state, 0), X87RoundingControl(state)));
+        break;
+    case X87Op::Fscale: {
+        const double value = X87GetST(state, 0);
+        const double scale = X87GetST(state, 1);
+        double result = 0;
+        if (X87IsNaN(value) || X87IsNaN(scale)) {
+            if (X87IsSNaN(value) || X87IsSNaN(scale)) state->x87StatusWord |= kX87IE;
+            result = X87QuietNaN(X87IsNaN(value) ? value : scale);
+        } else if (std::isinf(scale)) {
+            if (value == 0.0) result = 0.0;
+            else if (std::signbit(scale) == std::signbit(value)) result = std::copysign(INFINITY, value);
+            else result = std::copysign(0.0, value);
+        } else {
+            double truncated = std::trunc(scale);
+            if (truncated > 100000.0) truncated = 100000.0;
+            if (truncated < -100000.0) truncated = -100000.0;
+            result = std::ldexp(value, static_cast<int>(truncated));
+        }
+        X87SetST(state, 0, result);
+        break;
+    }
+    case X87Op::Fprem:
+    case X87Op::Fprem1: {
+        const double dividend = X87GetST(state, 0);
+        const double divisor = X87GetST(state, 1);
+        state->x87StatusWord &= ~(kX87C0 | kX87C1 | kX87C2 | kX87C3);
+        if (X87IsNaN(dividend) || X87IsNaN(divisor)) {
+            if (X87IsSNaN(dividend) || X87IsSNaN(divisor)) state->x87StatusWord |= kX87IE;
+            X87SetST(state, 0, X87QuietNaN(X87IsNaN(dividend) ? dividend : divisor));
+        } else if (!std::isfinite(dividend) || !std::isfinite(divisor) || divisor == 0.0) {
+            X87SetInvalid(state);
+            X87SetST(state, 0, X87Indefinite());
+        } else {
+            const double remainder = ins->x87 == X87Op::Fprem
+                ? std::fmod(dividend, divisor) : std::remainder(dividend, divisor);
+            const double quotient = (dividend - remainder) / divisor;
+            double qmod = std::fmod(quotient, 8.0);
+            if (qmod < 0) qmod += 8.0;
+            const unsigned q = static_cast<unsigned>(qmod) & 7u;
+            if (q & 4u) state->x87StatusWord |= kX87C0;
+            if (q & 2u) state->x87StatusWord |= kX87C1;
+            if (q & 1u) state->x87StatusWord |= kX87C3;
+            X87SetST(state, 0, remainder);
+        }
+        break;
+    }
+    case X87Op::Fxch: {
+        unsigned index = 1;
+        if (count >= 1) index = X87OperandIndex(ins, 0);
+        const unsigned topPhysical = state->x87Top;
+        const unsigned otherPhysical = (state->x87Top + index) & 7u;
+        std::swap(state->x87Stack[topPhysical], state->x87Stack[otherPhysical]);
+        const unsigned topTag = X87Tag(state, topPhysical);
+        X87SetTag(state, topPhysical, X87Tag(state, otherPhysical));
+        X87SetTag(state, otherPhysical, topTag);
+        break;
+    }
+    case X87Op::Ffree: {
+        const unsigned index = count >= 1 ? X87OperandIndex(ins, 0) : 0u;
+        X87SetTag(state, (state->x87Top + index) & 7u, 3u);
+        break;
+    }
+    case X87Op::Fincstp:
+        X87SetTop(state, (state->x87Top + 1u) & 7u);
+        break;
+    case X87Op::Fdecstp:
+        X87SetTop(state, (state->x87Top + 7u) & 7u);
+        break;
+    case X87Op::FldConst: {
+        static constexpr double kConstants[7] = {
+            1.0, 0.0, 3.14159265358979323846, 1.44269504088896340736,
+            3.32192809488736234787, 0.30102999566398119521,
+            0.69314718055994530942,
+        };
+        X87Push(state, kConstants[ins->x87Constant < 7 ? ins->x87Constant : 0]);
+        break;
+    }
+    case X87Op::Fsin:
+    case X87Op::Fcos: {
+        const double argument = X87GetST(state, 0);
+        if (X87IsNaN(argument) || std::isinf(argument)) {
+            if (X87IsSNaN(argument) || std::isinf(argument)) state->x87StatusWord |= kX87IE;
+            state->x87StatusWord &= ~kX87C2;
+            X87SetST(state, 0, X87IsNaN(argument) ? X87QuietNaN(argument) : X87Indefinite());
+        } else if (std::fabs(argument) >= 9223372036854775808.0) {
+            state->x87StatusWord |= kX87C2; // argument reduction incomplete; ST0 unchanged
+        } else {
+            state->x87StatusWord &= ~kX87C2;
+            X87SetST(state, 0, ins->x87 == X87Op::Fsin
+                ? std::sin(argument) : std::cos(argument));
+        }
+        break;
+    }
+    case X87Op::Fsincos: {
+        const double argument = X87GetST(state, 0);
+        if (X87IsNaN(argument) || std::isinf(argument)) {
+            if (X87IsSNaN(argument) || std::isinf(argument)) state->x87StatusWord |= kX87IE;
+            state->x87StatusWord &= ~kX87C2;
+            X87SetST(state, 0, X87IsNaN(argument) ? X87QuietNaN(argument) : X87Indefinite());
+        } else if (std::fabs(argument) >= 9223372036854775808.0) {
+            state->x87StatusWord |= kX87C2;
+        } else {
+            state->x87StatusWord &= ~kX87C2;
+            const double sine = std::sin(argument);
+            const double cosine = std::cos(argument);
+            X87SetST(state, 0, sine);
+            X87Push(state, cosine);
+        }
+        break;
+    }
+    case X87Op::Fptan: {
+        const double argument = X87GetST(state, 0);
+        if (X87IsNaN(argument) || std::isinf(argument)) {
+            if (X87IsSNaN(argument) || std::isinf(argument)) state->x87StatusWord |= kX87IE;
+            state->x87StatusWord &= ~kX87C2;
+            X87SetST(state, 0, X87IsNaN(argument) ? X87QuietNaN(argument) : X87Indefinite());
+        } else if (std::fabs(argument) >= 9223372036854775808.0) {
+            state->x87StatusWord |= kX87C2;
+        } else {
+            state->x87StatusWord &= ~kX87C2;
+            X87SetST(state, 0, std::tan(argument));
+            X87Push(state, 1.0);
+        }
+        break;
+    }
+    case X87Op::Fpatan: {
+        const double y = X87GetST(state, 1);
+        const double x = X87GetST(state, 0);
+        double result = 0;
+        if (X87IsNaN(x) || X87IsNaN(y)) {
+            if (X87IsSNaN(x) || X87IsSNaN(y)) state->x87StatusWord |= kX87IE;
+            result = X87QuietNaN(X87IsNaN(y) ? y : x);
+        } else {
+            result = std::atan2(y, x);
+        }
+        X87SetST(state, 1, result);
+        X87Pop(state);
+        break;
+    }
+    case X87Op::Fyl2x:
+    case X87Op::Fyl2xp1: {
+        const double multiplier = X87GetST(state, 1);
+        const double argument = X87GetST(state, 0);
+        double result = 0;
+        if (X87IsNaN(argument) || X87IsNaN(multiplier)) {
+            if (X87IsSNaN(argument) || X87IsSNaN(multiplier)) state->x87StatusWord |= kX87IE;
+            result = X87QuietNaN(X87IsNaN(multiplier) ? multiplier : argument);
+        } else if (ins->x87 == X87Op::Fyl2x) {
+            if (argument < 0.0) {
+                X87SetInvalid(state);
+                result = X87Indefinite();
+            } else if (argument == 0.0) {
+                state->x87StatusWord |= kX87ZE;
+                result = std::copysign(INFINITY, -multiplier);
+            } else if (std::isinf(argument) && multiplier == 0.0) {
+                X87SetInvalid(state);
+                result = X87Indefinite();
+            } else {
+                result = multiplier * std::log2(argument);
+            }
+        } else {
+            if (argument <= -1.0) {
+                X87SetInvalid(state);
+                result = X87Indefinite();
+            } else {
+                result = multiplier * std::log2(argument + 1.0);
+            }
+        }
+        X87SetST(state, 1, result);
+        X87Pop(state);
+        break;
+    }
+    case X87Op::F2xm1: {
+        const double value = X87GetST(state, 0);
+        double result = 0;
+        if (X87IsNaN(value)) {
+            if (X87IsSNaN(value)) state->x87StatusWord |= kX87IE;
+            result = X87QuietNaN(value);
+        } else if (value < -1.0 || value > 1.0) {
+            X87SetInvalid(state);
+            result = X87Indefinite();
+        } else {
+            result = std::exp2(value) - 1.0;
+        }
+        X87SetST(state, 0, result);
+        break;
+    }
+    case X87Op::Fxtract: {
+        const double value = X87GetST(state, 0);
+        double exponent = 0;
+        double significand = 0;
+        if (X87IsNaN(value)) {
+            if (X87IsSNaN(value)) state->x87StatusWord |= kX87IE;
+            exponent = X87QuietNaN(value);
+            significand = exponent;
+        } else if (std::isinf(value)) {
+            exponent = value > 0 ? INFINITY : -INFINITY;
+            significand = X87Indefinite();
+        } else if (value == 0.0) {
+            exponent = -INFINITY;
+            significand = value;
+        } else {
+            int binaryExponent = 0;
+            const double fraction = std::frexp(std::fabs(value), &binaryExponent);
+            significand = std::copysign(fraction * 2.0, value);
+            exponent = static_cast<double>(binaryExponent - 1);
+        }
+        X87SetST(state, 0, exponent);
+        X87Push(state, significand);
+        break;
+    }
+    case X87Op::Finit:
+        state->x87ControlWord = 0x037F;
+        state->x87StatusWord = 0;
+        state->x87TagWord = 0xFFFF;
+        state->x87Top = 0;
+        for (double& value : state->x87Stack) value = 0.0;
+        break;
+    case X87Op::Fclex:
+        state->x87StatusWord = static_cast<uint16_t>(
+            state->x87StatusWord & ~kX87ClearOnClex);
+        break;
+    case X87Op::Fstcw: {
+        if (count < 1 || op0.kind != OperandKind::Memory || op0.width != 16) return false;
+        const uint64_t address = CalculateEffectiveAddress(state, ins, op0, true);
+        if (!StoreGuestValue(state, address, 16, state->x87ControlWord)) return false;
+        break;
+    }
+    case X87Op::Fldcw: {
+        if (count < 1 || op0.kind != OperandKind::Memory || op0.width != 16) return false;
+        const uint64_t address = CalculateEffectiveAddress(state, ins, op0, true);
+        if (!LoadGuestValue(state, address, 16)) return false;
+        state->x87ControlWord = static_cast<uint16_t>(state->scratch);
+        break;
+    }
+    case X87Op::Fstsw: {
+        if (count < 1) return false;
+        if (op0.kind == OperandKind::Register) {
+            state->gpr[0] = (state->gpr[0] & ~0xFFFFULL) | state->x87StatusWord;
+        } else if (op0.kind == OperandKind::Memory && op0.width == 16) {
+            const uint64_t address = CalculateEffectiveAddress(state, ins, op0, true);
+            if (!StoreGuestValue(state, address, 16, state->x87StatusWord)) return false;
+        } else {
+            return false;
+        }
+        break;
+    }
+    case X87Op::Fnop:
+    case X87Op::Fwait:
+        break;
+    default:
+        return false;
+    }
+    return advance();
 }
 
 bool ExecuteStack(ExecutionState* state, const DecodedInstruction* ins) {
@@ -3224,6 +4110,9 @@ bool EmitOne(Assembler& a, const DecodedInstruction& ins, std::string& error) {
         EmitCheckedHelper(a, &ExecuteFxrstor, ins);
         return true;
     }
+    case GuestOpcode::X87:
+        EmitCheckedHelper(a, &ExecuteX87, ins);
+        return true;
     case GuestOpcode::Cld:
     case GuestOpcode::Std:
         return EmitDirectionFlag(a, ins);
@@ -3405,12 +4294,14 @@ bool CodeEmitter::Emit(const BasicBlock& block, EmittedCode& output, std::string
     // Preserve the host MXCSR for the whole block and apply guest rounding.
     a.stmxcsr(ptr(r12, HostMxcsrOffset()));
     EmitLoadActiveMxcsr(a);
+    a.mov(qword_ptr(r12, InstructionIndexOffset()), imm(0));
     for (const auto& ins : block.instructions) {
         // Record the exact guest instruction before it executes. A checked
         // helper that faults exits through EmitFaultGuard, so state.rip is the
         // faulting RIP rather than the block entry address.
         a.mov(rax, imm(ins.address));
         a.mov(ptr(r12, RipOffset()), rax);
+        a.inc(qword_ptr(r12, InstructionIndexOffset()));
         if (!EmitOne(a, ins, error)) return false;
         if (ins.controlFlow) break;
     }

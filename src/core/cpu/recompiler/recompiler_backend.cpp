@@ -36,6 +36,11 @@ void SyncFromContext(const HLE::CpuContext& context, ExecutionState& state) {
     }
     state.mxcsr = context.mxcsr;
     state.xcr0 = context.xcr0;
+    state.x87Top = context.fpuTop;
+    state.x87ControlWord = context.fpuControlWord;
+    state.x87StatusWord = context.fpuStatusWord;
+    state.x87TagWord = context.fpuTagWord;
+    for (int i = 0; i < 8; ++i) state.x87Stack[i] = context.fpuStack[i];
 }
 
 void SyncToContext(const ExecutionState& state) {
@@ -49,6 +54,11 @@ void SyncToContext(const ExecutionState& state) {
     }
     state.context->mxcsr = state.mxcsr;
     state.context->xcr0 = state.xcr0;
+    state.context->fpuTop = state.x87Top;
+    state.context->fpuControlWord = state.x87ControlWord;
+    state.context->fpuStatusWord = state.x87StatusWord;
+    state.context->fpuTagWord = state.x87TagWord;
+    for (int i = 0; i < 8; ++i) state.context->fpuStack[i] = state.x87Stack[i];
 }
 
 std::string RipText(uint64_t rip) {

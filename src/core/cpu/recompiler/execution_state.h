@@ -54,6 +54,20 @@ struct ExecutionState {
     /// Read-only diagnostic observer. Null in normal execution.
     Diagnostics::IExecutionObserver* observer = nullptr;
     uint64_t guestThreadId = 0;
+    /// Index (1-based) of the currently executing instruction inside the
+    /// block. Diagnostic watch events use it to report an exact instruction
+    /// count even before the block's OnBlock callback runs.
+    uint64_t instructionIndex = 0;
+    /// x87 register stack. Values are stored as host doubles; 80-bit
+    /// extended precision is approximated and converted only at m80
+    /// load/store boundaries. x87Top is the architectural TOP pointer and
+    /// x87TagWord keeps two bits per physical register (0 valid, 1 zero,
+    /// 2 special, 3 empty).
+    double x87Stack[8]{};
+    uint8_t x87Top = 0;
+    uint16_t x87ControlWord = 0x037F;
+    uint16_t x87StatusWord = 0;
+    uint16_t x87TagWord = 0xFFFF;
 };
 
 using CompiledBlockFunction = void (*)(ExecutionState*);

@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -5235,6 +5236,269 @@ void TestStringCompare() {
     }
 }
 
+void TestX87() {
+    {
+        // FLD/FSTP m64 and m80 round-trip through the extended format.
+        Fixture f;
+        const double value = 12.5;
+        const uint64_t src64 = kData + 0x100;
+        const uint64_t dst80 = kData + 0x120;
+        const uint64_t src80 = kData + 0x140;
+        const uint64_t dst64 = kData + 0x160;
+        const uint8_t extended[10] = {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xC8,0x02,0x40};
+        Require(f.memory->TryWrite(src64, reinterpret_cast<const uint8_t*>(&value), 8) &&
+                f.memory->TryWrite(src80, extended, 10),
+                "could not write x87 memory fixture");
+        f.context.SetReg(CpuRegister::Rbx, src64);
+        f.context.SetReg(CpuRegister::Rcx, dst80);
+        f.context.SetReg(CpuRegister::Rdx, src80);
+        f.context.SetReg(CpuRegister::Rsi, dst64);
+        f.WriteCode({0xDD,0x03, 0xDB,0x39, 0xDB,0x2A, 0xDD,0x1E, 0xC3});
+        f.Run();
+        uint8_t stored80[10]{};
+        Require(f.memory->TryRead(dst80, stored80, 10) &&
+                std::memcmp(stored80, extended, 10) == 0,
+                "x87 m64 to m80 store did not match the extended format");
+        double stored64 = 0;
+        Require(f.memory->TryRead(dst64, reinterpret_cast<uint8_t*>(&stored64), 8) &&
+                stored64 == 12.5,
+                "x87 m80 load to m64 store did not round-trip 12.5");
+    }
+    {
+        // Register arithmetic order for SUBR/DIVR and the popping forms.
+        auto runBinary = [](std::vector<uint8_t> operation, double first, double second) {
+            Fixture f;
+            const uint64_t a = kData + 0x100;
+            const uint64_t b = kData + 0x108;
+            const uint64_t out = kData + 0x110;
+            Require(f.memory->TryWrite(a, reinterpret_cast<const uint8_t*>(&first), 8) &&
+                    f.memory->TryWrite(b, reinterpret_cast<const uint8_t*>(&second), 8),
+                    "could not write x87 arithmetic fixture");
+            f.context.SetReg(CpuRegister::Rbx, a);
+            f.context.SetReg(CpuRegister::Rcx, b);
+            f.context.SetReg(CpuRegister::Rdx, out);
+            std::vector<uint8_t> code = {0xDD,0x03, 0xDD,0x01}; // fld [rbx]; fld [rcx]
+            code.insert(code.end(), operation.begin(), operation.end());
+            code.insert(code.end(), {0xDD,0x1A, 0xC3}); // fstp qword [rdx]; ret
+            f.WriteCode(code);
+            f.Run();
+            double result = 0;
+            Require(f.memory->TryRead(out, reinterpret_cast<uint8_t*>(&result), 8),
+                    "could not read x87 arithmetic result");
+            return result;
+        };
+        auto close = [](double a, double b) { return std::fabs(a - b) < 1e-12; };
+        Require(close(runBinary({0xD8,0xE1}, 3.0, 10.0), 7.0),
+                "FSUB ST0,ST1 result was wrong");
+        Require(close(runBinary({0xD8,0xE9}, 3.0, 10.0), -7.0),
+                "FSUBR ST0,ST1 did not compute ST1-ST0");
+        Require(close(runBinary({0xDE,0xE9}, 3.0, 10.0), -7.0),
+                "FSUBP did not compute ST1-ST0 and pop");
+        Require(close(runBinary({0xDE,0xE1}, 3.0, 10.0), 7.0),
+                "FSUBRP did not compute ST0-ST1 and pop");
+        Require(close(runBinary({0xD8,0xF1}, 3.0, 10.0), 10.0 / 3.0),
+                "FDIV ST0,ST1 result was wrong");
+        Require(close(runBinary({0xD8,0xF9}, 3.0, 10.0), 0.3),
+                "FDIVR ST0,ST1 did not compute ST1/ST0");
+        Require(close(runBinary({0xDE,0xF9}, 3.0, 10.0), 0.3),
+                "FDIVP did not compute ST1/ST0 and pop");
+        Require(close(runBinary({0xDE,0xF1}, 3.0, 10.0), 10.0 / 3.0),
+                "FDIVRP did not compute ST0/ST1 and pop");
+        Require(close(runBinary({0xD8,0xC1}, 3.0, 10.0), 13.0) &&
+                close(runBinary({0xDE,0xC1}, 3.0, 10.0), 13.0) &&
+                close(runBinary({0xD8,0xC9}, 3.0, 10.0), 30.0) &&
+                close(runBinary({0xDE,0xC9}, 3.0, 10.0), 30.0),
+                "FADD/FMUL register or popping forms were wrong");
+    }
+    {
+        // Compare condition codes and FNSTSW AX.
+        auto runCompare = [](double a, double b) {
+            Fixture f;
+            const uint64_t lhs = kData + 0x100;
+            const uint64_t rhs = kData + 0x108;
+            const uint64_t out = kData + 0x110;
+            Require(f.memory->TryWrite(lhs, reinterpret_cast<const uint8_t*>(&a), 8) &&
+                    f.memory->TryWrite(rhs, reinterpret_cast<const uint8_t*>(&b), 8),
+                    "could not write x87 compare fixture");
+            f.context.SetReg(CpuRegister::Rbx, lhs);
+            f.context.SetReg(CpuRegister::Rcx, rhs);
+            f.context.SetReg(CpuRegister::Rdx, out);
+            f.context.SetReg(CpuRegister::Rax, 0x123456789ABCDEF0ULL);
+            // fld [rbx]; fld [rcx]; fcom st(1); fnstsw ax; mov [rdx],ax; ret
+            f.WriteCode({0xDD,0x03, 0xDD,0x01, 0xD8,0xD1, 0xDF,0xE0, 0x66,0x89,0x02, 0xC3});
+            f.Run();
+            uint16_t status = 0;
+            Require(f.memory->TryRead(out, reinterpret_cast<uint8_t*>(&status), 2),
+                    "could not read x87 status word");
+            Require((f.context.GetReg(CpuRegister::Rax) & 0xFFFFFFFFFFFF0000ULL) ==
+                    0x123456789ABC0000ULL,
+                    "FNSTSW AX changed bits above AX");
+            Require((status & 0xFFFF) ==
+                    static_cast<uint16_t>(f.context.GetReg(CpuRegister::Rax) & 0xFFFF),
+                    "FNSTSW AX did not match the stored status word");
+            return status;
+        };
+        const double qnan = std::numeric_limits<double>::quiet_NaN();
+        uint16_t status = runCompare(3.0, 5.0);
+        Require((status & 0x4500) == 0 && (status & 0x3800) == 0x3000,
+                "FCOM greater-than condition codes or TOP were wrong");
+        status = runCompare(5.0, 3.0);
+        Require((status & 0x4500) == 0x0100, "FCOM less-than C0 was wrong");
+        status = runCompare(4.0, 4.0);
+        Require((status & 0x4500) == 0x4000, "FCOM equal C3 was wrong");
+        status = runCompare(4.0, qnan);
+        Require((status & 0x4500) == 0x4500 && (status & 1) != 0,
+                "FCOM unordered codes or invalid flag were wrong: status=" +
+                std::to_string(status));
+    }
+    {
+        // FCOMI maps the comparison to EFLAGS.
+        auto runComI = [](double a, double b) {
+            Fixture f;
+            const uint64_t lhs = kData + 0x100;
+            const uint64_t rhs = kData + 0x108;
+            Require(f.memory->TryWrite(lhs, reinterpret_cast<const uint8_t*>(&a), 8) &&
+                    f.memory->TryWrite(rhs, reinterpret_cast<const uint8_t*>(&b), 8),
+                    "could not write FCOMI fixture");
+            f.context.SetReg(CpuRegister::Rbx, lhs);
+            f.context.SetReg(CpuRegister::Rcx, rhs);
+            f.WriteCode({0xDD,0x03, 0xDD,0x01, 0xDB,0xF1, 0xC3}); // fcomi st(0),st(1)
+            f.Run();
+            return f.context.rflags & (kFlagCF | kFlagPF | kFlagZF | kFlagOF | kFlagSF | kFlagAF);
+        };
+        Require(runComI(3.0, 5.0) == 0, "FCOMI greater-than flags were wrong");
+        Require(runComI(5.0, 3.0) == kFlagCF, "FCOMI less-than CF was wrong");
+        Require(runComI(4.0, 4.0) == kFlagZF, "FCOMI equal ZF was wrong");
+        Require(runComI(4.0, std::numeric_limits<double>::quiet_NaN()) ==
+                (kFlagCF | kFlagPF | kFlagZF), "FCOMI unordered flags were wrong");
+    }
+    {
+        // FISTP honors all four control-word rounding modes.
+        const double values[2] = {2.5, -2.5};
+        const int32_t expected[2][4] = {{2, 2, 3, 2}, {-2, -3, -2, -2}};
+        for (int valueIndex = 0; valueIndex < 2; ++valueIndex) {
+            for (unsigned mode = 0; mode < 4; ++mode) {
+                Fixture f;
+                const uint64_t cwAddress = kData + 0x100;
+                const uint64_t valueAddress = kData + 0x108;
+                const uint64_t out = kData + 0x110;
+                const uint16_t cw = static_cast<uint16_t>(0x037F | (mode << 10));
+                const double value = values[valueIndex];
+                Require(f.memory->TryWrite(cwAddress, reinterpret_cast<const uint8_t*>(&cw), 2) &&
+                        f.memory->TryWrite(valueAddress, reinterpret_cast<const uint8_t*>(&value), 8),
+                        "could not write FIST rounding fixture");
+                f.context.SetReg(CpuRegister::Rbx, cwAddress);
+                f.context.SetReg(CpuRegister::Rcx, valueAddress);
+                f.context.SetReg(CpuRegister::Rdx, out);
+                // fldcw [rbx]; fld qword [rcx]; fistp dword [rdx]; ret
+                f.WriteCode({0xD9,0x2B, 0xDD,0x01, 0xDB,0x1A, 0xC3});
+                f.Run();
+                int32_t result = 0;
+                Require(f.memory->TryRead(out, reinterpret_cast<uint8_t*>(&result), 4) &&
+                        result == expected[valueIndex][mode],
+                        "FISTP rounding mode result was wrong");
+            }
+        }
+    }
+    {
+        // FXCH swaps ST0/ST1; FFREE leaves TOP unchanged; FINCSTP/FDECSTP move it.
+        Fixture f;
+        const double a = 3.0, b = 5.0;
+        const uint64_t aAddress = kData + 0x100;
+        const uint64_t bAddress = kData + 0x108;
+        const uint64_t out1 = kData + 0x110;
+        const uint64_t out2 = kData + 0x118;
+        Require(f.memory->TryWrite(aAddress, reinterpret_cast<const uint8_t*>(&a), 8) &&
+                f.memory->TryWrite(bAddress, reinterpret_cast<const uint8_t*>(&b), 8),
+                "could not write FXCH fixture");
+        f.context.SetReg(CpuRegister::Rbx, aAddress);
+        f.context.SetReg(CpuRegister::Rcx, bAddress);
+        f.context.SetReg(CpuRegister::Rdx, out1);
+        f.context.SetReg(CpuRegister::Rsi, out2);
+        // fld [rbx]; fld [rcx]; fxch st(1); fstp [rdx]; fstp [rsi]
+        f.WriteCode({0xDD,0x03, 0xDD,0x01, 0xD9,0xC9, 0xDD,0x1A, 0xDD,0x1E, 0xC3});
+        f.Run();
+        double first = 0, second = 0;
+        Require(f.memory->TryRead(out1, reinterpret_cast<uint8_t*>(&first), 8) &&
+                f.memory->TryRead(out2, reinterpret_cast<uint8_t*>(&second), 8) &&
+                first == 3.0 && second == 5.0,
+                "FXCH did not swap ST0 and ST1");
+    }
+    {
+        Fixture f;
+        const double a = 3.0, b = 5.0;
+        const uint64_t aAddress = kData + 0x100;
+        const uint64_t bAddress = kData + 0x108;
+        const uint64_t out = kData + 0x110;
+        const uint64_t statusAddress = kData + 0x118;
+        Require(f.memory->TryWrite(aAddress, reinterpret_cast<const uint8_t*>(&a), 8) &&
+                f.memory->TryWrite(bAddress, reinterpret_cast<const uint8_t*>(&b), 8),
+                "could not write FFREE fixture");
+        f.context.SetReg(CpuRegister::Rbx, aAddress);
+        f.context.SetReg(CpuRegister::Rcx, bAddress);
+        f.context.SetReg(CpuRegister::Rdx, out);
+        f.context.SetReg(CpuRegister::Rsi, statusAddress);
+        // fld [rbx]; fld [rcx]; ffree st(0); fnstsw ax; mov [rsi],ax; ret
+        f.WriteCode({0xDD,0x03, 0xDD,0x01, 0xDD,0xC0, 0xDF,0xE0, 0x66,0x89,0x06, 0xC3});
+        f.Run();
+        uint16_t status = 0;
+        Require(f.memory->TryRead(statusAddress, reinterpret_cast<uint8_t*>(&status), 2) &&
+                (status & 0x3800) == 0x3000 && (status & 1) == 0,
+                "FFREE changed TOP or raised an exception");
+    }
+    {
+        Fixture f;
+        const double a = 3.0, b = 5.0;
+        const uint64_t aAddress = kData + 0x100;
+        const uint64_t bAddress = kData + 0x108;
+        const uint64_t out = kData + 0x110;
+        Require(f.memory->TryWrite(aAddress, reinterpret_cast<const uint8_t*>(&a), 8) &&
+                f.memory->TryWrite(bAddress, reinterpret_cast<const uint8_t*>(&b), 8),
+                "could not write FINCSTP fixture");
+        f.context.SetReg(CpuRegister::Rbx, aAddress);
+        f.context.SetReg(CpuRegister::Rcx, bAddress);
+        f.context.SetReg(CpuRegister::Rdx, out);
+        // fld [rbx]; fld [rcx]; fincstp; fdecstp; fstp [rdx]; ret
+        f.WriteCode({0xDD,0x03, 0xDD,0x01, 0xD9,0xF7, 0xD9,0xF6, 0xDD,0x1A, 0xC3});
+        f.Run();
+        double value = 0;
+        Require(f.memory->TryRead(out, reinterpret_cast<uint8_t*>(&value), 8) && value == 5.0,
+                "FINCSTP/FDECSTP did not move TOP");
+    }
+    {
+        // Integer load/arithmetic and basic constant/rounding helpers.
+        Fixture f;
+        const int32_t left = -7, right = 10;
+        const uint64_t leftAddress = kData + 0x100;
+        const uint64_t rightAddress = kData + 0x104;
+        const uint64_t out = kData + 0x108;
+        Require(f.memory->TryWrite(leftAddress, reinterpret_cast<const uint8_t*>(&left), 4) &&
+                f.memory->TryWrite(rightAddress, reinterpret_cast<const uint8_t*>(&right), 4),
+                "could not write FILD fixture");
+        f.context.SetReg(CpuRegister::Rbx, leftAddress);
+        f.context.SetReg(CpuRegister::Rcx, rightAddress);
+        f.context.SetReg(CpuRegister::Rdx, out);
+        // fild dword [rbx]; fiadd dword [rcx]; fistp dword [rdx]; ret
+        f.WriteCode({0xDB,0x03, 0xDA,0x01, 0xDB,0x1A, 0xC3});
+        f.Run();
+        int32_t result = 0;
+        Require(f.memory->TryRead(out, reinterpret_cast<uint8_t*>(&result), 4) && result == 3,
+                "FILD/FIADD/FISTP integer arithmetic was wrong");
+    }
+    {
+        Fixture f;
+        const double pi = 3.14159265358979323846;
+        const uint64_t out = kData + 0x110;
+        f.context.SetReg(CpuRegister::Rdx, out);
+        f.WriteCode({0xD9,0xE8, 0xD9,0xE0, 0xD9,0xE1, 0xD9,0xFA, 0xDD,0x1A, 0xC3});
+        f.Run();
+        double value = 0;
+        Require(f.memory->TryRead(out, reinterpret_cast<uint8_t*>(&value), 8) && value == 1.0,
+                "FLD1/FCHS/FABS/FSQRT chain was wrong");
+        (void)pi;
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -5291,6 +5555,7 @@ int main(int argc, char** argv) {
         else if (test == "mxcsr") TestMxcsr();
         else if (test == "atomics") { TestAtomics(); TestSystemOps(); }
         else if (test == "strings_compare") TestStringCompare();
+        else if (test == "x87") TestX87();
         else return 2;
         std::cout << "PASS: recompiler " << test << "\n";
         return 0;

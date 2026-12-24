@@ -520,6 +520,21 @@ bool IsSupportedForm(const DecodedInstruction& ins, std::string& why) {
         if (ins.operandCount == 0) return true;
         why = "CLD/STD do not take operands";
         return false;
+    case GuestOpcode::X87: {
+        if (ins.operandCount > 2) break;
+        for (uint8_t i = 0; i < ins.operandCount; ++i) {
+            const auto& operand = ins.operands[i];
+            if (operand.kind == OperandKind::X87) continue;
+            if (IsMemory(operand) && (operand.width == 16 || operand.width == 32 ||
+                operand.width == 64 || operand.width == 80)) continue;
+            // FNSTSW AX/FSTSW AX is the only register form.
+            if (ins.x87 == X87Op::Fstsw && IsRegister(operand) &&
+                operand.reg == 0 && operand.width == 16) continue;
+            why = "x87 operands must be ST(i), AX for FNSTSW, or a 16/32/64/80-bit memory location";
+            return false;
+        }
+        return true;
+    }
     case GuestOpcode::Movddup:
         if (ins.operandCount == 2 && IsXmm(ins.operands[0]) &&
             (IsXmm(ins.operands[1]) || (IsMemory(ins.operands[1]) && ins.operands[1].width == 64))) return true;

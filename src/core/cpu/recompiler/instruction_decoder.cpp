@@ -142,6 +142,20 @@ bool MapYmmRegister(ZydisRegister reg, uint8_t& index) {
     }
 }
 
+bool MapX87Register(ZydisRegister reg, uint8_t& index) {
+    switch (reg) {
+    case ZYDIS_REGISTER_ST0: index = 0; return true;
+    case ZYDIS_REGISTER_ST1: index = 1; return true;
+    case ZYDIS_REGISTER_ST2: index = 2; return true;
+    case ZYDIS_REGISTER_ST3: index = 3; return true;
+    case ZYDIS_REGISTER_ST4: index = 4; return true;
+    case ZYDIS_REGISTER_ST5: index = 5; return true;
+    case ZYDIS_REGISTER_ST6: index = 6; return true;
+    case ZYDIS_REGISTER_ST7: index = 7; return true;
+    default: return false;
+    }
+}
+
 bool MapCondition(ZydisMnemonic mnemonic, Condition& condition) {
     switch (mnemonic) {
     case ZYDIS_MNEMONIC_JO: condition = Condition::Overflow; return true;
@@ -243,6 +257,83 @@ bool MapOpcode(ZydisMnemonic mnemonic, GuestOpcode& opcode, Condition& condition
     case ZYDIS_MNEMONIC_SETNLE: opcode = GuestOpcode::Setcc; condition = Condition::Greater; return true;
     case ZYDIS_MNEMONIC_UD2: opcode = GuestOpcode::Trap; return true;
     case ZYDIS_MNEMONIC_INT: opcode = GuestOpcode::Int; return true;
+    case ZYDIS_MNEMONIC_FCMOVB: opcode = GuestOpcode::X87; condition = Condition::Below; return true;
+    case ZYDIS_MNEMONIC_FCMOVE: opcode = GuestOpcode::X87; condition = Condition::Equal; return true;
+    case ZYDIS_MNEMONIC_FCMOVBE: opcode = GuestOpcode::X87; condition = Condition::BelowOrEqual; return true;
+    case ZYDIS_MNEMONIC_FCMOVU: opcode = GuestOpcode::X87; condition = Condition::Parity; return true;
+    case ZYDIS_MNEMONIC_FCMOVNB: opcode = GuestOpcode::X87; condition = Condition::AboveOrEqual; return true;
+    case ZYDIS_MNEMONIC_FCMOVNE: opcode = GuestOpcode::X87; condition = Condition::NotEqual; return true;
+    case ZYDIS_MNEMONIC_FCMOVNBE: opcode = GuestOpcode::X87; condition = Condition::Above; return true;
+    case ZYDIS_MNEMONIC_FCMOVNU: opcode = GuestOpcode::X87; condition = Condition::NoParity; return true;
+    case ZYDIS_MNEMONIC_FLD:
+    case ZYDIS_MNEMONIC_FST:
+    case ZYDIS_MNEMONIC_FSTP:
+    case ZYDIS_MNEMONIC_FILD:
+    case ZYDIS_MNEMONIC_FIST:
+    case ZYDIS_MNEMONIC_FISTP:
+    case ZYDIS_MNEMONIC_FIADD:
+    case ZYDIS_MNEMONIC_FISUB:
+    case ZYDIS_MNEMONIC_FIMUL:
+    case ZYDIS_MNEMONIC_FIDIV:
+    case ZYDIS_MNEMONIC_FICOM:
+    case ZYDIS_MNEMONIC_FICOMP:
+    case ZYDIS_MNEMONIC_FADD:
+    case ZYDIS_MNEMONIC_FADDP:
+    case ZYDIS_MNEMONIC_FSUB:
+    case ZYDIS_MNEMONIC_FSUBP:
+    case ZYDIS_MNEMONIC_FSUBR:
+    case ZYDIS_MNEMONIC_FSUBRP:
+    case ZYDIS_MNEMONIC_FMUL:
+    case ZYDIS_MNEMONIC_FMULP:
+    case ZYDIS_MNEMONIC_FDIV:
+    case ZYDIS_MNEMONIC_FDIVP:
+    case ZYDIS_MNEMONIC_FDIVR:
+    case ZYDIS_MNEMONIC_FDIVRP:
+    case ZYDIS_MNEMONIC_FCOM:
+    case ZYDIS_MNEMONIC_FCOMP:
+    case ZYDIS_MNEMONIC_FCOMPP:
+    case ZYDIS_MNEMONIC_FUCOM:
+    case ZYDIS_MNEMONIC_FUCOMP:
+    case ZYDIS_MNEMONIC_FUCOMPP:
+    case ZYDIS_MNEMONIC_FCOMI:
+    case ZYDIS_MNEMONIC_FUCOMI:
+    case ZYDIS_MNEMONIC_FCOMIP:
+    case ZYDIS_MNEMONIC_FUCOMIP:
+    case ZYDIS_MNEMONIC_FCHS:
+    case ZYDIS_MNEMONIC_FABS:
+    case ZYDIS_MNEMONIC_FSQRT:
+    case ZYDIS_MNEMONIC_FRNDINT:
+    case ZYDIS_MNEMONIC_FSCALE:
+    case ZYDIS_MNEMONIC_FPREM:
+    case ZYDIS_MNEMONIC_FPREM1:
+    case ZYDIS_MNEMONIC_FXCH:
+    case ZYDIS_MNEMONIC_FFREE:
+    case ZYDIS_MNEMONIC_FINCSTP:
+    case ZYDIS_MNEMONIC_FDECSTP:
+    case ZYDIS_MNEMONIC_FLD1:
+    case ZYDIS_MNEMONIC_FLDZ:
+    case ZYDIS_MNEMONIC_FLDPI:
+    case ZYDIS_MNEMONIC_FLDL2E:
+    case ZYDIS_MNEMONIC_FLDL2T:
+    case ZYDIS_MNEMONIC_FLDLG2:
+    case ZYDIS_MNEMONIC_FLDLN2:
+    case ZYDIS_MNEMONIC_FSIN:
+    case ZYDIS_MNEMONIC_FCOS:
+    case ZYDIS_MNEMONIC_FSINCOS:
+    case ZYDIS_MNEMONIC_FPTAN:
+    case ZYDIS_MNEMONIC_FPATAN:
+    case ZYDIS_MNEMONIC_FYL2X:
+    case ZYDIS_MNEMONIC_FYL2XP1:
+    case ZYDIS_MNEMONIC_F2XM1:
+    case ZYDIS_MNEMONIC_FXTRACT:
+    case ZYDIS_MNEMONIC_FNINIT:
+    case ZYDIS_MNEMONIC_FNCLEX:
+    case ZYDIS_MNEMONIC_FNSTCW:
+    case ZYDIS_MNEMONIC_FLDCW:
+    case ZYDIS_MNEMONIC_FNSTSW:
+    case ZYDIS_MNEMONIC_FNOP:
+    case ZYDIS_MNEMONIC_FWAIT:
+        opcode = GuestOpcode::X87; return true;
     case ZYDIS_MNEMONIC_MOVD:
     case ZYDIS_MNEMONIC_VMOVD: opcode = GuestOpcode::Movd; return true;
     case ZYDIS_MNEMONIC_MOVQ:
@@ -1141,6 +1232,88 @@ void ApplyVectorMetadata(ZydisMnemonic mnemonic, DecodedInstruction& decoded) {
         decoded.vectorOrdered = true;
 }
 
+void ApplyX87Metadata(ZydisMnemonic mnemonic, DecodedInstruction& decoded) {
+    switch (mnemonic) {
+    case ZYDIS_MNEMONIC_FLD: decoded.x87 = X87Op::Fld; break;
+    case ZYDIS_MNEMONIC_FST: decoded.x87 = X87Op::Fst; break;
+    case ZYDIS_MNEMONIC_FSTP: decoded.x87 = X87Op::Fstp; decoded.x87Pop = 1; break;
+    case ZYDIS_MNEMONIC_FILD: decoded.x87 = X87Op::Fild; break;
+    case ZYDIS_MNEMONIC_FIST: decoded.x87 = X87Op::Fist; break;
+    case ZYDIS_MNEMONIC_FISTP: decoded.x87 = X87Op::Fistp; decoded.x87Pop = 1; break;
+    case ZYDIS_MNEMONIC_FIADD: decoded.x87 = X87Op::Fiadd; break;
+    case ZYDIS_MNEMONIC_FISUB: decoded.x87 = X87Op::Fisub; break;
+    case ZYDIS_MNEMONIC_FIMUL: decoded.x87 = X87Op::Fimul; break;
+    case ZYDIS_MNEMONIC_FIDIV: decoded.x87 = X87Op::Fidiv; break;
+    case ZYDIS_MNEMONIC_FICOM: decoded.x87 = X87Op::Ficom; break;
+    case ZYDIS_MNEMONIC_FICOMP: decoded.x87 = X87Op::Ficom; decoded.x87Pop = 1; break;
+    case ZYDIS_MNEMONIC_FADD: decoded.x87 = X87Op::Fadd; break;
+    case ZYDIS_MNEMONIC_FADDP: decoded.x87 = X87Op::Fadd; decoded.x87Pop = 1; break;
+    case ZYDIS_MNEMONIC_FSUB: decoded.x87 = X87Op::Fsub; break;
+    case ZYDIS_MNEMONIC_FSUBP: decoded.x87 = X87Op::Fsub; decoded.x87Pop = 1; break;
+    case ZYDIS_MNEMONIC_FSUBR: decoded.x87 = X87Op::Fsubr; break;
+    case ZYDIS_MNEMONIC_FSUBRP: decoded.x87 = X87Op::Fsubr; decoded.x87Pop = 1; break;
+    case ZYDIS_MNEMONIC_FMUL: decoded.x87 = X87Op::Fmul; break;
+    case ZYDIS_MNEMONIC_FMULP: decoded.x87 = X87Op::Fmul; decoded.x87Pop = 1; break;
+    case ZYDIS_MNEMONIC_FDIV: decoded.x87 = X87Op::Fdiv; break;
+    case ZYDIS_MNEMONIC_FDIVP: decoded.x87 = X87Op::Fdiv; decoded.x87Pop = 1; break;
+    case ZYDIS_MNEMONIC_FDIVR: decoded.x87 = X87Op::Fdivr; break;
+    case ZYDIS_MNEMONIC_FDIVRP: decoded.x87 = X87Op::Fdivr; decoded.x87Pop = 1; break;
+    case ZYDIS_MNEMONIC_FCOM: decoded.x87 = X87Op::Fcom; break;
+    case ZYDIS_MNEMONIC_FCOMP: decoded.x87 = X87Op::Fcom; decoded.x87Pop = 1; break;
+    case ZYDIS_MNEMONIC_FCOMPP: decoded.x87 = X87Op::Fcom; decoded.x87Pop = 2; break;
+    case ZYDIS_MNEMONIC_FUCOM: decoded.x87 = X87Op::Fucom; break;
+    case ZYDIS_MNEMONIC_FUCOMP: decoded.x87 = X87Op::Fucom; decoded.x87Pop = 1; break;
+    case ZYDIS_MNEMONIC_FUCOMPP: decoded.x87 = X87Op::Fucom; decoded.x87Pop = 2; break;
+    case ZYDIS_MNEMONIC_FCOMI: decoded.x87 = X87Op::Fcomi; break;
+    case ZYDIS_MNEMONIC_FUCOMI: decoded.x87 = X87Op::Fucomi; break;
+    case ZYDIS_MNEMONIC_FCOMIP: decoded.x87 = X87Op::Fcomi; decoded.x87Pop = 1; break;
+    case ZYDIS_MNEMONIC_FUCOMIP: decoded.x87 = X87Op::Fucomi; decoded.x87Pop = 1; break;
+    case ZYDIS_MNEMONIC_FCMOVB:
+    case ZYDIS_MNEMONIC_FCMOVBE:
+    case ZYDIS_MNEMONIC_FCMOVE:
+    case ZYDIS_MNEMONIC_FCMOVNB:
+    case ZYDIS_MNEMONIC_FCMOVNBE:
+    case ZYDIS_MNEMONIC_FCMOVNE:
+    case ZYDIS_MNEMONIC_FCMOVNU:
+    case ZYDIS_MNEMONIC_FCMOVU: decoded.x87 = X87Op::Fcmov; break;
+    case ZYDIS_MNEMONIC_FCHS: decoded.x87 = X87Op::Fchs; break;
+    case ZYDIS_MNEMONIC_FABS: decoded.x87 = X87Op::Fabs; break;
+    case ZYDIS_MNEMONIC_FSQRT: decoded.x87 = X87Op::Fsqrt; break;
+    case ZYDIS_MNEMONIC_FRNDINT: decoded.x87 = X87Op::Frndint; break;
+    case ZYDIS_MNEMONIC_FSCALE: decoded.x87 = X87Op::Fscale; break;
+    case ZYDIS_MNEMONIC_FPREM: decoded.x87 = X87Op::Fprem; break;
+    case ZYDIS_MNEMONIC_FPREM1: decoded.x87 = X87Op::Fprem1; break;
+    case ZYDIS_MNEMONIC_FXCH: decoded.x87 = X87Op::Fxch; break;
+    case ZYDIS_MNEMONIC_FFREE: decoded.x87 = X87Op::Ffree; break;
+    case ZYDIS_MNEMONIC_FINCSTP: decoded.x87 = X87Op::Fincstp; break;
+    case ZYDIS_MNEMONIC_FDECSTP: decoded.x87 = X87Op::Fdecstp; break;
+    case ZYDIS_MNEMONIC_FLD1: decoded.x87 = X87Op::FldConst; decoded.x87Constant = 0; break;
+    case ZYDIS_MNEMONIC_FLDZ: decoded.x87 = X87Op::FldConst; decoded.x87Constant = 1; break;
+    case ZYDIS_MNEMONIC_FLDPI: decoded.x87 = X87Op::FldConst; decoded.x87Constant = 2; break;
+    case ZYDIS_MNEMONIC_FLDL2E: decoded.x87 = X87Op::FldConst; decoded.x87Constant = 3; break;
+    case ZYDIS_MNEMONIC_FLDL2T: decoded.x87 = X87Op::FldConst; decoded.x87Constant = 4; break;
+    case ZYDIS_MNEMONIC_FLDLG2: decoded.x87 = X87Op::FldConst; decoded.x87Constant = 5; break;
+    case ZYDIS_MNEMONIC_FLDLN2: decoded.x87 = X87Op::FldConst; decoded.x87Constant = 6; break;
+    case ZYDIS_MNEMONIC_FSIN: decoded.x87 = X87Op::Fsin; break;
+    case ZYDIS_MNEMONIC_FCOS: decoded.x87 = X87Op::Fcos; break;
+    case ZYDIS_MNEMONIC_FSINCOS: decoded.x87 = X87Op::Fsincos; break;
+    case ZYDIS_MNEMONIC_FPTAN: decoded.x87 = X87Op::Fptan; break;
+    case ZYDIS_MNEMONIC_FPATAN: decoded.x87 = X87Op::Fpatan; break;
+    case ZYDIS_MNEMONIC_FYL2X: decoded.x87 = X87Op::Fyl2x; break;
+    case ZYDIS_MNEMONIC_FYL2XP1: decoded.x87 = X87Op::Fyl2xp1; break;
+    case ZYDIS_MNEMONIC_F2XM1: decoded.x87 = X87Op::F2xm1; break;
+    case ZYDIS_MNEMONIC_FXTRACT: decoded.x87 = X87Op::Fxtract; break;
+    case ZYDIS_MNEMONIC_FNINIT: decoded.x87 = X87Op::Finit; break;
+    case ZYDIS_MNEMONIC_FNCLEX: decoded.x87 = X87Op::Fclex; break;
+    case ZYDIS_MNEMONIC_FNSTCW: decoded.x87 = X87Op::Fstcw; break;
+    case ZYDIS_MNEMONIC_FLDCW: decoded.x87 = X87Op::Fldcw; break;
+    case ZYDIS_MNEMONIC_FNSTSW: decoded.x87 = X87Op::Fstsw; break;
+    case ZYDIS_MNEMONIC_FNOP: decoded.x87 = X87Op::Fnop; break;
+    case ZYDIS_MNEMONIC_FWAIT: decoded.x87 = X87Op::Fwait; break;
+    default: break;
+    }
+}
+
 std::string FormatInstruction(const ZydisDecodedInstruction& ins,
                               const ZydisDecodedOperand* operands,
                               uint64_t address) {
@@ -1187,6 +1360,10 @@ bool ConvertOperand(const ZydisDecodedInstruction& ins,
         }
         if (MapYmmRegister(source.reg.value, target.reg)) {
             target.kind = OperandKind::Ymm;
+            return true;
+        }
+        if (MapX87Register(source.reg.value, target.reg)) {
+            target.kind = OperandKind::X87;
             return true;
         }
         error = "Unsupported register operand.";
@@ -1395,6 +1572,7 @@ bool InstructionDecoder::DecodeOne(const Memory::IVirtualMemory& memory, uint64_
     if (opcode == GuestOpcode::Imul && ins.operand_count_visible == 1)
         opcode = GuestOpcode::Imul1;
     ApplyVectorMetadata(ins.mnemonic, decoded);
+    if (opcode == GuestOpcode::X87) ApplyX87Metadata(ins.mnemonic, decoded);
     decoded.opcode = opcode;
     // The lane helpers in VectorMisc cover instructions whose Zydis mnemonics
     // share the map table group with PackedCompare. Their metadata selects

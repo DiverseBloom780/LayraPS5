@@ -66,6 +66,12 @@ public:
     // emulator-internal and does not describe a guest TCB/DTV layout.
     std::function<uint64_t(uint32_t, uint64_t)> tlsAddressResolver;
     uint16_t fpuControlWord = 0x037F;
+    uint16_t fpuStatusWord = 0;
+    uint16_t fpuTagWord = 0xFFFF;
+    uint8_t fpuTop = 0;
+    // x87 register stack stored as host doubles; 80-bit precision is
+    // approximated in the recompiler.
+    double fpuStack[8]{};
     uint32_t mxcsr = 0x1F80;
     // Guest XCR0, limited to the implemented x87/SSE/AVX components.
     uint64_t xcr0 = 0x7;

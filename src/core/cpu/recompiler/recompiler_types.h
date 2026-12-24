@@ -134,6 +134,71 @@ enum class GuestOpcode : uint8_t {
     Cqo,
     Trap,
     Int,
+    X87,
+};
+
+/// x87 operations handled by the checked X87 helper. Values live as host
+/// doubles; 80-bit extended precision is approximated and converted only at
+/// m80 load/store boundaries.
+enum class X87Op : uint8_t {
+    None,
+    Fld,
+    Fst,
+    Fstp,
+    Fild,
+    Fist,
+    Fistp,
+    Fiadd,
+    Fisub,
+    Fimul,
+    Fidiv,
+    Ficom,
+    Ficomp,
+    Fadd,
+    Fsub,
+    Fsubr,
+    Fmul,
+    Fdiv,
+    Fdivr,
+    Fcom,
+    Fcomp,
+    Fcompp,
+    Fucom,
+    Fucomp,
+    Fucompp,
+    Fcomi,
+    Fucomi,
+    Fcomip,
+    Fucomip,
+    Fcmov,
+    Fchs,
+    Fabs,
+    Fsqrt,
+    Frndint,
+    Fscale,
+    Fprem,
+    Fprem1,
+    Fxch,
+    Ffree,
+    Fincstp,
+    Fdecstp,
+    FldConst,
+    Fsin,
+    Fcos,
+    Fsincos,
+    Fptan,
+    Fpatan,
+    Fyl2x,
+    Fyl2xp1,
+    F2xm1,
+    Fxtract,
+    Finit,
+    Fclex,
+    Fstcw,
+    Fldcw,
+    Fstsw,
+    Fnop,
+    Fwait,
 };
 
 /// x86 condition encodings used by every Jcc alias. The values intentionally
@@ -157,7 +222,7 @@ enum class Condition : uint8_t {
     Greater = 0xF,
 };
 
-enum class OperandKind : uint8_t { None, Register, Immediate, Memory, Xmm, Ymm };
+enum class OperandKind : uint8_t { None, Register, Immediate, Memory, Xmm, Ymm, X87 };
 enum class Segment : uint8_t { Default, Fs, Gs };
 enum class VectorLogicOp : uint8_t { Xor, And, Or, AndNot };
 enum class BitOp : uint8_t { Test, Set, Reset, Complement };
@@ -263,6 +328,12 @@ struct DecodedInstruction {
     bool vex = false;
     uint16_t vectorWidth = 0;
     VectorMiscOp vectorMisc = VectorMiscOp::None;
+    // x87 metadata. x87Pop is the number of stack pops after the operation;
+    // x87Constant selects the FLD constant (0=1, 1=0, 2=pi, 3=log2e, 4=log2t,
+    // 5=log10(2), 6=ln(2)).
+    X87Op x87 = X87Op::None;
+    uint8_t x87Pop = 0;
+    uint8_t x87Constant = 0;
     // Source lane width for widening moves (PMOVSX/PMOVZX/PINSR); zero means
     // the operation has no separate source width.
     uint8_t vectorSourceBits = 0;

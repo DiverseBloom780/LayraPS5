@@ -31,6 +31,9 @@ struct GuestMemoryObservation {
     const uint64_t* gpr = nullptr;
     uint64_t rsp = 0;
     uint64_t rbp = 0;
+    /// 1-based index of the instruction performing the access inside its
+    /// current block. Zero for HLE-originated writes outside guest execution.
+    uint64_t instructionIndex = 0;
 };
 
 struct HleCallObservation {
