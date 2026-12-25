@@ -108,6 +108,7 @@ private:
     std::string Describe(uint64_t address) const;
     std::string ModuleOffset(uint64_t address) const;
     std::string Registers(const GuestMemoryObservation& observation) const;
+    std::string Frames(const GuestMemoryObservation& observation) const;
     std::string RecentHle() const;
     void EmitWatch(const GuestMemoryObservation& observation, const WatchSpec& watch,
                    const std::string& source, const std::string& hle);

@@ -62,6 +62,11 @@ public:
     // Runtime-owned identity; zero means the dispatch was not associated with
     // a persistent guest thread. Backends must not substitute a host thread ID.
     uint64_t guestThreadId = 0;
+    // Diagnostic-only instruction count and thread handle before the current
+    // HLE dispatch. They are zero outside recompiler-driven diagnostics and
+    // never used by handlers.
+    uint64_t diagnosticInstructionCount = 0;
+    uint64_t diagnosticThreadId = 0;
     // Installed only for a dispatch with a logical guest TLS context. This is
     // emulator-internal and does not describe a guest TCB/DTV layout.
     std::function<uint64_t(uint32_t, uint64_t)> tlsAddressResolver;

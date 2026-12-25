@@ -186,6 +186,8 @@ bool RecompilerBackend::TryExecute(
                 state.observer->OnHleCallBegin(callerRip, exportFunction.libraryName,
                     exportFunction.name, exportFunction.nid, state.guestThreadId);
             }
+            context.diagnosticInstructionCount = executedInstructions;
+            context.diagnosticThreadId = state.guestThreadId;
             const auto invocation = HLE::InvokeHleHandler(exportFunction, context);
             if (state.observer) {
                 const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -270,7 +272,9 @@ bool RecompilerBackend::TryExecute(
                 }
                 HLE::HleDiagnostics::Write(HLE::HleDiagnostic::ImportResolution,
                     "Required unresolved import hit: NID '" + unresolvedImport->second +
-                    "' stub=" + RipText(state.rip) + " caller=" + RipText(returnAddress) + ".", true);
+                    "' stub=" + RipText(state.rip) + " caller=" + RipText(returnAddress) +
+                    " instructions=" + std::to_string(executedInstructions) +
+                    " thread=" + std::to_string(state.guestThreadId) + ".", true);
                 if (executionOptions.exitReason) {
                     executionOptions.exitReason->store(CpuExitReason::NotImplemented,
                         std::memory_order_release);
@@ -294,7 +298,9 @@ bool RecompilerBackend::TryExecute(
             }
             HLE::HleDiagnostics::Write(HLE::HleDiagnostic::ImportResolution,
                 "Unresolved import hit: NID '" + unresolvedImport->second +
-                "' return=" + RipText(returnAddress) + ".");
+                "' return=" + RipText(returnAddress) +
+                " instructions=" + std::to_string(executedInstructions) +
+                " thread=" + std::to_string(state.guestThreadId) + ".");
             context.SetReg(HLE::CpuRegister::Rsp, stackPointer + sizeof(uint64_t));
             context.rip = returnAddress;
             SyncFromContext(context, state);

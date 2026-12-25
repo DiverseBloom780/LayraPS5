@@ -3340,8 +3340,7 @@ inline int ReserveVirtualRange(CpuContext& ctx) {
     } else {
         selected = FindFreeGuestRange(ctx, requested, length, alignment);
         if (selected == 0) {
-            ctx.SetReg(CpuRegister::Rax, 0);
-            return static_cast<int>(static_cast<int32_t>(0x8002000C));
+            return ctx.SetReturn(static_cast<int>(static_cast<int32_t>(0x8002000C)));
         }
     }
     try {
@@ -3349,16 +3348,45 @@ inline int ReserveVirtualRange(CpuContext& ctx) {
         // and never fall back to an eager Map: some titles reserve hundreds of
         // GiB that they map in small pieces later.
         if (!ctx.Memory().Reserve(selected, length)) {
-            ctx.SetReg(CpuRegister::Rax, 0);
-            return static_cast<int>(static_cast<int32_t>(0x8002000C));
+            return ctx.SetReturn(static_cast<int>(static_cast<int32_t>(0x8002000C)));
         }
     } catch (const std::exception&) {
-        return static_cast<int>(static_cast<int32_t>(0x8002000C));
+        return ctx.SetReturn(static_cast<int>(static_cast<int32_t>(0x8002000C)));
     }
     std::memcpy(raw, &selected, sizeof(selected));
     if (!ctx.Memory().TryWrite(pointer, raw, sizeof(raw))) return Detail::MemoryFault(ctx);
     ctx.SetReg(CpuRegister::Rax, 0);
     return 0;
+}
+
+// Diagnostic wrapper: records the hint before the handler runs and the
+// selected base after it, together with the guest caller location.
+inline int TracedReserveVirtualRange(CpuContext& ctx) {
+    const uint64_t pointer = ctx.GetReg(CpuRegister::Rdi);
+    const uint64_t length = ctx.GetReg(CpuRegister::Rsi);
+    const uint64_t flags = ctx.GetReg(CpuRegister::Rdx);
+    const uint64_t alignment = ctx.GetReg(CpuRegister::Rcx);
+    uint64_t before = 0;
+    const bool beforeValid = pointer != 0 && ctx.TryReadUInt64(pointer, before);
+    const int result = ReserveVirtualRange(ctx);
+    if (Detail::DirectTraceEnabled()) {
+        uint64_t after = 0;
+        const bool afterValid = pointer != 0 && ctx.TryReadUInt64(pointer, after);
+        char args[256]{};
+        char outcome[200]{};
+        std::snprintf(args, sizeof(args),
+            "requested=0x%llx requestedValid=%d length=0x%llx flags=0x%llx alignment=0x%llx",
+            static_cast<unsigned long long>(before), beforeValid ? 1 : 0,
+            static_cast<unsigned long long>(length),
+            static_cast<unsigned long long>(flags),
+            static_cast<unsigned long long>(alignment));
+        std::snprintf(outcome, sizeof(outcome),
+            "ret=0x%llx selected=0x%llx selectedValid=%d",
+            static_cast<unsigned long long>(ctx[CpuRegister::Rax]),
+            static_cast<unsigned long long>(after), afterValid ? 1 : 0);
+        Detail::TraceDirectCall(ctx, "sceKernelReserveVirtualRange", args, outcome);
+    }
+    return result;
 }
 
 inline uint64_t AllocateGuestRange(CpuContext& ctx, uint64_t length, uint64_t alignment,
@@ -4105,10 +4133,9 @@ inline int AllocateImpl(CpuContext& ctx, const char* operation, uint64_t length,
             return Fail(ctx, kNoSpace);
         }
     }
-    const bool tracesTarget = Detail::RangesOverlap(selected, length,
-        Detail::kDirectTracePhysical, Detail::kDirectTraceLength);
+    const bool trace = Detail::DirectTraceEnabled();
     char args[256]{};
-    if (tracesTarget) {
+    if (trace) {
         std::snprintf(args, sizeof(args),
             "searchStart=0x%llx searchEnd=0x%llx length=0x%llx alignment=0x%llx "
             "memoryType=0x%x out=0x%llx",
@@ -4125,7 +4152,7 @@ inline int AllocateImpl(CpuContext& ctx, const char* operation, uint64_t length,
         RemoveAllocationPiecesLocked(selected, length);
         AddFreeLocked(selected, length);
         Fail(ctx, kMemoryFault);
-        if (tracesTarget) {
+        if (trace) {
             char result[200]{};
             std::snprintf(result, sizeof(result),
                 "ret=0x%llx physical=0x%llx rolled_back=1",
@@ -4136,7 +4163,7 @@ inline int AllocateImpl(CpuContext& ctx, const char* operation, uint64_t length,
         return 0;
     }
     ctx.SetReg(CpuRegister::Rax, 0);
-    if (tracesTarget) {
+    if (trace) {
         char result[200]{};
         std::snprintf(result, sizeof(result), "ret=0x0 physical=0x%llx",
             static_cast<unsigned long long>(selected));
@@ -4285,10 +4312,41 @@ inline int MapImpl(CpuContext& ctx, uint64_t outPointer, uint64_t length,
 }
 
 inline int Map(CpuContext& ctx) {
+    const uint64_t outPointer = ctx[CpuRegister::Rdi];
+    const uint64_t length = ctx[CpuRegister::Rsi];
+    const uint64_t protection = ctx[CpuRegister::Rdx];
+    const uint64_t flags = ctx[CpuRegister::Rcx];
+    const uint64_t physical = ctx[CpuRegister::R8];
+    const uint64_t alignment = ctx[CpuRegister::R9];
+    uint64_t requested = 0;
+    const bool requestedValid = outPointer != 0 &&
+        Detail::Read(ctx, outPointer, &requested, sizeof(requested));
     // Named mapping has no type argument; inherit the allocation's type.
-    return MapImpl(ctx, ctx[CpuRegister::Rdi], ctx[CpuRegister::Rsi],
-        ctx[CpuRegister::Rdx], ctx[CpuRegister::Rcx], ctx[CpuRegister::R8],
-        ctx[CpuRegister::R9], 0, true);
+    const int result = MapImpl(ctx, outPointer, length, protection, flags,
+        physical, alignment, 0, true);
+    if (Detail::DirectTraceEnabled()) {
+        uint64_t selected = 0;
+        const bool selectedValid = ctx[CpuRegister::Rax] == 0 && outPointer != 0 &&
+            Detail::Read(ctx, outPointer, &selected, sizeof(selected));
+        char args[320]{};
+        char outcome[200]{};
+        std::snprintf(args, sizeof(args),
+            "out=0x%llx length=0x%llx prot=0x%llx flags=0x%llx physical=0x%llx "
+            "alignment=0x%llx requested=0x%llx requestedValid=%d",
+            static_cast<unsigned long long>(outPointer),
+            static_cast<unsigned long long>(length),
+            static_cast<unsigned long long>(protection),
+            static_cast<unsigned long long>(flags),
+            static_cast<unsigned long long>(physical),
+            static_cast<unsigned long long>(alignment),
+            static_cast<unsigned long long>(requested), requestedValid ? 1 : 0);
+        std::snprintf(outcome, sizeof(outcome),
+            "ret=0x%llx selected=0x%llx selectedValid=%d",
+            static_cast<unsigned long long>(ctx[CpuRegister::Rax]),
+            static_cast<unsigned long long>(selected), selectedValid ? 1 : 0);
+        Detail::TraceDirectCall(ctx, "sceKernelMapDirectMemory", args, outcome);
+    }
+    return result;
 }
 
 // Gen5 sceKernelVirtualQuery writes a 72-byte descriptor for the region that
@@ -4388,14 +4446,14 @@ inline int MapNamed(CpuContext& ctx) {
     const uint64_t flags = ctx[CpuRegister::Rcx];
     const uint64_t physical = ctx[CpuRegister::R8];
     const uint64_t alignment = ctx[CpuRegister::R9];
-    const bool tracesTarget = Detail::RangesOverlap(physical, length,
-        Detail::kDirectTracePhysical, Detail::kDirectTraceLength);
+    const bool trace = Detail::DirectTraceEnabled();
     uint64_t requested = 0;
     const bool requestedValid = outPointer != 0 &&
         Detail::Read(ctx, outPointer, &requested, sizeof(requested));
-    const int result = Map(ctx);
+    const int result = MapImpl(ctx, outPointer, length, protection, flags,
+        physical, alignment, 0, true);
     const uint64_t resultRax = ctx[CpuRegister::Rax];
-    if (tracesTarget) {
+    if (trace) {
         uint64_t selected = 0;
         const bool selectedValid = resultRax == 0 && outPointer != 0 &&
             Detail::Read(ctx, outPointer, &selected, sizeof(selected));
@@ -4427,11 +4485,43 @@ inline int Map2(CpuContext& ctx) {
         return Fail(ctx, kMemoryFault);
     }
     alignment = stackValue;
+    const uint64_t outPointer = ctx[CpuRegister::Rdi];
+    const uint64_t length = ctx[CpuRegister::Rsi];
+    const uint64_t memoryType = ctx[CpuRegister::Rdx];
+    const uint64_t protection = ctx[CpuRegister::Rcx];
+    const uint64_t flags = ctx[CpuRegister::R8];
+    const uint64_t physical = ctx[CpuRegister::R9];
+    uint64_t requested = 0;
+    const bool requestedValid = outPointer != 0 &&
+        Detail::Read(ctx, outPointer, &requested, sizeof(requested));
     // MapDirectMemory2 ABI: Rdx is the pool memory type, Rcx protection,
     // R8 flags, R9 physical offset, and alignment is the seventh stack argument.
-    return MapImpl(ctx, ctx[CpuRegister::Rdi], ctx[CpuRegister::Rsi],
-        ctx[CpuRegister::Rcx], ctx[CpuRegister::R8], ctx[CpuRegister::R9], alignment,
-        static_cast<int32_t>(ctx[CpuRegister::Rdx]), false);
+    const int result = MapImpl(ctx, outPointer, length, protection, flags, physical,
+        alignment, static_cast<int32_t>(memoryType), false);
+    if (Detail::DirectTraceEnabled()) {
+        uint64_t selected = 0;
+        const bool selectedValid = ctx[CpuRegister::Rax] == 0 && outPointer != 0 &&
+            Detail::Read(ctx, outPointer, &selected, sizeof(selected));
+        char args[320]{};
+        char outcome[200]{};
+        std::snprintf(args, sizeof(args),
+            "out=0x%llx length=0x%llx memoryType=0x%llx prot=0x%llx flags=0x%llx "
+            "physical=0x%llx alignment=0x%llx requested=0x%llx requestedValid=%d",
+            static_cast<unsigned long long>(outPointer),
+            static_cast<unsigned long long>(length),
+            static_cast<unsigned long long>(memoryType),
+            static_cast<unsigned long long>(protection),
+            static_cast<unsigned long long>(flags),
+            static_cast<unsigned long long>(physical),
+            static_cast<unsigned long long>(alignment),
+            static_cast<unsigned long long>(requested), requestedValid ? 1 : 0);
+        std::snprintf(outcome, sizeof(outcome),
+            "ret=0x%llx selected=0x%llx selectedValid=%d",
+            static_cast<unsigned long long>(ctx[CpuRegister::Rax]),
+            static_cast<unsigned long long>(selected), selectedValid ? 1 : 0);
+        Detail::TraceDirectCall(ctx, "sceKernelMapDirectMemory2", args, outcome);
+    }
+    return result;
 }
 
 // sceKernelMapNamedFlexibleMemory(addr_in_out, len, prot, flags, name).
@@ -4857,7 +4947,7 @@ inline void Register(ModuleManager& manager) {
     manager.RegisterExport({"tcVi5SivF7Q", "sprintf", "libc", gen, Sprintf});
     manager.RegisterExport({"+qitMEbkSWk", "vsprintf_s", "libc", gen, VsprintfS});
     manager.RegisterExport({"7oxv3PPCumo", "sceKernelReserveVirtualRange", "libKernel", gen,
-        ReserveVirtualRange});
+        TracedReserveVirtualRange});
     manager.RegisterExport({"B+vc2AO2Zrc", "sceKernelAllocateMainDirectMemory", "libKernel", gen,
         DirectV2::AllocateMain});
     manager.RegisterExport({"L-Q3LEjIbgA", "sceKernelMapDirectMemory", "libKernel", gen,

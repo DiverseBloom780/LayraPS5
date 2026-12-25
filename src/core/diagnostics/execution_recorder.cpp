@@ -332,6 +332,28 @@ std::string ExecutionRecorder::Registers(const GuestMemoryObservation& observati
     return out.str();
 }
 
+std::string ExecutionRecorder::Frames(const GuestMemoryObservation& observation) const {
+    if (!memory_ || observation.rbp == 0) return {};
+    std::string result;
+    uint64_t frame = observation.rbp;
+    for (int depth = 0; depth < 16 && frame != 0; ++depth) {
+        if (frame > UINT64_MAX - 8) break;
+        uint64_t next = 0, returned = 0;
+        if (!memory_->TryRead(frame, reinterpret_cast<uint8_t*>(&next), sizeof(next)) ||
+            !memory_->TryRead(frame + 8, reinterpret_cast<uint8_t*>(&returned), sizeof(returned)) ||
+            returned == 0) {
+            break;
+        }
+        if (!result.empty()) result += " <- ";
+        result += Hex(returned);
+        const std::string location = ModuleOffset(returned);
+        if (location != Hex(returned)) result += " (" + location + ")";
+        if (next <= frame || next - frame > 0x100000) break;
+        frame = next;
+    }
+    return result;
+}
+
 std::string ExecutionRecorder::RecentHle() const {
     std::string result;
     const size_t start = recentHle_.size() > 8 ? recentHle_.size() - 8 : 0;
@@ -361,6 +383,7 @@ void ExecutionRecorder::EmitWatch(const GuestMemoryObservation& observation,
         {"instruction", std::to_string(instructions_ + observation.instructionIndex)},
         {"thread", Hex(observation.threadId)},
         {"registers", Registers(observation)},
+        {"frames", Frames(observation)},
         {"recent_hle", RecentHle()},
         {"source", source},
         {"hle", hle},
