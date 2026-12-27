@@ -135,11 +135,12 @@ void TestGuestFileExports() {
     const char* nidFstat = "kBwCPsYX-m4";
     const char* nidRead = "Cg4srZ6TKbU";
     const char* nidLseek = "oib76F-12fk";
+    const char* nidLseekPosix = "Oy6IpwgtYOk";
     const char* nidWrite = "4wSze92BhLI";
     const char* nidPosixOpen = "6c3rCVE-fTU";
     const char* nidPosixWrite = "FxVZqBAA7ks";
     for (const char* nid : {nidOpen, nidClose, nidStat, nidFstat, nidRead, nidLseek,
-            nidWrite, nidPosixOpen, nidPosixWrite}) {
+            nidLseekPosix, nidWrite, nidPosixOpen, nidPosixWrite}) {
         HLE::ExportedFunction function;
         Require(manager.TryGetExport(nid, HLE::Generation::Gen5, function),
                 std::string("unregistered file NID ") + nid);
@@ -200,6 +201,11 @@ void TestGuestFileExports() {
     Require(!result.threw && result.guestRax == static_cast<uint64_t>(-1),
             "read on a closed descriptor unexpectedly succeeded");
     Require(GuestErrno(memory) == EBADF, "closed-descriptor errno was not EBADF");
+    SetArgs(context, fd, 0, 0);
+    result = Invoke(manager, nidLseekPosix, context);
+    Require(!result.threw && result.guestRax == static_cast<uint64_t>(-1) &&
+                GuestErrno(memory) == EBADF,
+            "lseek on a closed descriptor did not report EBADF");
 
     WriteString(memory, kStrings, "/app0/asset.bin");
     SetArgs(context, kStrings, Libs::Kernel::kGuestOReadWrite, 0);
@@ -220,6 +226,51 @@ void TestGuestFileExports() {
     result = Invoke(manager, nidOpen, context);
     Require(!result.threw && result.guestRax > 0, "read-only content open failed");
     const uint64_t assetFd = result.guestRax;
+    // POSIX lseek alias: SEEK_SET/CUR/END on the real 10-byte asset file.
+    SetArgs(context, assetFd, 4, 0);
+    result = Invoke(manager, nidLseekPosix, context);
+    Require(!result.threw && result.guestRax == 4,
+            "lseek SET did not return the requested position");
+    SetArgs(context, assetFd, 2, 1);
+    result = Invoke(manager, nidLseekPosix, context);
+    Require(!result.threw && result.guestRax == 6,
+            "lseek CUR did not return the current position plus offset");
+    SetArgs(context, assetFd, 4, 1);
+    result = Invoke(manager, nidLseekPosix, context);
+    Require(!result.threw && result.guestRax == 10,
+            "lseek CUR did not reach the end of the file");
+    SetArgs(context, assetFd, -2, 2);
+    result = Invoke(manager, nidLseekPosix, context);
+    Require(!result.threw && result.guestRax == 8,
+            "lseek END did not return the size plus offset");
+    // ftell-equivalent: seek to end, tell with CUR 0, then rewind with SET 0.
+    SetArgs(context, assetFd, 0, 2);
+    result = Invoke(manager, nidLseekPosix, context);
+    Require(!result.threw && result.guestRax == 10,
+            "lseek END 0 did not report the file size");
+    SetArgs(context, assetFd, 0, 1);
+    result = Invoke(manager, nidLseekPosix, context);
+    Require(!result.threw && result.guestRax == 10,
+            "lseek CUR 0 tell did not report the end position");
+    SetArgs(context, assetFd, 0, 0);
+    result = Invoke(manager, nidLseekPosix, context);
+    Require(!result.threw && result.guestRax == 0,
+            "lseek SET 0 did not rewind the file");
+    SetArgs(context, assetFd, -1, 0);
+    result = Invoke(manager, nidLseekPosix, context);
+    Require(!result.threw && result.guestRax == static_cast<uint64_t>(-1) &&
+                GuestErrno(memory) == EINVAL,
+            "lseek with a negative resulting offset did not report EINVAL");
+    SetArgs(context, assetFd, 0, 3);
+    result = Invoke(manager, nidLseekPosix, context);
+    Require(!result.threw && result.guestRax == static_cast<uint64_t>(-1) &&
+                GuestErrno(memory) == EINVAL,
+            "lseek with an invalid whence did not report EINVAL");
+    SetArgs(context, 77, 0, 0);
+    result = Invoke(manager, nidLseekPosix, context);
+    Require(!result.threw && result.guestRax == static_cast<uint64_t>(-1) &&
+                GuestErrno(memory) == EBADF,
+            "lseek on an unknown descriptor did not report EBADF");
     SetArgs(context, assetFd, kUnmapped, 1);
     result = Invoke(manager, nidRead, context);
     Require(!result.threw && result.guestRax == static_cast<uint64_t>(-1) &&

@@ -55,7 +55,8 @@ int LastErrorToErrno(DWORD code) {
     case ERROR_OUTOFMEMORY: return ENOMEM;
     case ERROR_FILENAME_EXCED_RANGE:
     case ERROR_BUFFER_OVERFLOW: return ENAMETOOLONG;
-    case ERROR_INVALID_PARAMETER: return EINVAL;
+    case ERROR_INVALID_PARAMETER:
+    case ERROR_NEGATIVE_SEEK: return EINVAL;
     default: return EIO;
     }
 }

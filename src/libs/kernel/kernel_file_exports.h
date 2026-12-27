@@ -12,8 +12,8 @@ namespace Layra::Libs::Kernel {
 
 class GuestFileSystem;
 
-/// Kernel file-descriptor and POSIX I/O exports. The seven registered NIDs and
-/// the return/errno convention are adapted from
+/// Kernel file-descriptor and POSIX I/O exports. The registered NIDs and the
+/// return/errno convention are adapted from
 /// SharpEmu.Libs/Kernel/KernelMemoryCompatExports.cs and KernelExports.cs
 /// (GPL-2.0-or-later). Other file-system operations remain implemented in
 /// GuestFileSystem but are not registered without verified NIDs.

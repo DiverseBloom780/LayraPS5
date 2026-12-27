@@ -65,8 +65,8 @@ void KernelFileExports::RegisterExports(ModuleManager& manager,
     // NIDs and the success/errno convention are taken from SharpEmu:
     //   src/SharpEmu.Libs/Kernel/KernelExports.cs
     //   src/SharpEmu.Libs/Kernel/KernelMemoryCompatExports.cs
-    // Only these seven operations have a reviewed reference ABI. ioctl/fcntl
-    // stay unregistered until their NIDs and structures are verified.
+    // Only these kernel and POSIX operations have a reviewed reference ABI.
+    // ioctl/fcntl stay unregistered until their NIDs and structures are verified.
     const auto open = [fileSystem](CpuContext& ctx) {
         return KernelOpen(ctx, *fileSystem);
     };
@@ -112,6 +112,8 @@ void KernelFileExports::RegisterExports(ModuleManager& manager,
     manager.RegisterExport({"Cg4srZ6TKbU", "sceKernelRead", "libKernel",
         Generation::Gen4 | Generation::Gen5, read});
     manager.RegisterExport({"oib76F-12fk", "sceKernelLseek", "libKernel",
+        Generation::Gen4 | Generation::Gen5, lseek});
+    manager.RegisterExport({"Oy6IpwgtYOk", "lseek", "libKernel",
         Generation::Gen4 | Generation::Gen5, lseek});
     manager.RegisterExport({"4wSze92BhLI", "sceKernelWrite", "libKernel",
         Generation::Gen4 | Generation::Gen5, write});

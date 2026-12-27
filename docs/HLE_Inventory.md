@@ -53,7 +53,7 @@ Cycle 11 aligns the runtime with SharpEmu's observed startup order. Dependency `
 
 ## Kernel file operations
 
-Seven file NIDs are implemented and registered by `CreateDefault` against the runtime-owned `GuestFileSystem`. NIDs, success/errno convention and layout were taken from the local SharpEmu reference (`KernelRuntimeCompatExports` / `KernelMemoryCompatExports`): success returns 0 with the value in RAX, failure returns -1 and writes a 32-bit errno at `ctx.fsBase + 0x40`. `GuestFileSystem` resolves every guest path inside the most specific configured mount and rejects absolute host paths, drive letters, UNC prefixes, `..`, reparse points and paths canonicalizing outside the root; Windows handles are re-checked with `GetFinalPathNameByHandleW` after opening. Read-only mounts reject mutation before touching the host. `LayraRuntime::SetGuestMounts` installs the mount table, and completion closes every guest descriptor.
+The seven `sceKernel*` file NIDs and the POSIX `_open`/`_read`/`_write`/`_close`/`lseek` aliases are implemented and registered by `CreateDefault` against the runtime-owned `GuestFileSystem`. NIDs, success/errno convention and layout were taken from the local SharpEmu reference (`KernelRuntimeCompatExports` / `KernelMemoryCompatExports`): success returns 0 with the value in RAX, failure returns -1 and writes a 32-bit errno at `ctx.fsBase + 0x40`. `GuestFileSystem` resolves every guest path inside the most specific configured mount and rejects absolute host paths, drive letters, UNC prefixes, `..`, reparse points and paths canonicalizing outside the root; Windows handles are re-checked with `GetFinalPathNameByHandleW` after opening. Read-only mounts reject mutation before touching the host. `LayraRuntime::SetGuestMounts` installs the mount table, and completion closes every guest descriptor.
 
 | Symbol | NID | Status | Default runtime | Notes |
 | --- | --- | --- | --- | --- |
@@ -63,6 +63,7 @@ Seven file NIDs are implemented and registered by `CreateDefault` against the ru
 | `sceKernelFstat` | `kBwCPsYX-m4` | Functional | Yes | Real size/times/mode from the open host handle. |
 | `sceKernelRead` | `Cg4srZ6TKbU` | Functional | Yes | Bounded host read, checked guest destination, advances the descriptor. |
 | `sceKernelLseek` | `oib76F-12fk` | Functional | Yes | SET/CUR/END with negative and overflow checks. |
+| `lseek` | `Oy6IpwgtYOk` | Functional | Yes | POSIX alias of `sceKernelLseek`; same handler and errno rules. |
 | `sceKernelWrite` | `4wSze92BhLI` | Functional | Yes | Read-only mounts fail before writing; bounded host write, checked guest source. |
 
 `ioctl`, `fcntl`, `mkdir`, `unlink`, `rename` and `access` are not registered because their NIDs/ABI were not part of the reviewed SharpEmu set. `LayraPS5KernelFsTests` covers the sandbox and host I/O; `LayraPS5GuestFsAbiTests` covers NID registration, guest ABI, errno and mounted descriptors directly; `LayraPS5GuestFsRuntimeTests` executes open → read → lseek → fstat → stat → close, a writable-mount open/write/close, and bad-open → errno through the production loader, recompiler and HLE registry.
