@@ -24,7 +24,7 @@ Status meanings:
 | Test-only synthetic exports (not default) | 1 |
 | CMake HLE implementation units compiled | 11 |
 
-The summary counts below predate the Cycle 3 audio/pad additions and the three Cycle 4 exception-handler mappings; the device/exception sections are authoritative for those runtime-registered mappings. The current default registry logs 99 HLE exports. These are bookkeeping numbers, not an ABI total.
+The summary counts below predate the Cycle 3 audio/pad additions and the three Cycle 4 exception-handler mappings; the device/exception sections are authoritative for those runtime-registered mappings. The current default registry registers 442 HLE exports after the Cycle 15 runtime additions (432 in the Cycle 14 build plus 10 added in Cycle 15). These are bookkeeping numbers, not an ABI total.
 
 The classifications describe the candidate implementations, not the total public PS5 ABI. The project does not yet have a complete export database, so the number of exports still missing from LayraPS5 as a whole is unknown.
 
@@ -53,7 +53,7 @@ Cycle 11 aligns the runtime with SharpEmu's observed startup order. Dependency `
 
 ## Kernel file operations
 
-The eleven `sceKernel*` file NIDs and the POSIX `_open`/`_read`/`_write`/`_close`/`lseek` aliases are implemented and registered by `CreateDefault` against the runtime-owned `GuestFileSystem`. NIDs, success/errno convention and layout were taken from the local SharpEmu reference (`KernelRuntimeCompatExports` / `KernelMemoryCompatExports`): success returns 0 with the value in RAX, failure returns -1 and writes a 32-bit errno at `ctx.fsBase + 0x40`. `GuestFileSystem` resolves every guest path inside the most specific configured mount and rejects absolute host paths, drive letters, UNC prefixes, `..`, reparse points and paths canonicalizing outside the root; Windows handles are re-checked with `GetFinalPathNameByHandleW` after opening. Read-only mounts reject mutation before touching the host. `LayraRuntime::SetGuestMounts` installs the mount table, and completion closes every guest descriptor.
+The eleven `sceKernel*` file NIDs and the POSIX `open`/`read`/`write`/`close`/`stat`/`fstat`/`_fstat`/`_open`/`_read`/`_write`/`_close`/`lseek` aliases are implemented and registered by `CreateDefault` against the runtime-owned `GuestFileSystem`. NIDs, success/errno convention and layout were taken from the local SharpEmu reference (`KernelRuntimeCompatExports` / `KernelMemoryCompatExports`): success returns 0 with the value in RAX, failure returns -1 and writes a 32-bit errno at `ctx.fsBase + 0x40`. `GuestFileSystem` resolves every guest path inside the most specific configured mount and rejects absolute host paths, drive letters, UNC prefixes, `..`, reparse points and paths canonicalizing outside the root; Windows handles are re-checked with `GetFinalPathNameByHandleW` after opening. Read-only mounts reject mutation before touching the host. `LayraRuntime::SetGuestMounts` installs the mount table, and completion closes every guest descriptor.
 
 | Symbol | NID | Status | Default runtime | Notes |
 | --- | --- | --- | --- | --- |
@@ -64,6 +64,13 @@ The eleven `sceKernel*` file NIDs and the POSIX `_open`/`_read`/`_write`/`_close
 | `sceKernelRead` | `Cg4srZ6TKbU` | Functional | Yes | Bounded host read, checked guest destination, advances the descriptor. |
 | `sceKernelLseek` | `oib76F-12fk` | Functional | Yes | SET/CUR/END with negative and overflow checks. |
 | `lseek` | `Oy6IpwgtYOk` | Functional | Yes | POSIX alias of `sceKernelLseek`; same handler and errno rules. |
+| `open` | `wuCroIGjt2g` | Functional | Yes | POSIX alias of `sceKernelOpen` (Cycle 15). |
+| `read` | `AqBioC2vF3I` | Functional | Yes | POSIX alias of `sceKernelRead` (Cycle 15). |
+| `write` | `FN4gaPmuFV8` | Functional | Yes | POSIX alias of `_write` (Cycle 15). |
+| `close` | `bY-PO6JhzhQ` | Functional | Yes | POSIX alias of `sceKernelClose` (Cycle 15). |
+| `stat` | `E6ao34wPw+U` | Functional | Yes | POSIX alias of `sceKernelStat`; libc identity, returns 0 or -1 with guest errno (Cycle 15). |
+| `fstat` | `mqQMh1zPPT8` | Functional | Yes | POSIX alias of `sceKernelFstat`; libc identity (Cycle 15). |
+| `_fstat` | `A0O5kF5x4LQ` | Functional | Yes | POSIX alias of `sceKernelFstat`; libKernel identity (Cycle 15). |
 | `sceKernelWrite` | `4wSze92BhLI` | Functional | Yes | Read-only mounts fail before writing; bounded host write, checked guest source. |
 | `sceKernelMkdir` | `1-LFLmRFxxM` | Functional | Yes | Creates one directory on a writable mount; existing path `EEXIST`, missing parent `ENOENT`, read-only mount `EACCES`; mode is ignored. |
 | `sceKernelRmdir` | `naInUjYt3so` | Functional | Yes | Removes an empty directory; non-empty `ENOTEMPTY`, missing `ENOENT`, read-only mount `EACCES`; mount root is refused. |
@@ -134,7 +141,7 @@ The 15 candidate NIDs are unverified except `fopen` (`xeYO4u7uyJ0`), which was f
 
 **Cycle 7 additions:** `sprintf` (`tcVi5SivF7Q`) formats the SysV integer/pointer/char/string conversions into a checked guest buffer. **Cycle 8 adds `vsprintf_s` (`+qitMEbkSWk`)**: it reads the guest SysV `__va_list_tag`, formats the tested conversions into a size-bounded guest destination, and returns `-1` with `dest[0]=0` when the result would not fit. Direct-memory services now include `sceKernelReleaseDirectMemory` (`MBuItvba6z8`), `sceKernelCheckedReleaseDirectMemory` (`hwVSPCmp5tM`), `sceKernelMunmap` (`cQke9UuBQOk`) and `munmap` (`UqDGjXA5yUM`); releases remove tracked allocations and double-release returns an explicit invalid-argument error. Cycle 9 replaces the old 16 MiB window with the reference 16 GiB direct + 448 MiB flexible layout, 16 KiB pages, a free-range allocator and shared lazy backing. `sceKernelMapDirectMemory2` (`BQQniolj9tQ`) is no longer an alias: it decodes the distinct `(out, len, memoryType, prot, flags, physical, [rsp+8] alignment)` ABI. `sceKernelReserveVirtualRange` (`7oxv3PPCumo`) records sparse guest ranges without host commit and selects a free guest range for non-fixed requests. prot `0xC2` is accepted as write (GPU/cache bits 0x40/0x80 are ignored), direct views reject CPU-execute, and both `sceKernelAvailableDirectMemorySize` forms plus configured/available flexible sizes are registered. The C11/Dinkumware thread layer now includes `_Cnd_init/signal/broadcast/wait/destroy`, `_Mtx_unlock/destroy`, `_Thrd_id/current/yield/equal`, `strcspn`, `time`, `srand`, and process time counter/frequency. `_Cnd_wait` releases and reacquires the caller's guest mutex. `__cxa_thread_atexit` is registered but returns `ORBIS_GEN2_ERROR_NOT_IMPLEMENTED` because guest destructors at thread exit are not run; it does not report placeholder success. `sceKernelDlsym` resolves guest modules, HLE data and existing import stubs; unknown NIDs return `SCE_KERNEL_ERROR_ESRCH`. It does not synthesize a new HLE code stub for an export that the image never imported, and the module handle is not independently validated. `LayraPS5HleLibcInternalTests` cross-checks all 256 case-table bytes and the sprintf output.
 
-**Cycle 10 direct-memory and C++ runtime additions:** `sceKernelVirtualQuery` (`rVjRvHJ0X6c`) writes the Gen5 72-byte descriptor (region start, direct offset/type, protection, state) from the live reservation/direct map and fails explicitly for an invalid address or destination. `sceKernelReleaseDirectMemory` (`MBuItvba6z8`) now removes only the direct allocation: existing virtual views stay readable until `sceKernelMunmap`, matching the SharpEmu "Mapped views are untouched" behavior; a later query no longer reports direct tracking once the physical allocation is gone. A fixed map without `NO_OVERWRITE` (`0x80`) replaces overlapping mappings; with `0x80` it returns ENOMEM over any range that is not free, including a reservation. The libc++ guard path is explicit: `__cxa_guard_acquire` writes pending `0x100` and returns 1 to the caller that must construct; a pending guard owned by another thread yields until release or abort instead of reporting completion, while same-thread re-entry returns 0; `__cxa_guard_release` writes complete `1`. Writing complete `1` during construction made guests skip constructors. HLE tests cover reserve/query, release with readable views, cleared tracking, fixed-map replacement/rejection and the guard protocol.
+**Cycle 10 direct-memory and C++ runtime additions:** `sceKernelVirtualQuery` (`rVjRvHJ0X6c`) writes the Gen5 72-byte descriptor (region start, direct offset/type, protection, state) from the live reservation/direct map and fails explicitly for an invalid address or destination. `sceKernelReleaseDirectMemory` (`MBuItvba6z8`) now removes only the direct allocation: existing virtual views stay readable until `sceKernelMunmap`, matching the SharpEmu "Mapped views are untouched" behavior; a later query no longer reports direct tracking once the physical allocation is gone. A fixed map without `NO_OVERWRITE` (`0x80`) replaces overlapping mappings; with `0x80` it returns ENOMEM over any range that is not free, including a reservation. The libc++ guard path is explicit: `__cxa_guard_acquire` writes pending `0x100` and returns 1 to the caller that must construct; a pending guard owned by another thread yields until release or abort instead of reporting completion, while same-thread re-entry returns 0; `__cxa_guard_release` writes complete `1`. Writing complete `1` during construction made guests skip constructors. HLE tests cover reserve/query, release with readable views, cleared tracking, fixed-map replacement/rejection and the guard protocol. **Cycle 12 batch-map additions:** `sceKernelBatchMap` (`2SKEx6bSq-4`) and `sceKernelBatchMap2` (`kBJzF8x4SyE`) decode the 32-byte batch entry array and perform real direct map (op 0), unmap (op 1), protect (op 2), flexible map (op 3) and type-protect (op 4) operations against the shared pool. `sceKernelBatchMap` supplies the fixed flag `0x10`; `sceKernelBatchMap2` takes flags from RCX. Both write the processed entry count to RDX and stop on the first failing entry; the focused test covers fixed direct/flexible maps, unmaps, `VirtualQuery` metadata, `NO_OVERWRITE` rejection and invalid zero-length entries.
 
 **Dependencies:** host CRT, process-global stream and ctype tables, guest memory. Variadic formatting beyond the tested conversions, guest `FILE` layout, and VFS integration are not implemented. `vsprintf_s` is bounded by the declared destination and does not expose host pointers.
 
@@ -290,6 +297,115 @@ unresolved imports before the fault at `0x8016f8dd7`: `pztV4AF18iI` (511 hits), 
 `LayraPS5HleTests` group `libc-internal` now runs `TestKernelCompatAdditions`, which checks all five handlers
 through `InvokeHleHandler`. The headers and test file pass a Linux `g++ -std=c++20 -fsyntax-only` check; they have
 not yet been built or run on the Windows host, and this is not retail compatibility evidence.
+
+## Cycle 13 additions (PPSA03130 runtime imports)
+
+The Cycle 12 PPSA03130 log (`LayraPS5.log`, 70.8M guest instructions) stopped in the CryEngine init because
+`sceSysmoduleLoadModule(0x8c)` (`libScePngDec`) returned `NOT_FOUND`. Its fatal handler then entered libc `_Exit`,
+which hit unresolved libKernel imports before a `UD2`. The following handlers are now registered:
+
+| NID | Export | Library | Behaviour | Cross-check |
+|---|---|---|---|---|
+| `zE-wXIZjLoM` | `sceKernelDebugRaiseExceptionOnReleaseMode` | libKernel | Same fatal entry-exit path as `sceKernelDebugRaiseException`: nonzero RSI returns INVALID_ARGUMENT, else logs the error and stops the entry | SharpEmu |
+| `6Z83sYWFlA8` | `_exit` | libKernel | Ends the guest entry with the low 32-bit RDI status instead of returning into the caller's `UD2` | SharpEmu |
+| `pDuPEf3m4fI` | `sem_init` | libKernel | Address-keyed POSIX semaphore; count in RDX, maximum INT32_MAX; returns 0 or -1 with EINVAL | SharpEmu |
+| `YCV5dGGBcCo` | `sem_wait` | libKernel | Blocks until a token is available; cancellation returns -1 with EINTR | SharpEmu |
+| `IKP8typ0QUk` | `sem_post` | libKernel | Adds one token up to the maximum and wakes one waiter | SharpEmu |
+| `cDW233RAwWo` | `sem_destroy` | libKernel | Removes the semaphore; unknown address returns -1 with EINVAL | SharpEmu |
+| `1j3S3n-tTW4` | `sceKernelGetTscFrequency` | libKernel | Calibrated host TSC frequency (5 ms steady-clock sample), matching the recompiler's `RDTSC` | SharpEmu |
+| `GBUY7ywdULE` | `scePthreadRename` | libKernel | Accepts the rename and returns 0; names are not stored | SharpEmu |
+| `T72hz6ffq08` | `scePthreadYield` | libKernel | Alias of `PthreadYield` (`sched_yield`/`pthread_yield`) | KytyPS5, SharpEmu |
+| `4J2sUJmuHZQ` | `sceKernelGetProcessTime` | libKernel | Microseconds from the steady-clock process time counter (counter divided by 1000) | SharpEmu |
+| `QBi7HCK03hw` | `sceKernelClockGettime` | libKernel | Alias of `ClockGettime` (`clock_gettime`) | SharpEmu |
+
+`sceSysmoduleLoadModule` now accepts ID `0x8c` (`libScePngDec`) as a known sysmodule. `LayraPS5HleTests` group
+`exports` runs `TestKernelRuntimeCompatExports` for these handlers; group `logging` runs
+`TestLogRepeatSuppression`. Consecutive identical log messages are collapsed into one line plus a
+`Previous log message repeated N more time(s)` summary line so import spam cannot fill `LayraPS5.log`.
+
+## Cycle 14 additions (PPSA03130 hang and recompiler gaps)
+
+The next `LayraPS5.log` showed that PPSA03130 (Sniper Ghost Warrior Contracts 2) hung instead of exiting: guest
+thread 11 made 12,116 calls to unresolved `pthread_cond_timedwait` (`27bAgiJmOh0`). The stub returned 0 at once,
+so the wait loop never blocked and never yielded. The thread then hit unresolved `scePthreadKeyCreate`
+(`geDaqgH9lTg`) and `scePthreadGetspecific` (`eoht7mQOCmo`) and stopped on a guest memory fault at
+`0xffffffff8002001a`; the game stayed frozen until it was closed. The same log showed three other games stopping on
+unimplemented recompiler instructions: `rorx` (PPSA07426), `vcvtps2pd` (PPSA03390) and 256-bit
+`vpmovsxbw ymm, xmm/m128` (PPSA23226).
+
+The following handlers are now registered in `src/libs/kernel/kernel_exports.cpp` and
+`src/libs/kernel/runtime_compat_exports.h` (cross-checked against AnyPS5 `core/libs/prx/libkernel`):
+
+| NID | Export | Library | Behaviour |
+|---|---|---|---|
+| `BmMjYxmew1w` | `scePthreadCondTimedwait` | libKernel | Relative timeout in microseconds; releases the mutex, waits in slices so cancellation stays responsive, reacquires the mutex; returns 0 or `ORBIS_GEN2_ERROR_TIMED_OUT` (`0x8002003c`) |
+| `27bAgiJmOh0` | `pthread_cond_timedwait` | libKernel | Absolute `CLOCK_REALTIME` timespec; same wait core; returns 0, `ETIMEDOUT` (60) or `EINTR` (4) on cancellation |
+| `EI-5-jlq2dE` | `scePthreadGetthreadid` | libKernel | Returns the calling guest thread id |
+| `3eqs37G74-s` | `pthread_getthreadid_np` | libKernel | Same as `scePthreadGetthreadid` |
+| `a2P9wYGeZvc` | `pthread_setprio` | libKernel | Records the priority per thread handle; handle 0 returns `EINVAL` (22); the scheduler does not use priorities yet |
+| `geDaqgH9lTg` | `scePthreadKeyCreate` | libKernel | Allocates a 1-based key (max 512) and stores the destructor address; returns SCE errors |
+| `mqULNdimTn0` | `pthread_key_create` | libKernel | Same core; returns POSIX errno values |
+| `PrdHuuDekhY` | `scePthreadKeyDelete` | libKernel | Frees the key and erases values stored under it; returns SCE errors |
+| `6BpEZuDT7YI` | `pthread_key_delete` | libKernel | Same core; returns POSIX errno values |
+| `eoht7mQOCmo` | `scePthreadGetspecific` | libKernel | Returns the value for the current guest thread and key, or 0 |
+| `0-KXaS70xy4` | `pthread_getspecific` | libKernel | Same as `scePthreadGetspecific` |
+| `+BzXYkqYeLE` | `scePthreadSetspecific` | libKernel | Stores a value for the current guest thread and key; returns SCE errors |
+| `WrOLvHU0yQM` | `pthread_setspecific` | libKernel | Same core; returns POSIX errno values |
+| `FXPWHNk8Of0` | `scePthreadAttrGetschedparam` | libKernel | Writes the attribute's stored priority as a 32-bit value (default 700) |
+| `qlk9pSLsUmM` | `pthread_attr_getschedparam` | libKernel | Same core |
+| `wtkt-teR1so` | `pthread_attr_init` | libKernel | Alias of `PthreadAttrInit` |
+| `zHchY8ft5pk` | `pthread_attr_destroy` | libKernel | Alias of `PthreadAttrDestroy` |
+| `E+tyo3lp5Lw` | `pthread_attr_setdetachstate` | libKernel | Alias of `PthreadAttrSetValue` |
+| `2Q0z6rnBrTE` | `pthread_attr_setstacksize` | libKernel | Alias of `PthreadAttrSetValue` |
+| `euKRgm0Vn2M` | `pthread_attr_setschedparam` | libKernel | Stores the priority from the parameter block into the attribute word |
+
+Key values are tracked per guest thread and per key generation, so deleting and recreating a key does not expose
+an old value. Key destructor addresses are stored but not called, because the worker teardown has no guest
+re-entry hook yet. Attributes remain the existing opaque single-word model; the scheduler ignores attributes.
+
+The recompiler now translates `RORX` (BMI2, 32/64-bit register or memory source, flags unchanged), legacy
+`CVTPS2PD` and VEX `VCVTPS2PD` in the 128-bit and 256-bit forms, and accepts a YMM destination for
+`VPMOVSX`/`VPMOVZX` (`vpmovsxbw ymm0, xmmword ptr [...]`). `LayraPS5RecompilerTests` has new `rorx` and
+`cvtps2pd` cases, and the `avx2` case now covers 256-bit `VPMOVSXBW`. `LayraPS5HleTests` runs
+`TestPthreadKeysAndTimedwait` in group `exports` and `pthread-keys`; it covers key create/get/set/delete and
+slot reuse, thread id and priority exports, attribute priority get/set, expired and short deadlines, and a
+signal that wakes a waiting thread. These are synthetic tests; no game was run on this machine.
+
+## Cycle 15 additions (PPSA29344 initializer, POSIX file and kernel exports)
+
+PPSA29344 (Beast of Reincarnation) is a PS4-to-PS5 backport dump. The owner ran `LayraPS5.exe --diagnose`; the log
+stops during dependency initialization with guest RIP `0x80ca926ac` (`mov dword ptr [rax+0xB7250], 0x98`,
+RAX=0). Mapping the SELF segments correctly shows that Layra loads the dump's `fakelib/libSceAgcDriver.sprx` and
+`fakelib/libSceAgc.sprx` as guest modules. `libSceAgcDriver` DT_INIT opens `/dev/gc`; Layra has no GPU kernel
+device, so init fails and the global AgcDriver context (`[0x22c10]`) stays NULL. `libSceAgc` DT_INIT then calls
+`sceAgcDriverPassInfoDownward` (`aCfbPzyjU90`), which writes through the NULL context and faults.
+
+The SharpEmu nightly log (`reference logs for LayraPS5/PPSA29344-20261227-141426.log`) shows that SharpEmu
+does not load `fakelib` at all: it searches only `sce_module` and `app0`, loads `libc.prx` and the `Ak*.prx`
+audio modules from the dump, and HLEs the GPU stack (AGC/GNM) in its own runtime. Layra has no `libSceAgc`,
+`libSceAgcDriver`, `libSceRtc` or `libSceAmpr` HLE yet, so PPSA29344 still stops at the same fault. This is
+the main blocker for that title and is not solved by the exports below.
+
+The same log had four unresolved import hits, now registered:
+
+| NID | Export | Library | Behaviour |
+| --- | --- | --- | --- |
+| `wuCroIGjt2g` | `open` | libKernel | POSIX alias of `sceKernelOpen`; shares the existing handler and errno rules |
+| `bY-PO6JhzhQ` | `close` | libKernel | POSIX alias of `sceKernelClose` |
+| `AqBioC2vF3I` | `read` | libKernel | POSIX alias of `sceKernelRead` |
+| `FN4gaPmuFV8` | `write` | libKernel | POSIX alias of `_write`, including console descriptors |
+| `E6ao34wPw+U` | `stat` | libc | POSIX alias of `sceKernelStat`; returns 0 or -1 with guest errno |
+| `mqQMh1zPPT8` | `fstat` | libc | POSIX alias of `sceKernelFstat` |
+| `A0O5kF5x4LQ` | `_fstat` | libKernel | POSIX alias of `sceKernelFstat` |
+| `D4yla3vx4tY` | `sceKernelError` | libKernel | Zero stays zero; other values add `0x80020000` (32-bit wrap), as in AnyPS5 `libkernel/System/src/Error.cpp` and its tests |
+| `0vTn5IDMU9A` | `sceKernelGetMainSocId` | libKernel | Returns `0x840f80` (base PS5 value measured on firmware 13.60 in AnyPS5 debt notes); the PS5 Pro value `0x840fd0` is not modeled |
+| `39iV5E1HoCk` | `sceSysmoduleLoadModuleInternal` | libSceSysmodule | Index 0 returns `0x805A1000`; `0x8000001f` (libSceRegMgr) and known public IDs return 0; other IDs return `ORBIS_GEN2_ERROR_NOT_FOUND` |
+
+`TestKernelFileExports` covers the POSIX aliases (open, read, stat, fstat, _fstat, close, and error paths),
+`TestKernelRuntimeCompatExports` covers `sceKernelError` and `sceKernelGetMainSocId`, and
+`TestInitClusterHandlers` covers `sceSysmoduleLoadModuleInternal`. `LayraPS5HleTests` groups `exports` and
+`registry`, `LayraPS5GuestFsAbiTests` and `LayraPS5KernelFsTests` pass in Release. These are synthetic tests; no
+game was run on this machine.
 
 ## Licensing
 

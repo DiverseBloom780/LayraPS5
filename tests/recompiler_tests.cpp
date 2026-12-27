@@ -1760,6 +1760,26 @@ void TestSseExt() {
         }
         {
             Fixture f;
+            const std::array<uint8_t, 16> source{0xFF, 0xFE, 3, 4, 5, 6, 7, 8,
+                                                 9, 10, 11, 12, 13, 14, 15, 0xF0};
+            SetXmmBytes(f.context, 1, source);
+            // vpmovsxbw ymm0, xmm1 (VEX.256.66.0F38.0 20 /r)
+            f.WriteCode({0xC4,0xE2,0x7D,0x20,0xC1, 0xC3});
+            f.Run();
+            uint64_t low = 0, high = 0, upperLow = 0, upperHigh = 0;
+            f.context.GetXmmRegister(0, low, high);
+            f.context.GetYmmUpper(0, upperLow, upperHigh);
+            int16_t words[16]{};
+            std::memcpy(words, &low, 8);
+            std::memcpy(words + 4, &high, 8);
+            std::memcpy(words + 8, &upperLow, 8);
+            std::memcpy(words + 12, &upperHigh, 8);
+            Require(words[0] == -1 && words[1] == -2 && words[2] == 3 && words[7] == 8 &&
+                    words[8] == 9 && words[15] == -16,
+                    "VEX.256 VPMOVSXBW sign extension was incorrect");
+        }
+        {
+            Fixture f;
             f.context.SetXmmRegister(1, 0x1122334455667788ULL, 0x99AABBCCDDEEFF00ULL);
             // vpbroadcastq xmm0, xmm1 (VEX.128.66.0F38.0 59 /r)
             f.WriteCode({0xC4,0xE2,0x79,0x59,0xC1, 0xC3});
@@ -4190,6 +4210,108 @@ void TestSetcc() {
     }
 }
 
+void TestRorx() {
+    {
+        Fixture f;
+        f.WriteCode({0xC4,0xE3,0xFB,0xF0,0xC1,0x08, 0xC3}); // rorx rax,rcx,8; ret
+        f.context.SetReg(CpuRegister::Rcx, 0x0123456789ABCDEFULL);
+        f.context.rflags = 0x202 | kFlagCF | kFlagZF;
+        f.Run();
+        Require(f.context.GetReg(CpuRegister::Rax) == 0xEF0123456789ABCDULL,
+                "RORX 64-bit did not rotate the source right by imm8");
+        Require(f.context.rflags == (0x202 | kFlagCF | kFlagZF),
+                "RORX changed the arithmetic flags");
+    }
+    {
+        Fixture f;
+        f.WriteCode({0xC4,0xE3,0x7B,0xF0,0xD1,0x08, 0xC3}); // rorx edx,ecx,8; ret
+        f.context.SetReg(CpuRegister::Rcx, 0x1111111189ABCDEFULL);
+        f.context.SetReg(CpuRegister::Rdx, 0xFFFFFFFFFFFFFFFFULL);
+        f.Run();
+        Require(f.context.GetReg(CpuRegister::Rdx) == 0xEF89ABCDULL,
+                "RORX 32-bit did not rotate or zero-extend the destination");
+    }
+    {
+        Fixture f;
+        const uint64_t source = 0x8000000000000001ULL;
+        Require(f.memory->TryWrite(kData + 0x40, reinterpret_cast<const uint8_t*>(&source),
+                    sizeof(source)), "could not write the RORX memory source");
+        f.context.SetReg(CpuRegister::Rax, kData + 0x40);
+        // Exact reached encoding: c4 e3 fb f0 10 04 = rorx rdx, [rax], 4.
+        f.WriteCode({0xC4,0xE3,0xFB,0xF0,0x10,0x04, 0xC3});
+        f.Run();
+        Require(f.context.GetReg(CpuRegister::Rdx) == 0x1800000000000000ULL,
+                "RORX memory source rotation was incorrect");
+    }
+}
+
+void TestCvtps2pd() {
+    if (!HostSupportsAvx()) {
+        std::cout << "SKIP: host CPU does not expose AVX state\n";
+        return;
+    }
+    auto FloatBits = [](float value) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &value, sizeof(bits));
+        return bits;
+    };
+    auto DoubleBits = [](double value) {
+        uint64_t bits = 0;
+        std::memcpy(&bits, &value, sizeof(bits));
+        return bits;
+    };
+    {
+        Fixture f;
+        const float source[4] = {1.5f, -2.25f, 0.0f, 0.0f};
+        Require(f.memory->TryWrite(kData, reinterpret_cast<const uint8_t*>(source),
+                    sizeof(source)), "could not write the VCVTPS2PD source");
+        f.context.SetReg(CpuRegister::Rax, kData);
+        f.context.SetReg(CpuRegister::Rdx, 0);
+        f.context.SetYmmUpper(4, 0xAAAAAAAAAAAAAAAAULL, 0xBBBBBBBBBBBBBBBBULL);
+        // Exact reached encoding: c5 f8 5a 24 d0 = vcvtps2pd xmm4, [rax+rdx*8].
+        f.WriteCode({0xC5,0xF8,0x5A,0x24,0xD0, 0xC3});
+        f.Run();
+        uint64_t low = 0, high = 0, upperLow = 0, upperHigh = 0;
+        f.context.GetXmmRegister(4, low, high);
+        f.context.GetYmmUpper(4, upperLow, upperHigh);
+        Require(low == DoubleBits(1.5) && high == DoubleBits(-2.25) &&
+                upperLow == 0 && upperHigh == 0,
+                "VCVTPS2PD 128-bit memory conversion or upper YMM clearing was wrong");
+    }
+    {
+        Fixture f;
+        f.context.SetXmmRegister(1,
+            static_cast<uint64_t>(FloatBits(-0.125f)) |
+                (static_cast<uint64_t>(FloatBits(4.0f)) << 32),
+            static_cast<uint64_t>(FloatBits(0.5f)) |
+                (static_cast<uint64_t>(FloatBits(-8.0f)) << 32));
+        f.WriteCode({0xC5,0xFC,0x5A,0xC1, 0xC3}); // vcvtps2pd ymm0,xmm1; ret
+        f.Run();
+        uint64_t low = 0, high = 0, upperLow = 0, upperHigh = 0;
+        f.context.GetXmmRegister(0, low, high);
+        f.context.GetYmmUpper(0, upperLow, upperHigh);
+        Require(low == DoubleBits(-0.125) && high == DoubleBits(4.0) &&
+                upperLow == DoubleBits(0.5) && upperHigh == DoubleBits(-8.0),
+                "VCVTPS2PD 256-bit conversion was incorrect");
+    }
+    {
+        Fixture f;
+        const float source[2] = {3.0f, -6.5f};
+        Require(f.memory->TryWrite(kData, reinterpret_cast<const uint8_t*>(source),
+                    sizeof(source)), "could not write the CVTPS2PD source");
+        f.context.SetReg(CpuRegister::Rax, kData);
+        f.context.SetYmmUpper(0, 0xAAAAAAAAAAAAAAAAULL, 0xBBBBBBBBBBBBBBBBULL);
+        f.WriteCode({0x0F,0x5A,0x00, 0xC3}); // cvtps2pd xmm0,[rax]; ret
+        f.Run();
+        uint64_t low = 0, high = 0, upperLow = 0, upperHigh = 0;
+        f.context.GetXmmRegister(0, low, high);
+        f.context.GetYmmUpper(0, upperLow, upperHigh);
+        Require(low == DoubleBits(3.0) && high == DoubleBits(-6.5) &&
+                upperLow == 0xAAAAAAAAAAAAAAAAULL && upperHigh == 0xBBBBBBBBBBBBBBBBULL,
+                "CVTPS2PD legacy conversion or upper YMM preservation was wrong");
+    }
+}
+
 void TestBls() {
     {
         Fixture f;
@@ -5759,6 +5881,8 @@ int main(int argc, char** argv) {
         else if (test == "setcc") TestSetcc();
         else if (test == "bls") TestBls();
         else if (test == "bzhi") TestBzhi();
+        else if (test == "rorx") TestRorx();
+        else if (test == "cvtps2pd") TestCvtps2pd();
         else if (test == "high_byte") TestHighByteRegisters();
         else if (test == "muldiv") TestMulDiv();
         else if (test == "cpuid") TestCpuid();

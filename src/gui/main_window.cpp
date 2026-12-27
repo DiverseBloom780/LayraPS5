@@ -37,6 +37,8 @@ constexpr float kCarouselGap = 26.0f;
 // a dangling this pointer.
 std::mutex g_pendingLaunchMutex;
 std::string g_pendingLaunchPath;
+std::mutex g_pendingFolderMutex;
+std::string g_pendingFolderPath;
 
 float Clamp01(float value) { return value < 0.0f ? 0.0f : (value > 1.0f ? 1.0f : value); }
 
@@ -213,15 +215,27 @@ bool MainWindow::Initialize() {
     }
 
 
+    LoadProfileState();
+    if (!Logging::Log::Instance().FilePath().empty()) {
+        LOG_INFO("GUI", "Log file: " + Logging::Log::Instance().FilePath());
+    }
+
     const char* basePath = SDL_GetBasePath(); // SDL-owned; do not free.
     const std::string defaultScan = basePath
         ? std::filesystem::path(basePath).parent_path().string()
         : std::filesystem::current_path().string();
-    std::snprintf(scanPath_.data(), scanPath_.size(), "%s", defaultScan.c_str());
+    std::string startupScan = scanPath_[0] != '\0'
+        ? std::string(scanPath_.data()) : defaultScan;
+    std::error_code scanPathError;
+    if (startupScan.empty() ||
+        (!std::filesystem::is_directory(startupScan, scanPathError) &&
+         !std::filesystem::is_regular_file(startupScan, scanPathError))) {
+        startupScan = defaultScan;
+        std::snprintf(scanPath_.data(), scanPath_.size(), "%s", defaultScan.c_str());
+    }
 
-    LoadProfileState();
     OpenConnectedGamepads();
-    ScanForGames(defaultScan);
+    ScanForGames(startupScan);
     StartBootSequence();
 
     LOG_INFO("GUI", std::string("LayraPS5 console shell initialized (") + kVersion + ").");
@@ -468,6 +482,7 @@ void MainWindow::RenderShell(float dt) {
     ambientTint_ = Ps5::Mix(ambientTint_, targetTint, (std::min)(1.0f, dt * 2.4f));
 
     ConsumePendingLaunch();
+    ConsumePendingFolder();
     PollRuntimeTask();
     UpdateFrameTexture();
 
@@ -1701,7 +1716,7 @@ void MainWindow::RenderSettings(ImDrawList* dl, bool interactive) {
                 "Layra searches this folder recursively for eboot.bin, ELF, SELF and executable BIN files.");
             const float inputY = y + 42.0f * s;
             const float inputHeight = 40.0f * s;
-            const float inputWidth = contentWidth - 170.0f * s;
+            const float inputWidth = contentWidth - 280.0f * s;
             const ImVec2 inputMin(contentX, inputY);
             const ImVec2 inputMax(inputMin.x + inputWidth, inputMin.y + inputHeight);
             const bool folderFocused = interactive && settingsFocus_ == 0;
@@ -1736,9 +1751,15 @@ void MainWindow::RenderSettings(ImDrawList* dl, bool interactive) {
                     ImVec2(inputMin.x + 14.0f * s, inputMin.y + 12.0f * s),
                     IM_COL32(200, 210, 226, 230), scanPath_.data());
             }
-            if (PillButton("##set_scan", ImVec2(inputMax.x + 16.0f * s, inputY),
-                    ImVec2(148.0f * s, inputHeight), "Scan now", true, interactive, false,
+            const float browseX = inputMax.x + 12.0f * s;
+            if (PillButton("##set_browse", ImVec2(browseX, inputY),
+                    ImVec2(112.0f * s, inputHeight), "Browse...", false, interactive, false,
                     settingsFocus_ == 1)) {
+                OpenFolderDialog();
+            }
+            if (PillButton("##set_scan", ImVec2(browseX + 120.0f * s, inputY),
+                    ImVec2(148.0f * s, inputHeight), "Scan now", true, interactive, false,
+                    settingsFocus_ == 2)) {
                 ScanForGames(scanPath_.data());
             }
             y = inputY + 58.0f * s;
@@ -1753,14 +1774,14 @@ void MainWindow::RenderSettings(ImDrawList* dl, bool interactive) {
             y += 50.0f * s;
             if (SettingsActionRow("##set_open_library", ImVec2(contentX, y), contentWidth,
                     "Open game library", "Browse every discovered title with cover art.",
-                    "Open", interactive, settingsFocus_ == 2)) {
+                    "Open", interactive, settingsFocus_ == 3)) {
                 SetScreen(Screen::Library);
             }
             y += 64.0f * s;
             if (SettingsActionRow("##set_open_file", ImVec2(contentX, y), contentWidth,
                     "Open an executable directly",
                     "Launch an eboot.bin, ELF or SELF from any folder.", "Browse", interactive,
-                    settingsFocus_ == 3)) {
+                    settingsFocus_ == 4)) {
                 OpenExecutableDialog();
             }
             break;
@@ -1816,12 +1837,26 @@ void MainWindow::RenderConsole(ImDrawList* dl) {
     dl->AddLine(ImVec2(panelMin.x, panelMin.y), ImVec2(panelMax.x, panelMin.y),
         IM_COL32(255, 255, 255, 30), 1.0f);
 
-    Ps5::Text(dl, fonts_.semibold, 12.0f * s, ImVec2(26.0f * s, panelMin.y + 16.0f * s),
+    const float consoleTitleX = 26.0f * s;
+    const float consoleTitleWidth = Ps5::Measure(fonts_.semibold, 12.0f * s,
+        "Developer Console").x;
+    Ps5::Text(dl, fonts_.semibold, 12.0f * s, ImVec2(consoleTitleX, panelMin.y + 16.0f * s),
         Ps5::Theme::Text, "Developer Console");
-    Ps5::Text(dl, fonts_.regular, 9.0f * s, ImVec2(26.0f * s + Ps5::Measure(fonts_.semibold,
-        12.0f * s, "Developer Console").x + 12.0f * s, panelMin.y + 19.0f * s),
-        IM_COL32(120, 133, 153, 220),
-        std::to_string(Logging::Log::Instance().Count()) + " lines");
+    const float consoleCountX = consoleTitleX + consoleTitleWidth + 12.0f * s;
+    const std::string consoleCount = std::to_string(Logging::Log::Instance().Count()) + " lines";
+    Ps5::Text(dl, fonts_.regular, 9.0f * s, ImVec2(consoleCountX, panelMin.y + 19.0f * s),
+        IM_COL32(120, 133, 153, 220), consoleCount);
+    const std::string logFilePath = Logging::Log::Instance().FilePath();
+    if (!logFilePath.empty()) {
+        const float logLabelX = consoleCountX + Ps5::Measure(fonts_.regular, 9.0f * s,
+            consoleCount).x + 22.0f * s;
+        const float logLabelWidth = display.x - 278.0f * s - logLabelX;
+        if (logLabelWidth > 80.0f * s) {
+            Ps5::Text(dl, fonts_.regular, 9.0f * s, ImVec2(logLabelX, panelMin.y + 19.0f * s),
+                IM_COL32(105, 118, 138, 215),
+                Ps5::Ellipsize(fonts_.regular, 9.0f * s, "Log: " + logFilePath, logLabelWidth));
+        }
+    }
 
     const float buttonY = panelMin.y + 13.0f * s;
     const float buttonHeight = 22.0f * s;
@@ -2838,7 +2873,7 @@ int MainWindow::SettingsItemCount() const {
     switch (settingsPage_) {
         case SettingsPage::System:  return 3;
         case SettingsPage::Display: return 1;
-        case SettingsPage::Library: return 4;
+        case SettingsPage::Library: return 5;
         case SettingsPage::About:   return 0;
     }
     return 0;
@@ -2874,10 +2909,12 @@ void MainWindow::ActivateSetting() {
             if (settingsFocus_ == 0) {
                 focusFolderField_ = true;
             } else if (settingsFocus_ == 1) {
-                ScanForGames(scanPath_.data());
+                OpenFolderDialog();
             } else if (settingsFocus_ == 2) {
-                SetScreen(Screen::Library);
+                ScanForGames(scanPath_.data());
             } else if (settingsFocus_ == 3) {
+                SetScreen(Screen::Library);
+            } else if (settingsFocus_ == 4) {
                 OpenExecutableDialog();
             }
             break;
@@ -2894,6 +2931,11 @@ void MainWindow::OpenExecutableDialog() {
     SDL_ShowOpenFileDialog(&MainWindow::OnOpenFileSelected, nullptr, window_,
         kFilters, static_cast<int>(sizeof(kFilters) / sizeof(kFilters[0])),
         scanPath_.data(), false);
+}
+
+void MainWindow::OpenFolderDialog() {
+    SDL_ShowOpenFolderDialog(&MainWindow::OnFolderSelected, nullptr, window_,
+        scanPath_[0] != '\0' ? scanPath_.data() : nullptr, false);
 }
 
 // ---------------------------------------------------------------------------
@@ -3341,6 +3383,16 @@ void MainWindow::ConsumePendingLaunch() {
     LaunchGame(path);
 }
 
+void MainWindow::ConsumePendingFolder() {
+    std::string path;
+    {
+        std::lock_guard<std::mutex> lock(g_pendingFolderMutex);
+        path.swap(g_pendingFolderPath);
+    }
+    if (path.empty()) return;
+    ScanForGames(path);
+}
+
 bool MainWindow::RequestApplicationClose() {
     if (closeRequested_) return false;
     closeRequested_ = true;
@@ -3449,6 +3501,7 @@ std::string MainWindow::ProfileStatePath() const {
 void MainWindow::LoadProfileState() {
     activeProfile_ = 0;
     welcomeProfile_ = 0;
+    scanPath_[0] = '\0';
     bool hasWelcome = false;
 
     std::ifstream file(ProfileStatePath());
@@ -3460,6 +3513,10 @@ void MainWindow::LoadProfileState() {
         if (equals == std::string::npos) continue;
         const std::string key = line.substr(0, equals);
         const std::string value = line.substr(equals + 1);
+        if (key == "folder") {
+            std::snprintf(scanPath_.data(), scanPath_.size(), "%s", value.c_str());
+            continue;
+        }
         try {
             if (key == "active") activeProfile_ = std::stoi(value);
             else if (key == "welcome") { welcomeProfile_ = std::stoi(value); hasWelcome = true; }
@@ -3484,6 +3541,7 @@ void MainWindow::SaveProfileState() const {
     }
     file << "active=" << activeProfile_ << '\n';
     file << "welcome=" << welcomeProfile_ << '\n';
+    file << "folder=" << scanPath_.data() << '\n';
 }
 
 void MainWindow::SelectProfile(int delta) {
@@ -3517,7 +3575,10 @@ void MainWindow::ScanForGames(const std::string& directory) {
     }
     const bool requestedFile = fs::is_regular_file(requestedPath, ec);
     fs::path root = requestedFile ? requestedPath.parent_path() : requestedPath;
-    LOG_INFO("GUI", "Scanning for PS5 executables under " + root.string());
+    const std::string rootString = root.string();
+    std::snprintf(scanPath_.data(), scanPath_.size(), "%s", rootString.c_str());
+    SaveProfileState();
+    LOG_INFO("GUI", "Scanning for PS5 executables under " + rootString);
 
     games_.clear();
     ClearArtTextures();
@@ -3586,6 +3647,18 @@ void MainWindow::OnOpenFileSelected(void* userdata, const char* const* filelist,
     if (!filelist[0]) return; // Cancelled.
     std::lock_guard<std::mutex> lock(g_pendingLaunchMutex);
     g_pendingLaunchPath = filelist[0];
+}
+
+void MainWindow::OnFolderSelected(void* userdata, const char* const* filelist, int filter) {
+    (void)userdata;
+    (void)filter;
+    if (!filelist) {
+        LOG_ERROR("GUI", std::string("Folder dialog failed: ") + SDL_GetError());
+        return;
+    }
+    if (!filelist[0]) return; // Cancelled.
+    std::lock_guard<std::mutex> lock(g_pendingFolderMutex);
+    g_pendingFolderPath = filelist[0];
 }
 
 } // namespace Layra::GUI

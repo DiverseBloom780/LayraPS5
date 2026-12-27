@@ -1445,6 +1445,16 @@ inline int GetProcessTimeCounterFrequency(CpuContext& ctx) {
     return 0;
 }
 
+/// sceKernelGetProcessTime returns process time in microseconds. Layra's
+/// process time counter runs on steady_clock nanoseconds, so divide by 1000.
+inline int GetProcessTime(CpuContext& ctx) {
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    const uint64_t micros = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(now).count());
+    ctx.SetReg(CpuRegister::Rax, micros);
+    return 0;
+}
+
 inline int Bcmp(CpuContext& ctx) {
     const uint64_t left = ctx[CpuRegister::Rdi];
     const uint64_t right = ctx[CpuRegister::Rsi];
@@ -2309,6 +2319,45 @@ inline int PthreadAttrSetValue(CpuContext& ctx) {
     return 0;
 }
 
+/// pthread_attr_getschedparam / scePthreadAttrGetschedparam. Layra's attribute
+/// object stores one opaque word, so the getter reports the default PS5
+/// priority (700) that the title's libc pthread_create wrapper expects.
+inline int PthreadAttrGetSchedParam(CpuContext& ctx) {
+    const uint64_t attrAddress = ctx[CpuRegister::Rdi];
+    const uint64_t outParameterAddress = ctx[CpuRegister::Rsi];
+    if (attrAddress == 0 || outParameterAddress == 0) return Detail::Invalid(ctx);
+    uint64_t attrValue = 0;
+    if (!Detail::Read(ctx, attrAddress, &attrValue, sizeof(attrValue))) {
+        return Detail::MemoryFault(ctx);
+    }
+    // sched_param contains a single int sched_priority field.
+    const int32_t priority = 700;
+    if (!Detail::Write(ctx, outParameterAddress, &priority, sizeof(priority))) {
+        return Detail::MemoryFault(ctx);
+    }
+    ctx.SetReg(CpuRegister::Rax, 0);
+    return 0;
+}
+
+/// pthread_attr_setschedparam. Records the caller's sched_priority value in
+/// the attribute's opaque word. Layra has no host scheduler policy to apply,
+/// so the value is only kept for later attribute queries.
+inline int PthreadAttrSetSchedParam(CpuContext& ctx) {
+    const uint64_t attrAddress = ctx[CpuRegister::Rdi];
+    const uint64_t parameterAddress = ctx[CpuRegister::Rsi];
+    if (attrAddress == 0 || parameterAddress == 0) return Detail::Invalid(ctx);
+    int32_t priority = 0;
+    if (!Detail::Read(ctx, parameterAddress, &priority, sizeof(priority))) {
+        return Detail::MemoryFault(ctx);
+    }
+    const uint64_t stored = static_cast<uint32_t>(priority);
+    if (!Detail::Write(ctx, attrAddress, &stored, sizeof(stored))) {
+        return Detail::MemoryFault(ctx);
+    }
+    ctx.SetReg(CpuRegister::Rax, 0);
+    return 0;
+}
+
 struct PthreadAttrState {
     uint64_t affinityMask = 0x7F;
     int32_t detachState = 0;
@@ -2573,15 +2622,37 @@ inline int SetVirtualRangeName(CpuContext& ctx) {
 /// entry with the reported error. SharpEmu treats a nonzero second argument as
 /// INVALID_ARGUMENT; otherwise the call is fatal and never returns to guest
 /// code (callers commonly place UD2 immediately after the call).
-inline int DebugRaiseException(CpuContext& ctx) {
+inline int DebugRaiseExceptionCore(CpuContext& ctx, const char* exportName) {
     const uint32_t error = static_cast<uint32_t>(ctx[CpuRegister::Rdi]);
     if (ctx[CpuRegister::Rsi] != 0) {
         return static_cast<int>(OrbisGen2Result::ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
     }
     HleDiagnostics::Write(HleDiagnostic::HandlerFailure,
-        "sceKernelDebugRaiseException: fatal error=" + HexText(error), true);
+        std::string(exportName) + ": fatal error=" + HexText(error), true);
     ctx.RequestEntryExit(static_cast<int32_t>(error));
     ctx.SetReg(CpuRegister::Rax, static_cast<uint64_t>(error));
+    return 0;
+}
+
+inline int DebugRaiseException(CpuContext& ctx) {
+    return DebugRaiseExceptionCore(ctx, "sceKernelDebugRaiseException");
+}
+
+/// libc _Exit calls this release-mode variant before libKernel _exit. It uses
+/// the same fatal entry-exit path and error argument as the debug variant.
+inline int DebugRaiseExceptionOnReleaseMode(CpuContext& ctx) {
+    return DebugRaiseExceptionCore(ctx, "sceKernelDebugRaiseExceptionOnReleaseMode");
+}
+
+/// libKernel _exit(status) ends the current guest entry with the low 32-bit
+/// status. The call never returns; guest callers place UD2 after the call, so
+/// stop the entry instead of falling through into that trap.
+inline int ExitProcess(CpuContext& ctx) {
+    const uint32_t status = static_cast<uint32_t>(ctx[CpuRegister::Rdi]);
+    HleDiagnostics::Write(HleDiagnostic::ThreadLifecycle,
+        "_exit called with status " + HexText(status) + "; ending guest entry.", status != 0);
+    ctx.RequestEntryExit(static_cast<int32_t>(status));
+    ctx.SetReg(CpuRegister::Rax, static_cast<uint64_t>(status));
     return 0;
 }
 
@@ -4830,12 +4901,9 @@ inline int Map2(CpuContext& ctx) {
 // Allocations come from the flexible half of the shared direct/flexible
 // backing store. The region tracker has no per-region name field, so the name
 // is validated but not persisted (same limitation as SetVirtualRangeName).
-inline int MapNamedFlexibleMemory(CpuContext& ctx) {
-    const uint64_t outPointer = ctx[CpuRegister::Rdi];
-    const uint64_t length = ctx[CpuRegister::Rsi];
-    const uint64_t protectionValue = ctx[CpuRegister::Rdx];
-    const uint32_t flags = static_cast<uint32_t>(ctx[CpuRegister::Rcx]);
-    const uint64_t nameAddress = ctx[CpuRegister::R8];
+inline int MapFlexibleMemoryCore(CpuContext& ctx, uint64_t outPointer, uint64_t length,
+                                 uint64_t protectionValue, uint32_t flags,
+                                 uint64_t nameAddress, bool requireName) {
     if (outPointer == 0) return Fail(ctx, kInvalidArgument);
     if (length == 0 || (length & (kPage - 1)) != 0) return Fail(ctx, kInvalidArgument);
     const uint32_t shift = (flags >> 24) & 0xFFu;
@@ -4847,16 +4915,18 @@ inline int MapNamedFlexibleMemory(CpuContext& ctx) {
     if (!DecodeFlexibleProtection(protectionValue, protection)) {
         return Fail(ctx, kInvalidArgument);
     }
-    if (nameAddress == 0) return Fail(ctx, kMemoryFault);
-    uint64_t nameLength = 0;
-    for (; nameLength < 32; ++nameLength) {
-        uint8_t byte = 0;
-        if (!Detail::Read(ctx, nameAddress + nameLength, &byte, 1)) {
-            return Fail(ctx, kMemoryFault);
+    if (requireName) {
+        if (nameAddress == 0) return Fail(ctx, kMemoryFault);
+        uint64_t nameLength = 0;
+        for (; nameLength < 32; ++nameLength) {
+            uint8_t byte = 0;
+            if (!Detail::Read(ctx, nameAddress + nameLength, &byte, 1)) {
+                return Fail(ctx, kMemoryFault);
+            }
+            if (byte == 0) break;
         }
-        if (byte == 0) break;
+        if (nameLength >= 32) return Fail(ctx, kNameTooLong);
     }
-    if (nameLength >= 32) return Fail(ctx, kNameTooLong);
 
     uint64_t requested = 0;
     if (!Detail::Read(ctx, outPointer, &requested, sizeof(requested))) {
@@ -4921,6 +4991,12 @@ inline int MapNamedFlexibleMemory(CpuContext& ctx) {
     }
     ctx.SetReg(CpuRegister::Rax, 0);
     return 0;
+}
+
+inline int MapNamedFlexibleMemory(CpuContext& ctx) {
+    return MapFlexibleMemoryCore(ctx, ctx[CpuRegister::Rdi], ctx[CpuRegister::Rsi],
+        ctx[CpuRegister::Rdx], static_cast<uint32_t>(ctx[CpuRegister::Rcx]),
+        ctx[CpuRegister::R8], true);
 }
 
 inline void RemoveViewsForPhysical(uint64_t physical, uint64_t length,
@@ -5029,9 +5105,7 @@ inline int Release(CpuContext& ctx, bool checked) {
 inline int ReleaseUnchecked(CpuContext& ctx) { return Release(ctx, false); }
 inline int CheckedRelease(CpuContext& ctx) { return Release(ctx, true); }
 
-inline int Munmap(CpuContext& ctx) {
-    const uint64_t address = ctx[CpuRegister::Rdi];
-    const uint64_t length = ctx[CpuRegister::Rsi];
+inline int MunmapImpl(CpuContext& ctx, uint64_t address, uint64_t length) {
     if (address == 0 || length == 0 || (address & 0xFFF) != 0 || (length & 0xFFF) != 0) {
         return Fail(ctx, kInvalidArgument);
     }
@@ -5114,6 +5188,129 @@ inline int Munmap(CpuContext& ctx) {
     return 0;
 }
 
+inline int Munmap(CpuContext& ctx) {
+    return MunmapImpl(ctx, ctx[CpuRegister::Rdi], ctx[CpuRegister::Rsi]);
+}
+
+inline int ProtectMappedRange(CpuContext& ctx, uint64_t address, uint64_t length,
+                              uint64_t protectionValue, int32_t memoryType,
+                              bool updateType) {
+    if (address == 0 || length == 0 || address > UINT64_MAX - length) {
+        return Fail(ctx, kInvalidArgument);
+    }
+    Layra::Core::Loader::ProgramHeaderFlags protection =
+        Layra::Core::Loader::ProgramHeaderFlags::None;
+    if (!DecodeFlexibleProtection(protectionValue, protection)) {
+        return Fail(ctx, kInvalidArgument);
+    }
+    if (!ctx.Memory().Protect(address, static_cast<size_t>(length), protection)) {
+        return Fail(ctx, 0x80020002ull);
+    }
+    if (updateType) {
+        std::lock_guard<std::mutex> lock(PoolMutex());
+        auto& pool = PoolState();
+        const uint64_t end = address + length;
+        for (auto& view : pool.views) {
+            if (end <= view.virtualAddress ||
+                view.virtualAddress + view.length <= address) continue;
+            view.memoryType = memoryType;
+            for (auto& allocation : pool.allocations) {
+                if (view.physical >= allocation.start &&
+                    view.physical - allocation.start < allocation.length) {
+                    allocation.memoryType = memoryType;
+                    break;
+                }
+            }
+        }
+    }
+    ctx.SetReg(CpuRegister::Rax, 0);
+    return 0;
+}
+
+inline uint64_t OperationResult(CpuContext& ctx, int returned) {
+    return returned != 0
+        ? static_cast<uint64_t>(static_cast<int64_t>(returned))
+        : ctx[CpuRegister::Rax];
+}
+
+// sceKernelBatchMap(entries, num_entries, num_entries_out) and
+// sceKernelBatchMap2(entries, num_entries, num_entries_out, flags). Each
+// entry is 32 bytes: start (in/out), direct offset, length, protection byte,
+// type byte, two reserved bytes, and operation. Operations are direct map (0),
+// unmap (1), protect (2), flexible map (3), and type-protect (4). BatchMap
+// supplies the fixed flag 0x10; BatchMap2 takes flags from RCX.
+inline int BatchMapCore(CpuContext& ctx, uint32_t flags) {
+    constexpr uint64_t kEntrySize = 32;
+    const uint64_t entriesAddress = ctx[CpuRegister::Rdi];
+    const int32_t entryCount =
+        static_cast<int32_t>(static_cast<uint32_t>(ctx[CpuRegister::Rsi]));
+    const uint64_t processedOut = ctx[CpuRegister::Rdx];
+    if (entriesAddress == 0 || entryCount < 0) return Fail(ctx, kInvalidArgument);
+    int32_t processed = 0;
+    uint64_t result = 0;
+    for (int32_t index = 0; index < entryCount; ++index) {
+        const uint64_t entryAddress =
+            entriesAddress + static_cast<uint64_t>(index) * kEntrySize;
+        uint8_t raw[kEntrySize]{};
+        if (!Detail::Read(ctx, entryAddress, raw, sizeof(raw))) {
+            result = kMemoryFault;
+            break;
+        }
+        uint64_t start = 0, offset = 0, length = 0;
+        int32_t operation = 0;
+        std::memcpy(&start, raw + 0, sizeof(start));
+        std::memcpy(&offset, raw + 8, sizeof(offset));
+        std::memcpy(&length, raw + 16, sizeof(length));
+        const uint8_t protection = raw[24];
+        const uint8_t memoryType = raw[25];
+        std::memcpy(&operation, raw + 28, sizeof(operation));
+        if (length == 0 || operation < 0 || operation > 4) {
+            result = kInvalidArgument;
+            break;
+        }
+        switch (operation) {
+            case 0:
+                result = OperationResult(ctx, MapImpl(ctx, entryAddress, length,
+                    protection, static_cast<uint64_t>(flags), offset, 0,
+                    static_cast<int32_t>(memoryType), memoryType == 0));
+                break;
+            case 1:
+                result = OperationResult(ctx, MunmapImpl(ctx, start, length));
+                break;
+            case 2:
+                result = OperationResult(ctx,
+                    ProtectMappedRange(ctx, start, length, protection, 0, false));
+                break;
+            case 3:
+                result = OperationResult(ctx, MapFlexibleMemoryCore(ctx, entryAddress,
+                    length, protection, flags, 0, false));
+                break;
+            case 4:
+                result = OperationResult(ctx, ProtectMappedRange(ctx, start, length,
+                    protection, static_cast<int32_t>(memoryType), true));
+                break;
+            default:
+                result = kInvalidArgument;
+                break;
+        }
+        if (result != 0) break;
+        ++processed;
+    }
+    if (processedOut != 0 &&
+        !Detail::Write(ctx, processedOut, &processed, sizeof(processed))) {
+        return Fail(ctx, kMemoryFault);
+    }
+    return Fail(ctx, result);
+}
+
+inline int BatchMap(CpuContext& ctx) {
+    return BatchMapCore(ctx, static_cast<uint32_t>(kFixed));
+}
+
+inline int BatchMap2(CpuContext& ctx) {
+    return BatchMapCore(ctx, static_cast<uint32_t>(ctx[CpuRegister::Rcx]));
+}
+
 inline int AvailableFlexible(CpuContext& ctx) {
     const uint64_t outAddress = ctx[CpuRegister::Rdi];
     if (outAddress == 0) return Fail(ctx, kInvalidArgument);
@@ -5138,6 +5335,29 @@ inline int ConfiguredFlexible(CpuContext& ctx) {
 }
 
 } // namespace DirectV2
+
+/// sceKernelError converts a POSIX errno into the SCE_KERNEL_ERROR_* value:
+/// zero stays zero and every other value adds 0x80020000 as a 32-bit wrap.
+/// AnyPS5 libkernel System/src/Error.cpp and core/libs/tests/KernelError.cpp
+/// pin 1 -> 0x80020001, 95 -> 0x8002005f, -1 -> 0x8001ffff and
+/// INT_MIN -> 0x20000.
+inline int KernelError(CpuContext& ctx) {
+    const uint32_t posixError = static_cast<uint32_t>(ctx[CpuRegister::Rdi]);
+    const int32_t converted = posixError == 0
+        ? 0 : static_cast<int32_t>(posixError + 0x80020000u);
+    ctx.SetReg(CpuRegister::Rax, static_cast<uint64_t>(static_cast<int64_t>(converted)));
+    return 0;
+}
+
+/// sceKernelGetMainSocId returns the main SoC ID. A base PS5 payload on
+/// firmware 13.60 measured 0x840f80 (AnyPS5 docs/dev/debt/libkernel.md); the
+/// PS5 Pro reports 0x840fd0 and is not modeled here. libSceAgc compares
+/// (id & ~0x1f) with 0x840fc0 to detect a Pro console.
+inline int GetMainSocId(CpuContext& ctx) {
+    constexpr uint32_t kBasePs5MainSocId = 0x840f80u;
+    ctx.SetReg(CpuRegister::Rax, kBasePs5MainSocId);
+    return 0;
+}
 
 inline void Register(ModuleManager& manager) {
     const auto gen = Generation::Gen4 | Generation::Gen5;
@@ -5196,6 +5416,7 @@ inline void Register(ModuleManager& manager) {
     manager.RegisterExport({"q0F6yS-rCms", "strcspn", "libc", gen, Strcspn});
     manager.RegisterExport({"wLlFkwG9UcQ", "time", "libc", gen, Time});
     manager.RegisterExport({"lLMT9vJAck0", "clock_gettime", "libKernel", gen, ClockGettime});
+    manager.RegisterExport({"QBi7HCK03hw", "sceKernelClockGettime", "libKernel", gen, ClockGettime});
     manager.RegisterExport({"VPbJwTCgME0", "srand", "libc", gen, Srand});
     manager.RegisterExport({"9BcDykPmo1I", "__error", "libKernel", gen, ErrorAddress});
     manager.RegisterExport({"vNe1w4diLCs", "__tls_get_addr", "libKernel", gen, HLE::TlsGetAddr});
@@ -5206,6 +5427,10 @@ inline void Register(ModuleManager& manager) {
     manager.RegisterExport({"jMB7EFyu30Y", "sincos", "libSceLibcInternal", gen, Sincos});
     manager.RegisterExport({"fgxnMeTNUtY", "sceKernelGetProcessTimeCounter", "libKernel", gen,
         GetProcessTimeCounter});
+    manager.RegisterExport({"4J2sUJmuHZQ", "sceKernelGetProcessTime", "libKernel", gen,
+        GetProcessTime});
+    manager.RegisterExport({"D4yla3vx4tY", "sceKernelError", "libKernel", gen, KernelError});
+    manager.RegisterExport({"0vTn5IDMU9A", "sceKernelGetMainSocId", "libKernel", gen, GetMainSocId});
     manager.RegisterExport({"BNowx2l588E", "sceKernelGetProcessTimeCounterFrequency", "libKernel", gen,
         GetProcessTimeCounterFrequency});
     manager.RegisterExport({"bRujIheWlB0", "_ZSt14_Throw_C_errori", "libc", gen, ThrowCError});
@@ -5241,6 +5466,9 @@ inline void Register(ModuleManager& manager) {
         DirectV2::MapNamedFlexibleMemory});
     manager.RegisterExport({"OMDRKKAZ8I4", "sceKernelDebugRaiseException", "libKernel", gen,
         DebugRaiseException});
+    manager.RegisterExport({"zE-wXIZjLoM", "sceKernelDebugRaiseExceptionOnReleaseMode", "libKernel", gen,
+        DebugRaiseExceptionOnReleaseMode});
+    manager.RegisterExport({"6Z83sYWFlA8", "_exit", "libKernel", gen, ExitProcess});
     manager.RegisterExport({"n88vx3C5nW8", "gettimeofday", "libKernel", gen, GetTimeOfDay});
     manager.RegisterExport({"-o5uEDpN+oY", "sceKernelConvertUtcToLocaltime", "libKernel", gen,
         ConvertUtcToLocaltime});
@@ -5263,6 +5491,10 @@ inline void Register(ModuleManager& manager) {
         DirectV2::Map});
     manager.RegisterExport({"rVjRvHJ0X6c", "sceKernelVirtualQuery", "libKernel", gen,
         DirectV2::VirtualQuery});
+    manager.RegisterExport({"2SKEx6bSq-4", "sceKernelBatchMap", "libKernel", gen,
+        DirectV2::BatchMap});
+    manager.RegisterExport({"kBJzF8x4SyE", "sceKernelBatchMap2", "libKernel", gen,
+        DirectV2::BatchMap2});
 
     manager.RegisterExport({"F8bUHwAG284", "scePthreadMutexattrInit", "libKernel", gen, PthreadMutexattrInit});
     manager.RegisterExport({"smWEktiyyG0", "scePthreadMutexattrDestroy", "libKernel", gen, PthreadMutexattrDestroy});
@@ -5282,6 +5514,13 @@ inline void Register(ModuleManager& manager) {
     manager.RegisterExport({"3qxgM4ezETA", "scePthreadAttrSetaffinity", "libKernel", gen, PthreadAttrSetValue});
     manager.RegisterExport({"-Wreprtu0Qs", "scePthreadAttrSetdetachstate", "libKernel", gen, PthreadAttrSetValue});
     manager.RegisterExport({"8+s5BzZjxSg", "scePthreadAttrGetaffinity", "libKernel", gen, PthreadAttrGetaffinity});
+    manager.RegisterExport({"FXPWHNk8Of0", "scePthreadAttrGetschedparam", "libKernel", gen, PthreadAttrGetSchedParam});
+    manager.RegisterExport({"wtkt-teR1so", "pthread_attr_init", "libKernel", gen, PthreadAttrInit});
+    manager.RegisterExport({"zHchY8ft5pk", "pthread_attr_destroy", "libKernel", gen, PthreadAttrDestroy});
+    manager.RegisterExport({"E+tyo3lp5Lw", "pthread_attr_setdetachstate", "libKernel", gen, PthreadAttrSetValue});
+    manager.RegisterExport({"2Q0z6rnBrTE", "pthread_attr_setstacksize", "libKernel", gen, PthreadAttrSetValue});
+    manager.RegisterExport({"euKRgm0Vn2M", "pthread_attr_setschedparam", "libKernel", gen, PthreadAttrSetSchedParam});
+    manager.RegisterExport({"qlk9pSLsUmM", "pthread_attr_getschedparam", "libKernel", gen, PthreadAttrGetSchedParam});
 
     manager.RegisterExport({"TywrFKCoLGY", "sceSaveDataInitialize3", "libSceSaveData", gen, SaveDataInitialize3});
     manager.RegisterExport({"j3YMu1MVNNo", "sceUserServiceInitialize", "libSceUserService", gen, UserServiceInitialize});

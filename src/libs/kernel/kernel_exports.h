@@ -6,6 +6,7 @@
 #include "../../hle/module_manager.h"
 #include "../../hle/cpu_context.h"
 #include "../../hle/orbis_result.h"
+#include <chrono>
 #include <functional>
 #include <string>
 
@@ -57,6 +58,7 @@ public:
 
 private:
     static int KernelGetCompiledSdkVersion(HLE::CpuContext& ctx);
+    static int KernelGetTscFrequency(HLE::CpuContext& ctx);
     static int SetThreadDtors(HLE::CpuContext& ctx);
     static int SetThreadAtexitCount(HLE::CpuContext& ctx);
     static int SetThreadAtexitReport(HLE::CpuContext& ctx);
@@ -77,6 +79,7 @@ private:
     static int KernelGetCurrentCpu(HLE::CpuContext& ctx);
     static int Getpid(HLE::CpuContext& ctx);
     static int SysmoduleLoadModule(HLE::CpuContext& ctx);
+    static int SysmoduleLoadModuleInternal(HLE::CpuContext& ctx);
 
     // Guest threading and synchronization. These are registered under the
     // verified libKernel/libScePosix NIDs listed in RegisterExports.
@@ -94,6 +97,7 @@ private:
     static int PthreadEqual(HLE::CpuContext& ctx);
     static int PosixPthreadEqual(HLE::CpuContext& ctx);
     static int PthreadYield(HLE::CpuContext& ctx);
+    static int PthreadRename(HLE::CpuContext& ctx);
     static int PthreadMutexInit(HLE::CpuContext& ctx);
     static int PthreadMutexDestroy(HLE::CpuContext& ctx);
     static int PthreadMutexLock(HLE::CpuContext& ctx);
@@ -115,11 +119,31 @@ private:
     static int PthreadCondWait(HLE::CpuContext& ctx);
     static int PthreadCondSignal(HLE::CpuContext& ctx);
     static int PthreadCondBroadcast(HLE::CpuContext& ctx);
+    static int PthreadCondTimedwait(HLE::CpuContext& ctx);
+    static int PthreadSceCondTimedwait(HLE::CpuContext& ctx);
+    static int PthreadCondTimedwaitCore(HLE::CpuContext& ctx,
+        std::chrono::steady_clock::time_point deadline, bool posixStyle);
+    static int PthreadGetthreadid(HLE::CpuContext& ctx);
+    static int PosixPthreadSetprio(HLE::CpuContext& ctx);
+    static int PthreadKeyCreate(HLE::CpuContext& ctx);
+    static int PosixPthreadKeyCreate(HLE::CpuContext& ctx);
+    static int PthreadKeyCreateCore(HLE::CpuContext& ctx, bool posixStyle);
+    static int PthreadKeyDelete(HLE::CpuContext& ctx);
+    static int PosixPthreadKeyDelete(HLE::CpuContext& ctx);
+    static int PthreadKeyDeleteCore(HLE::CpuContext& ctx, bool posixStyle);
+    static int PthreadGetspecific(HLE::CpuContext& ctx);
+    static int PthreadSetspecific(HLE::CpuContext& ctx);
+    static int PosixPthreadSetspecific(HLE::CpuContext& ctx);
+    static int PthreadSetspecificCore(HLE::CpuContext& ctx, bool posixStyle);
     static int KernelCreateSema(HLE::CpuContext& ctx);
     static int KernelWaitSema(HLE::CpuContext& ctx);
     static int KernelPollSema(HLE::CpuContext& ctx);
     static int KernelSignalSema(HLE::CpuContext& ctx);
     static int KernelDeleteSema(HLE::CpuContext& ctx);
+    static int PosixSemInit(HLE::CpuContext& ctx);
+    static int PosixSemWait(HLE::CpuContext& ctx);
+    static int PosixSemPost(HLE::CpuContext& ctx);
+    static int PosixSemDestroy(HLE::CpuContext& ctx);
     static int KernelCreateEventFlag(HLE::CpuContext& ctx);
     static int KernelDeleteEventFlag(HLE::CpuContext& ctx);
     static int KernelSetEventFlag(HLE::CpuContext& ctx);

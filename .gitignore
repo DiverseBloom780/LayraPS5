@@ -7,6 +7,8 @@
 
 # Local runtime logs and UI layout
 /startup.log
+/LayraPS5.log
+/layra_profile.ini
 /imgui.ini
 
 # External reference snapshots (not part of this source tree)

@@ -33,6 +33,8 @@ void PrintDiagnosticUsage() {
 } // namespace
 
 int main(int argc, char* argv[]) {
+    Layra::Logging::Log::Instance().SetFile(Layra::Logging::DefaultLogFilePath());
+
     if (argc > 1) {
         const auto diagnostic = Runtime::ParseDiagnosticArguments(argc, argv);
         if (diagnostic.requested) {

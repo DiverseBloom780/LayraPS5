@@ -137,6 +137,23 @@ void KernelFileExports::RegisterExports(ModuleManager& manager,
         Generation::Gen4 | Generation::Gen5, posixRead});
     manager.RegisterExport({"NNtFaKJbPt0", "_close", "libKernel",
         Generation::Gen4 | Generation::Gen5, posixClose});
+    // POSIX file aliases verified against SharpEmu KernelExports.cs and
+    // KernelMemoryCompatExports.cs. They share the reviewed kernel handlers;
+    // stat/fstat report success as 0 and failure as -1 with the guest errno.
+    manager.RegisterExport({"wuCroIGjt2g", "open", "libKernel",
+        Generation::Gen4 | Generation::Gen5, posixOpen});
+    manager.RegisterExport({"bY-PO6JhzhQ", "close", "libKernel",
+        Generation::Gen4 | Generation::Gen5, posixClose});
+    manager.RegisterExport({"AqBioC2vF3I", "read", "libKernel",
+        Generation::Gen4 | Generation::Gen5, posixRead});
+    manager.RegisterExport({"FN4gaPmuFV8", "write", "libKernel",
+        Generation::Gen4 | Generation::Gen5, posixWrite});
+    manager.RegisterExport({"E6ao34wPw+U", "stat", "libc",
+        Generation::Gen4 | Generation::Gen5, stat});
+    manager.RegisterExport({"mqQMh1zPPT8", "fstat", "libc",
+        Generation::Gen4 | Generation::Gen5, fstat});
+    manager.RegisterExport({"A0O5kF5x4LQ", "_fstat", "libKernel",
+        Generation::Gen4 | Generation::Gen5, fstat});
     manager.RegisterExport({"1-LFLmRFxxM", "sceKernelMkdir", "libKernel",
         Generation::Gen4 | Generation::Gen5, mkdir});
     manager.RegisterExport({"naInUjYt3so", "sceKernelRmdir", "libKernel",

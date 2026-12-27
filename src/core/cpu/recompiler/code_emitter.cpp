@@ -758,6 +758,31 @@ bool ExecuteRotate(ExecutionState* state, const DecodedInstruction* ins) {
     return true;
 }
 
+/// BMI2 RORX: rotate the register/memory source right by imm8. RORX never
+/// changes flags and writes a 32-bit result zero-extended into the 64-bit
+/// destination register.
+bool ExecuteRorx(ExecutionState* state, const DecodedInstruction* ins) {
+    const auto& dst = ins->operands[0];
+    const auto& src = ins->operands[1];
+    const unsigned bits = dst.width;
+    const uint64_t mask = WidthMask(bits);
+    uint64_t value = 0;
+    if (src.kind == OperandKind::Memory) {
+        const uint64_t address = CalculateEffectiveAddress(state, ins, src, true);
+        if (!LoadGuestValue(state, address, bits)) return false;
+        value = state->scratch & mask;
+    } else {
+        value = state->gpr[src.reg] & mask;
+    }
+    const unsigned count = static_cast<unsigned>(ins->operands[2].immediate & 0xFFu) &
+        (bits - 1);
+    const uint64_t result = count == 0 ? value
+        : (((value >> count) | (value << (bits - count))) & mask);
+    state->gpr[dst.reg] = bits == 32 ? (result & 0xFFFFFFFFULL) : result;
+    state->rip = ins->nextAddress;
+    return true;
+}
+
 bool ExecuteMovbe(ExecutionState* state, const DecodedInstruction* ins) {
     const auto& dst = ins->operands[0];
     const auto& src = ins->operands[1];
@@ -3739,6 +3764,21 @@ bool EmitVectorConvert(Assembler& a, const DecodedInstruction& ins, std::string&
         else a.cvtps2dq(xmm0, xmm1);
         a.movups(ptr(r12, XmmOffset(dst.reg)), xmm0);
         return true;
+    case GuestOpcode::Cvtps2pd:
+        if (ins.vex) {
+            // VCVTPS2PD xmm1, xmm2/m64 converts two floats to two doubles;
+            // the VEX.256 form converts four floats from xmm2/m128 to YMM.
+            const unsigned sourceBits = dst.width == 256 ? 128u : 64u;
+            EmitVexLoadTo(a, ins, src, sourceBits, xmm1, ymm1);
+            if (dst.width == 256) a.vcvtps2pd(ymm0, xmm1);
+            else a.vcvtps2pd(xmm0, xmm1);
+            EmitVexStoreVector(a, dst.reg, dst.width);
+            return true;
+        }
+        EmitLoadVectorSource(a, ins, src, 64);
+        a.cvtps2pd(xmm0, xmm1);
+        a.movups(ptr(r12, XmmOffset(dst.reg)), xmm0);
+        return true;
     default:
         return false;
     }
@@ -4010,6 +4050,9 @@ bool EmitOne(Assembler& a, const DecodedInstruction& ins, std::string& error) {
     case GuestOpcode::Rotate:
         EmitCheckedHelper(a, &ExecuteRotate, ins);
         return true;
+    case GuestOpcode::Rorx:
+        EmitCheckedHelper(a, &ExecuteRorx, ins);
+        return true;
     case GuestOpcode::Imul:
         return EmitImul(a, ins);
     case GuestOpcode::Movd:
@@ -4075,6 +4118,7 @@ bool EmitOne(Assembler& a, const DecodedInstruction& ins, std::string& error) {
     case GuestOpcode::Cvtsd2ss:
     case GuestOpcode::Cvtdq2ps:
     case GuestOpcode::Cvttps2dq:
+    case GuestOpcode::Cvtps2pd:
         return EmitVectorConvert(a, ins, error);
     case GuestOpcode::Ldmxcsr:
     case GuestOpcode::Stmxcsr:

@@ -15,6 +15,7 @@
 #include "libs/libc_internal/libc_internal_exports.h"
 #include "libs/stubs/game_service_stubs.h"
 #include "libs/video_out/video_out_exports.h"
+#include "logging/log.h"
 #ifdef _WIN32
 #include "core/cpu/cpu_dispatcher.h"
 #include "core/cpu/direct_execution_backend.h"
@@ -724,6 +725,7 @@ void TestInitClusterHandlers() {
         static_cast<int32_t>(HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
     const int32_t notFound =
         static_cast<int32_t>(HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_FOUND);
+    const int32_t sysmoduleInvalidValue = static_cast<int32_t>(0x805A1000u);
 
     // sceSysmoduleLoadModule: all 26 observed module IDs plus the two earlier
     // baseline IDs succeed, unknown IDs still fail with NOT_FOUND, and known
@@ -750,6 +752,22 @@ void TestInitClusterHandlers() {
     context.SetReg(HLE::CpuRegister::Rdi, 0x1234);
     Require(invoke("g8cM39EUZ6o") == errorValue(notFound),
         "sceSysmoduleLoadModule did not return NOT_FOUND for an unknown module ID");
+    // sceSysmoduleLoadModuleInternal (39iV5E1HoCk): AnyPS5 libSceSysmodule
+    // Export.cpp returns SCE_SYSMODULE_ERROR_INVALID_VALUE for an empty index,
+    // accepts internal bit-31 IDs and known public IDs, and rejects others.
+    // Index 0x1f is libSceRegMgr, which libSceAgc loads during startup.
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    Require(invoke("39iV5E1HoCk") == errorValue(sysmoduleInvalidValue),
+        "sceSysmoduleLoadModuleInternal accepted an empty module ID");
+    context.SetReg(HLE::CpuRegister::Rdi, 0x8000001f);
+    Require(invoke("39iV5E1HoCk") == 0,
+        "sceSysmoduleLoadModuleInternal rejected libSceRegMgr (0x8000001f)");
+    context.SetReg(HLE::CpuRegister::Rdi, 0x83);
+    Require(invoke("39iV5E1HoCk") == 0,
+        "sceSysmoduleLoadModuleInternal rejected a known public module ID");
+    context.SetReg(HLE::CpuRegister::Rdi, 0x1234);
+    Require(invoke("39iV5E1HoCk") == errorValue(notFound),
+        "sceSysmoduleLoadModuleInternal did not return NOT_FOUND for an unknown module ID");
     HLE::ExportedFunction stub;
     Require(manager.TryGetExport("ts6GlZOKRrE", HLE::Generation::Gen5, stub) &&
             manager.TryGetExport("6bwFkosYRQg", HLE::Generation::Gen5, stub) &&
@@ -1586,6 +1604,47 @@ void TestKernelFileExports() {
     context.SetReg(HLE::CpuRegister::Rdi, fd);
     Require(invoke("NNtFaKJbPt0") == static_cast<uint64_t>(-1) && readErrno() == EBADF,
         "_close did not reject an already-closed descriptor");
+
+    // POSIX aliases: open (wuCroIGjt2g), read (AqBioC2vF3I), stat
+    // (E6ao34wPw+U), fstat (mqQMh1zPPT8), _fstat (A0O5kF5x4LQ) and close
+    // (bY-PO6JhzhQ). They share the reviewed kernel handlers and report -1 with
+    // the guest errno on failure.
+    context.SetReg(HLE::CpuRegister::Rdi, openPath);
+    context.SetReg(HLE::CpuRegister::Rsi, 0);
+    context.SetReg(HLE::CpuRegister::Rdx, 0);
+    const uint64_t posixFd = invoke("wuCroIGjt2g");
+    Require(posixFd > 0, "POSIX open did not return a guest descriptor");
+    context.SetReg(HLE::CpuRegister::Rdi, posixFd);
+    context.SetReg(HLE::CpuRegister::Rsi, readBuffer);
+    context.SetReg(HLE::CpuRegister::Rdx, 5);
+    Require(invoke("AqBioC2vF3I") == 5, "POSIX read did not return the byte count");
+    std::memset(contents, 0, sizeof(contents));
+    Require(memory->TryRead(readBuffer, reinterpret_cast<uint8_t*>(contents), sizeof(contents)) &&
+            std::memcmp(contents, "hello", sizeof(contents)) == 0,
+        "POSIX read returned the wrong file contents");
+    const uint64_t posixStatBuffer = scratch + 0x400;
+    context.SetReg(HLE::CpuRegister::Rdi, openPath);
+    context.SetReg(HLE::CpuRegister::Rsi, posixStatBuffer);
+    Require(invoke("E6ao34wPw+U") == 0, "POSIX stat failed for an existing file");
+    context.SetReg(HLE::CpuRegister::Rdi, posixFd);
+    context.SetReg(HLE::CpuRegister::Rsi, posixStatBuffer);
+    Require(invoke("mqQMh1zPPT8") == 0, "POSIX fstat failed for an open descriptor");
+    context.SetReg(HLE::CpuRegister::Rdi, posixFd);
+    context.SetReg(HLE::CpuRegister::Rsi, posixStatBuffer);
+    Require(invoke("A0O5kF5x4LQ") == 0, "POSIX _fstat failed for an open descriptor");
+    context.SetReg(HLE::CpuRegister::Rdi, posixFd);
+    Require(invoke("bY-PO6JhzhQ") == 0, "POSIX close failed for an open descriptor");
+    context.SetReg(HLE::CpuRegister::Rdi, posixFd);
+    Require(invoke("bY-PO6JhzhQ") == static_cast<uint64_t>(-1) && readErrno() == EBADF,
+        "POSIX close did not reject an already-closed descriptor");
+    const char missingPath[] = "/app0/missing.bin";
+    Require(memory->TryWrite(scratch + 0x140,
+            reinterpret_cast<const uint8_t*>(missingPath), sizeof(missingPath)),
+        "guest missing path was not writable");
+    context.SetReg(HLE::CpuRegister::Rdi, scratch + 0x140);
+    context.SetReg(HLE::CpuRegister::Rsi, posixStatBuffer);
+    Require(invoke("E6ao34wPw+U") == static_cast<uint64_t>(-1) && readErrno() == ENOENT,
+        "POSIX stat did not report ENOENT for a missing file");
 
     files->CloseHandles();
     fs::remove_all(root, ignored);
@@ -2786,6 +2845,504 @@ void TestKernelCompatAdditions() {
         "overlong flexible name did not return ENAMETOOLONG");
 }
 
+void TestKernelRuntimeCompatExports() {
+    auto memory = std::make_shared<Core::Memory::NativeVirtualMemory>();
+    HLE::ModuleManager manager;
+    Libs::Kernel::KernelExports::RegisterExports(manager);
+    Libs::Kernel::RuntimeCompat::Register(manager);
+    HLE::CpuContext context(*memory, HLE::Generation::Gen5);
+    const auto invokeOn = [&](HLE::CpuContext& target, const char* nid) {
+        HLE::ExportedFunction function;
+        Require(manager.TryGetExport(nid, HLE::Generation::Gen5, function),
+            std::string("missing export ") + nid);
+        const auto result = HLE::InvokeHleHandler(function, target);
+        Require(!result.threw, std::string("export threw: ") + nid);
+        return result.guestRax;
+    };
+    const auto invoke = [&](const char* nid) { return invokeOn(context, nid); };
+    constexpr uint64_t scratch = 0x28000000;
+    const auto flags = Core::Loader::ProgramHeaderFlags::Read |
+        Core::Loader::ProgramHeaderFlags::Write;
+    memory->Map(scratch, 0x4000, 0, nullptr, 0, flags);
+    context.fsBase = scratch + 0x3000;
+    const uint64_t semaphoreAddress = scratch + 0x100;
+
+    // POSIX sem_*: init, wait, post, destroy and errno reporting.
+    context.SetReg(HLE::CpuRegister::Rdi, semaphoreAddress);
+    context.SetReg(HLE::CpuRegister::Rsi, 0);
+    context.SetReg(HLE::CpuRegister::Rdx, 1);
+    Require(invoke("pDuPEf3m4fI") == 0, "sem_init failed");
+    context.SetReg(HLE::CpuRegister::Rdi, semaphoreAddress);
+    Require(invoke("YCV5dGGBcCo") == 0, "sem_wait did not take the initial token");
+    Require(invoke("IKP8typ0QUk") == 0, "sem_post failed");
+    Require(invoke("YCV5dGGBcCo") == 0, "sem_wait after sem_post failed");
+    Require(invoke("cDW233RAwWo") == 0, "sem_destroy failed");
+    Require(invoke("cDW233RAwWo") == static_cast<uint64_t>(-1),
+        "sem_destroy on an unknown semaphore did not return -1");
+    int32_t errnoValue = 0;
+    Require(memory->TryRead(context.fsBase + 0x40,
+                reinterpret_cast<uint8_t*>(&errnoValue), sizeof(errnoValue)) &&
+            errnoValue == 22,
+        "sem_destroy failure did not set EINVAL");
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    context.SetReg(HLE::CpuRegister::Rdx, 1);
+    Require(invoke("pDuPEf3m4fI") == static_cast<uint64_t>(-1),
+        "sem_init with a null address did not return -1");
+
+    // Thread helpers and time exports.
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    Require(invoke("GBUY7ywdULE") == 0, "scePthreadRename failed");
+    Require(invoke("T72hz6ffq08") == 0, "scePthreadYield failed");
+    const uint64_t tscFrequency = invoke("1j3S3n-tTW4");
+    Require(tscFrequency > 1000000, "sceKernelGetTscFrequency returned an invalid frequency");
+    Require(invoke("4J2sUJmuHZQ") != 0, "sceKernelGetProcessTime returned zero");
+    context.SetReg(HLE::CpuRegister::Rdi, 4);
+    context.SetReg(HLE::CpuRegister::Rsi, scratch + 0x200);
+    Require(invoke("QBi7HCK03hw") == 0, "sceKernelClockGettime failed");
+
+    // sceKernelError (AnyPS5 libkernel System/src/Error.cpp) and
+    // sceKernelGetMainSocId (base PS5 value 0x840f80).
+    const auto error32 = [](uint32_t code) {
+        return static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(code)));
+    };
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    Require(invoke("D4yla3vx4tY") == 0, "sceKernelError(0) was not zero");
+    context.SetReg(HLE::CpuRegister::Rdi, 1);
+    Require(invoke("D4yla3vx4tY") == error32(0x80020001u),
+        "sceKernelError(EPERM) value was wrong");
+    context.SetReg(HLE::CpuRegister::Rdi, 2);
+    Require(invoke("D4yla3vx4tY") == error32(0x80020002u),
+        "sceKernelError(ENOENT) value was wrong");
+    context.SetReg(HLE::CpuRegister::Rdi, 95);
+    Require(invoke("D4yla3vx4tY") == error32(0x8002005fu),
+        "sceKernelError(95) value was wrong");
+    context.SetReg(HLE::CpuRegister::Rdi, static_cast<uint64_t>(-1));
+    Require(invoke("D4yla3vx4tY") == error32(0x8001ffffu),
+        "sceKernelError(-1) value was wrong");
+    context.SetReg(HLE::CpuRegister::Rdi, 0x80000000ULL);
+    Require(invoke("D4yla3vx4tY") == error32(0x00020000u),
+        "sceKernelError(INT_MIN) value was wrong");
+    context.SetReg(HLE::CpuRegister::Rdi, 0x7FFFFFFFULL);
+    Require(invoke("D4yla3vx4tY") == error32(0x0001ffffu),
+        "sceKernelError(INT_MAX) value was wrong");
+    Require(invoke("0vTn5IDMU9A") == 0x840f80ULL,
+        "sceKernelGetMainSocId did not return the base PS5 SoC ID");
+
+    // Fatal exception and _exit calls stop the guest entry.
+    HLE::CpuContext exitContext(*memory, HLE::Generation::Gen5);
+    exitContext.SetReg(HLE::CpuRegister::Rdi, 0xa0020006u);
+    exitContext.SetReg(HLE::CpuRegister::Rsi, 0);
+    Require(invokeOn(exitContext, "zE-wXIZjLoM") == 0xa0020006ull,
+        "sceKernelDebugRaiseExceptionOnReleaseMode did not preserve the error");
+    Require(exitContext.WasEntryExitRequested() &&
+            exitContext.EntryExitCode() == static_cast<int32_t>(0xa0020006u),
+        "sceKernelDebugRaiseExceptionOnReleaseMode did not stop the entry");
+
+    HLE::CpuContext processExitContext(*memory, HLE::Generation::Gen5);
+    processExitContext.SetReg(HLE::CpuRegister::Rdi, 7);
+    Require(invokeOn(processExitContext, "6Z83sYWFlA8") == 7,
+        "_exit did not preserve its status");
+    Require(processExitContext.WasEntryExitRequested() &&
+            processExitContext.EntryExitCode() == 7,
+        "_exit did not stop the entry with its status");
+}
+
+void TestPthreadKeysAndTimedwait() {
+    auto memory = std::make_shared<Core::Memory::NativeVirtualMemory>();
+    HLE::ModuleManager manager;
+    Libs::Kernel::KernelExports::RegisterExports(manager);
+    Libs::Kernel::RuntimeCompat::Register(manager);
+    HLE::CpuContext context(*memory, HLE::Generation::Gen5);
+    const auto invokeOn = [&](HLE::CpuContext& target, const char* nid) {
+        HLE::ExportedFunction function;
+        Require(manager.TryGetExport(nid, HLE::Generation::Gen5, function),
+            std::string("missing export ") + nid);
+        const auto result = HLE::InvokeHleHandler(function, target);
+        Require(!result.threw, std::string("export threw: ") + nid);
+        return result.guestRax;
+    };
+    const auto invoke = [&](const char* nid) { return invokeOn(context, nid); };
+    constexpr uint64_t scratch = 0x29000000;
+    const auto flags = Core::Loader::ProgramHeaderFlags::Read |
+        Core::Loader::ProgramHeaderFlags::Write;
+    memory->Map(scratch, 0x4000, 0, nullptr, 0, flags);
+    const uint64_t keySlot = scratch + 0x100;
+    const uint64_t attrSlot = scratch + 0x110;
+    const uint64_t paramSlot = scratch + 0x120;
+    const uint64_t mutexSlot = scratch + 0x130;
+    const uint64_t condSlot = scratch + 0x138;
+    const uint64_t timeoutSlot = scratch + 0x140;
+    const uint64_t invalidArgument = static_cast<uint64_t>(static_cast<int64_t>(
+        HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_INVALID_ARGUMENT));
+    const uint64_t timedOut = static_cast<uint64_t>(static_cast<int64_t>(
+        HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_TIMED_OUT));
+
+    // Thread-specific keys: create, get, set, delete, and slot reuse.
+    context.SetReg(HLE::CpuRegister::Rdi, keySlot);
+    context.SetReg(HLE::CpuRegister::Rsi, 0x1234);
+    Require(invoke("geDaqgH9lTg") == 0, "scePthreadKeyCreate failed");
+    uint32_t key = 0;
+    Require(memory->TryRead(keySlot, reinterpret_cast<uint8_t*>(&key), sizeof(key)) && key == 1,
+        "scePthreadKeyCreate did not write key 1");
+    context.SetReg(HLE::CpuRegister::Rdi, key);
+    Require(invoke("eoht7mQOCmo") == 0, "scePthreadGetspecific did not start null");
+    context.SetReg(HLE::CpuRegister::Rdi, key);
+    context.SetReg(HLE::CpuRegister::Rsi, 0xABCDEF);
+    Require(invoke("+BzXYkqYeLE") == 0, "scePthreadSetspecific failed");
+    Require(invoke("eoht7mQOCmo") == 0xABCDEF, "scePthreadGetspecific lost the value");
+    Require(invoke("0-KXaS70xy4") == 0xABCDEF, "pthread_getspecific lost the value");
+    context.SetReg(HLE::CpuRegister::Rdi, key);
+    context.SetReg(HLE::CpuRegister::Rsi, 0x55);
+    Require(invoke("WrOLvHU0yQM") == 0, "pthread_setspecific failed");
+    Require(invoke("eoht7mQOCmo") == 0x55, "pthread_setspecific did not store the value");
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    context.SetReg(HLE::CpuRegister::Rsi, 0x55);
+    Require(invoke("WrOLvHU0yQM") == 22, "pthread_setspecific did not return EINVAL");
+    context.SetReg(HLE::CpuRegister::Rdi, 999);
+    Require(invoke("+BzXYkqYeLE") == invalidArgument,
+        "scePthreadSetspecific accepted an unknown key");
+
+    context.SetReg(HLE::CpuRegister::Rdi, key);
+    Require(invoke("PrdHuuDekhY") == 0, "scePthreadKeyDelete failed");
+    context.SetReg(HLE::CpuRegister::Rdi, key);
+    Require(invoke("eoht7mQOCmo") == 0, "a deleted key still returned a value");
+    context.SetReg(HLE::CpuRegister::Rdi, key);
+    Require(invoke("PrdHuuDekhY") == invalidArgument,
+        "scePthreadKeyDelete accepted an unknown key");
+    context.SetReg(HLE::CpuRegister::Rdi, keySlot);
+    Require(invoke("mqULNdimTn0") == 0, "pthread_key_create failed");
+    uint32_t recreated = 0;
+    Require(memory->TryRead(keySlot, reinterpret_cast<uint8_t*>(&recreated), sizeof(recreated)) &&
+            recreated == 1, "pthread_key_create did not reuse key slot 1");
+    context.SetReg(HLE::CpuRegister::Rdi, recreated);
+    Require(invoke("0-KXaS70xy4") == 0,
+        "a recreated key exposed a value from the deleted key generation");
+
+    // Thread id, priority and attribute exports used by the bundled libc.
+    const uint64_t currentThread = static_cast<uint32_t>(
+        HLE::GuestThreadExecution::CurrentGuestThreadHandle());
+    Require(invoke("EI-5-jlq2dE") == currentThread,
+        "scePthreadGetthreadid did not return the current thread id");
+    Require(invoke("3eqs37G74-s") == currentThread,
+        "pthread_getthreadid_np did not return the current thread id");
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    context.SetReg(HLE::CpuRegister::Rsi, 700);
+    Require(invoke("a2P9wYGeZvc") == 22, "pthread_setprio accepted thread 0");
+    context.SetReg(HLE::CpuRegister::Rdi, 5);
+    Require(invoke("a2P9wYGeZvc") == 0, "pthread_setprio failed");
+
+    context.SetReg(HLE::CpuRegister::Rdi, attrSlot);
+    Require(invoke("wtkt-teR1so") == 0, "pthread_attr_init failed");
+    context.SetReg(HLE::CpuRegister::Rdi, attrSlot);
+    context.SetReg(HLE::CpuRegister::Rsi, paramSlot);
+    Require(invoke("qlk9pSLsUmM") == 0, "pthread_attr_getschedparam failed");
+    int32_t priority = 0;
+    Require(memory->TryRead(paramSlot, reinterpret_cast<uint8_t*>(&priority), sizeof(priority)) &&
+            priority == 700,
+        "pthread_attr_getschedparam did not write the default priority");
+    context.SetReg(HLE::CpuRegister::Rdi, attrSlot);
+    context.SetReg(HLE::CpuRegister::Rsi, paramSlot);
+    Require(invoke("euKRgm0Vn2M") == 0, "pthread_attr_setschedparam failed");
+    context.SetReg(HLE::CpuRegister::Rdi, attrSlot);
+    context.SetReg(HLE::CpuRegister::Rsi, 1);
+    Require(invoke("E+tyo3lp5Lw") == 0, "pthread_attr_setdetachstate failed");
+    context.SetReg(HLE::CpuRegister::Rdi, attrSlot);
+    context.SetReg(HLE::CpuRegister::Rsi, 0x100000);
+    Require(invoke("2Q0z6rnBrTE") == 0, "pthread_attr_setstacksize failed");
+    context.SetReg(HLE::CpuRegister::Rdi, attrSlot);
+    Require(invoke("zHchY8ft5pk") == 0, "pthread_attr_destroy failed");
+
+    // pthread_cond_timedwait: an expired deadline returns ETIMEDOUT (60) after
+    // reacquiring the mutex, and a future deadline waits before timing out.
+    context.SetReg(HLE::CpuRegister::Rdi, mutexSlot);
+    context.SetReg(HLE::CpuRegister::Rsi, 0);
+    Require(invoke("ttHNfU+qDBU") == 0, "timedwait mutex init failed");
+    context.SetReg(HLE::CpuRegister::Rdi, condSlot);
+    Require(invoke("0TyVk4MSLt0") == 0, "timedwait cond init failed");
+    const auto writeTimeout = [&](int64_t millisFromNow) {
+        const auto deadline = std::chrono::system_clock::now() +
+            std::chrono::milliseconds(millisFromNow);
+        const auto whole = std::chrono::duration_cast<std::chrono::seconds>(
+            deadline.time_since_epoch());
+        const int64_t timespec[2] = {
+            static_cast<int64_t>(whole.count()),
+            static_cast<int64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                deadline.time_since_epoch() - whole).count())};
+        Require(memory->TryWrite(timeoutSlot, reinterpret_cast<const uint8_t*>(timespec),
+                    sizeof(timespec)), "could not write the timedwait deadline");
+    };
+    context.SetReg(HLE::CpuRegister::Rdi, mutexSlot);
+    Require(invoke("7H0iTOciTLo") == 0, "timedwait mutex lock failed");
+    writeTimeout(-20);
+    context.SetReg(HLE::CpuRegister::Rdi, condSlot);
+    context.SetReg(HLE::CpuRegister::Rsi, mutexSlot);
+    context.SetReg(HLE::CpuRegister::Rdx, timeoutSlot);
+    auto start = std::chrono::steady_clock::now();
+    Require(invoke("27bAgiJmOh0") == 60,
+        "pthread_cond_timedwait did not return ETIMEDOUT 60 for an expired deadline");
+    Require(std::chrono::steady_clock::now() - start < std::chrono::seconds(1),
+        "pthread_cond_timedwait blocked for an expired deadline");
+    context.SetReg(HLE::CpuRegister::Rdi, mutexSlot);
+    Require(invoke("2Z+PpY6CaJg") == 0,
+        "pthread_cond_timedwait did not reacquire the mutex");
+
+    context.SetReg(HLE::CpuRegister::Rdi, mutexSlot);
+    Require(invoke("7H0iTOciTLo") == 0, "timedwait mutex relock failed");
+    writeTimeout(25);
+    context.SetReg(HLE::CpuRegister::Rdi, condSlot);
+    context.SetReg(HLE::CpuRegister::Rsi, mutexSlot);
+    context.SetReg(HLE::CpuRegister::Rdx, timeoutSlot);
+    start = std::chrono::steady_clock::now();
+    Require(invoke("27bAgiJmOh0") == 60,
+        "pthread_cond_timedwait did not time out on a future deadline");
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    Require(elapsed >= std::chrono::milliseconds(5) && elapsed < std::chrono::seconds(2),
+        "pthread_cond_timedwait did not wait for the requested duration");
+    context.SetReg(HLE::CpuRegister::Rdi, mutexSlot);
+    Require(invoke("2Z+PpY6CaJg") == 0, "timedwait mutex unlock failed");
+
+    // scePthreadCondTimedwait takes relative microseconds and returns SCE codes.
+    context.SetReg(HLE::CpuRegister::Rdi, mutexSlot);
+    Require(invoke("7H0iTOciTLo") == 0, "sce timedwait mutex lock failed");
+    context.SetReg(HLE::CpuRegister::Rdi, condSlot);
+    context.SetReg(HLE::CpuRegister::Rsi, mutexSlot);
+    context.SetReg(HLE::CpuRegister::Rdx, 15000);
+    Require(invoke("BmMjYxmew1w") == timedOut,
+        "scePthreadCondTimedwait did not return ORBIS_GEN2_ERROR_TIMED_OUT");
+    context.SetReg(HLE::CpuRegister::Rdi, mutexSlot);
+    Require(invoke("2Z+PpY6CaJg") == 0, "sce timedwait mutex unlock failed");
+
+    // A signal from another thread wakes a timed wait before its deadline.
+    const uint64_t wakeMutexSlot = scratch + 0x150;
+    const uint64_t wakeCondSlot = scratch + 0x158;
+    context.SetReg(HLE::CpuRegister::Rdi, wakeMutexSlot);
+    context.SetReg(HLE::CpuRegister::Rsi, 0);
+    Require(invoke("ttHNfU+qDBU") == 0, "wake mutex init failed");
+    context.SetReg(HLE::CpuRegister::Rdi, wakeCondSlot);
+    Require(invoke("0TyVk4MSLt0") == 0, "wake cond init failed");
+    writeTimeout(3000);
+    std::atomic_bool waiterLocked{false};
+    uint64_t waiterWaitResult = 0xFFFFFFFFFFFFFFFFULL;
+    uint64_t waiterUnlockResult = 0xFFFFFFFFFFFFFFFFULL;
+    std::thread waiter([&] {
+        HLE::CpuContext waiterContext(*memory, HLE::Generation::Gen5);
+        waiterContext.SetReg(HLE::CpuRegister::Rdi, wakeMutexSlot);
+        Require(invokeOn(waiterContext, "7H0iTOciTLo") == 0,
+            "timedwait waiter could not lock its mutex");
+        waiterLocked.store(true, std::memory_order_release);
+        waiterContext.SetReg(HLE::CpuRegister::Rdi, wakeCondSlot);
+        waiterContext.SetReg(HLE::CpuRegister::Rsi, wakeMutexSlot);
+        waiterContext.SetReg(HLE::CpuRegister::Rdx, timeoutSlot);
+        waiterWaitResult = invokeOn(waiterContext, "27bAgiJmOh0");
+        waiterContext.SetReg(HLE::CpuRegister::Rdi, wakeMutexSlot);
+        waiterUnlockResult = invokeOn(waiterContext, "2Z+PpY6CaJg");
+    });
+    const auto lockDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!waiterLocked.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < lockDeadline) std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    context.SetReg(HLE::CpuRegister::Rdi, wakeCondSlot);
+    Require(invoke("2MOy+rUfuhQ") == 0, "pthread_cond_signal failed");
+    waiter.join();
+    Require(waiterWaitResult == 0, "pthread_cond_timedwait was not woken by the signal");
+    Require(waiterUnlockResult == 0,
+        "pthread_cond_timedwait did not reacquire the mutex after the signal");
+}
+
+void TestLogRepeatSuppression() {
+    auto& log = Layra::Logging::Log::Instance();
+    log.Clear();
+    LOG_INFO("TEST", "log start");
+    log.Clear();
+    for (int i = 0; i < 8; ++i) {
+        LOG_INFO("TEST", "duplicate message");
+    }
+    LOG_INFO("TEST", "next message");
+    const auto entries = log.Snapshot();
+    Require(entries.size() == 3,
+        "log repeat suppression wrote an unexpected number of entries");
+    Require(entries[0].message == "duplicate message",
+        "first log entry was not the original message");
+    Require(entries[1].category == "LOG" &&
+            entries[1].message.find("7 more time") != std::string::npos,
+        "log repeat summary did not report seven repeats");
+    Require(entries[2].message == "next message",
+        "log repeat summary was not followed by the next message");
+    log.Clear();
+}
+
+void TestKernelBatchMap() {
+    auto memory = std::make_shared<Core::Memory::NativeVirtualMemory>();
+    HLE::ModuleManager manager;
+    Libs::Kernel::RuntimeCompat::Register(manager);
+    HLE::CpuContext context(*memory, HLE::Generation::Gen5);
+    const auto invoke = [&](const char* nid) {
+        HLE::ExportedFunction function;
+        Require(manager.TryGetExport(nid, HLE::Generation::Gen5, function),
+            std::string("missing export ") + nid);
+        const auto result = HLE::InvokeHleHandler(function, context);
+        Require(!result.threw, std::string("export threw: ") + nid);
+        return result.guestRax;
+    };
+    const auto flags = Core::Loader::ProgramHeaderFlags::Read |
+        Core::Loader::ProgramHeaderFlags::Write;
+    constexpr uint64_t scratch = 0x27000000;
+    memory->Map(scratch, 0x4000, 0, nullptr, 0, flags);
+    constexpr uint64_t directTarget = 0x1000000000ull;
+    constexpr uint64_t flexibleTarget = 0x1000100000ull;
+    constexpr uint64_t directTarget2 = 0x1000200000ull;
+    const uint64_t physicalSlot = scratch + 0x100;
+    const uint64_t processedSlot = scratch + 0x180;
+    const uint64_t entries = scratch + 0x200;
+    const uint64_t info = scratch + 0x300;
+    const uint64_t zero = 0;
+    Require(memory->TryWrite(physicalSlot, reinterpret_cast<const uint8_t*>(&zero), 8) &&
+            memory->TryWrite(processedSlot, reinterpret_cast<const uint8_t*>(&zero), 8),
+        "batch-map scratch slots were not writable");
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    context.SetReg(HLE::CpuRegister::Rsi, 16ull * 1024ull * 1024ull);
+    context.SetReg(HLE::CpuRegister::Rdx, 0x20000);
+    context.SetReg(HLE::CpuRegister::Rcx, 0x4000);
+    context.SetReg(HLE::CpuRegister::R8, 12);
+    context.SetReg(HLE::CpuRegister::R9, physicalSlot);
+    Require(invoke("rTXw65xmLIA") == 0, "batch-map direct allocation failed");
+    int64_t physical = -1;
+    Require(memory->TryRead(physicalSlot, reinterpret_cast<uint8_t*>(&physical),
+            sizeof(physical)) && physical >= 0,
+        "batch-map direct allocation returned no pool offset");
+    const auto writeEntry = [&](uint64_t start, uint64_t offset, uint64_t length,
+                                uint8_t protection, uint8_t type, int32_t operation) {
+        uint8_t raw[32]{};
+        std::memcpy(raw + 0, &start, sizeof(start));
+        std::memcpy(raw + 8, &offset, sizeof(offset));
+        std::memcpy(raw + 16, &length, sizeof(length));
+        raw[24] = protection;
+        raw[25] = type;
+        std::memcpy(raw + 28, &operation, sizeof(operation));
+        Require(memory->TryWrite(entries, raw, sizeof(raw)),
+            "batch-map entry was not writable");
+    };
+    const auto readU64 = [&](uint64_t address) {
+        uint64_t value = 0;
+        Require(memory->TryRead(address, reinterpret_cast<uint8_t*>(&value), sizeof(value)),
+            "batch-map 64-bit value was not readable");
+        return value;
+    };
+    const auto readI32 = [&](uint64_t address) {
+        int32_t value = 0;
+        Require(memory->TryRead(address, reinterpret_cast<uint8_t*>(&value), sizeof(value)),
+            "batch-map 32-bit value was not readable");
+        return value;
+    };
+
+    // BatchMap maps direct memory at the guest's fixed address, keeps the
+    // requested start in the entry, and reports the processed entry count.
+    writeEntry(directTarget, static_cast<uint64_t>(physical), 0x10000, 0xf2, 0x0c, 0);
+    context.SetReg(HLE::CpuRegister::Rdi, entries);
+    context.SetReg(HLE::CpuRegister::Rsi, 1);
+    context.SetReg(HLE::CpuRegister::Rdx, processedSlot);
+    context.SetReg(HLE::CpuRegister::Rcx, 0xDEADBEEF);
+    Require(invoke("2SKEx6bSq-4") == 0, "sceKernelBatchMap direct map failed");
+    Require(readU64(entries) == directTarget,
+        "fixed batch map changed the requested start address");
+    Require(readI32(processedSlot) == 1,
+        "sceKernelBatchMap reported the wrong processed count");
+    const uint8_t marker = 0x5A;
+    uint8_t readBack = 0;
+    Require(memory->TryWrite(directTarget, &marker, 1) &&
+            memory->TryRead(directTarget, &readBack, 1) && readBack == marker,
+        "batch-mapped direct memory was not writable");
+    context.SetReg(HLE::CpuRegister::Rdi, directTarget);
+    context.SetReg(HLE::CpuRegister::Rsi, 0);
+    context.SetReg(HLE::CpuRegister::Rdx, info);
+    context.SetReg(HLE::CpuRegister::Rcx, 72);
+    Require(invoke("rVjRvHJ0X6c") == 0, "VirtualQuery rejected the batch map");
+    uint64_t queryStart = 0, queryEnd = 0, queryOffset = 0;
+    int32_t queryProtection = 0, queryType = -1;
+    uint8_t queryState = 0;
+    Require(memory->TryRead(info + 0, reinterpret_cast<uint8_t*>(&queryStart), 8) &&
+            memory->TryRead(info + 8, reinterpret_cast<uint8_t*>(&queryEnd), 8) &&
+            memory->TryRead(info + 16, reinterpret_cast<uint8_t*>(&queryOffset), 8) &&
+            memory->TryRead(info + 24, reinterpret_cast<uint8_t*>(&queryProtection), 4) &&
+            memory->TryRead(info + 28, reinterpret_cast<uint8_t*>(&queryType), 4) &&
+            memory->TryRead(info + 32, &queryState, 1),
+        "batch-map query descriptor was not readable");
+    Require(queryStart == directTarget && queryEnd == directTarget + 0x10000 &&
+            queryOffset == static_cast<uint64_t>(physical) && queryProtection == 3 &&
+            queryType == 0x0c && (queryState & 0x12) == 0x12,
+        "batch map did not publish the expected direct view");
+
+    // Batch unmap operation 1 removes the view.
+    writeEntry(directTarget, 0, 0x10000, 0, 0, 1);
+    context.SetReg(HLE::CpuRegister::Rdi, entries);
+    context.SetReg(HLE::CpuRegister::Rsi, 1);
+    context.SetReg(HLE::CpuRegister::Rdx, processedSlot);
+    context.SetReg(HLE::CpuRegister::Rcx, 0);
+    Require(invoke("2SKEx6bSq-4") == 0, "sceKernelBatchMap unmap failed");
+    Require(readI32(processedSlot) == 1, "batch unmap reported the wrong count");
+    Require(!memory->TryRead(directTarget, &readBack, 1),
+        "batch unmap left the direct mapping readable");
+
+    // Batch flexible map operation 3 allocates from the flexible pool, and
+    // operation 1 releases it again.
+    writeEntry(flexibleTarget, 0, 0x10000, 0x33, 0, 3);
+    context.SetReg(HLE::CpuRegister::Rdi, entries);
+    context.SetReg(HLE::CpuRegister::Rsi, 1);
+    context.SetReg(HLE::CpuRegister::Rdx, processedSlot);
+    context.SetReg(HLE::CpuRegister::Rcx, 0);
+    Require(invoke("2SKEx6bSq-4") == 0, "sceKernelBatchMap flexible map failed");
+    Require(readU64(entries) == flexibleTarget,
+        "fixed batch flexible map changed the requested start address");
+    Require(readI32(processedSlot) == 1,
+        "batch flexible map reported the wrong processed count");
+    Require(memory->TryWrite(flexibleTarget, &marker, 1) &&
+            memory->TryRead(flexibleTarget, &readBack, 1) && readBack == marker,
+        "batch-mapped flexible memory was not writable");
+    writeEntry(flexibleTarget, 0, 0x10000, 0, 0, 1);
+    context.SetReg(HLE::CpuRegister::Rdi, entries);
+    context.SetReg(HLE::CpuRegister::Rsi, 1);
+    context.SetReg(HLE::CpuRegister::Rdx, processedSlot);
+    context.SetReg(HLE::CpuRegister::Rcx, 0);
+    Require(invoke("2SKEx6bSq-4") == 0, "batch flexible unmap failed");
+    Require(!memory->TryRead(flexibleTarget, &readBack, 1),
+        "batch unmap left the flexible mapping readable");
+
+    // BatchMap2 takes its flags from RCX. With fixed + NO_OVERWRITE (0x90)
+    // the first map succeeds and a second map over the live view fails with
+    // ENOMEM without counting the failed entry.
+    writeEntry(directTarget2, static_cast<uint64_t>(physical) + 0x10000,
+        0x10000, 0x33, 0x0c, 0);
+    context.SetReg(HLE::CpuRegister::Rdi, entries);
+    context.SetReg(HLE::CpuRegister::Rsi, 1);
+    context.SetReg(HLE::CpuRegister::Rdx, processedSlot);
+    context.SetReg(HLE::CpuRegister::Rcx, 0x90);
+    Require(invoke("kBJzF8x4SyE") == 0, "sceKernelBatchMap2 fixed map failed");
+    Require(readI32(processedSlot) == 1,
+        "sceKernelBatchMap2 reported the wrong processed count");
+    Require(invoke("kBJzF8x4SyE") == 0x8002000Cull,
+        "sceKernelBatchMap2 NO_OVERWRITE did not reject a live mapping");
+    Require(readI32(processedSlot) == 0,
+        "failed sceKernelBatchMap2 entry was counted as processed");
+
+    // An invalid zero-length entry stops the batch and reports no progress.
+    writeEntry(directTarget2, 0, 0, 0x33, 0x0c, 0);
+    context.SetReg(HLE::CpuRegister::Rdi, entries);
+    context.SetReg(HLE::CpuRegister::Rsi, 1);
+    context.SetReg(HLE::CpuRegister::Rdx, processedSlot);
+    context.SetReg(HLE::CpuRegister::Rcx, 0);
+    Require(invoke("2SKEx6bSq-4") == 0x80020016ull,
+        "zero-length batch entry did not return INVALID_ARGUMENT");
+    Require(readI32(processedSlot) == 0,
+        "invalid batch entry was counted as processed");
+
+    context.SetReg(HLE::CpuRegister::Rdi, directTarget2);
+    context.SetReg(HLE::CpuRegister::Rsi, 0x10000);
+    Require(invoke("cQke9UuBQOk") == 0, "batch-map cleanup unmap failed");
+    context.SetReg(HLE::CpuRegister::Rdi, static_cast<uint64_t>(physical));
+    context.SetReg(HLE::CpuRegister::Rsi, 0x20000);
+    Require(invoke("hwVSPCmp5tM") == 0, "batch-map cleanup release failed");
+}
+
 void TestAbiAndGuestMemory() {
     TestMemory memory;
     const std::array<uint8_t, 1> initial{0};
@@ -3596,6 +4153,12 @@ int main(int argc, char** argv) {
         if (selected == "all" || selected == "data-symbols") TestHleDataSymbols();
         if (selected == "all" || selected == "libc-internal") TestLibcInternalServices();
         if (selected == "all" || selected == "libc-internal") TestKernelCompatAdditions();
+        if (selected == "all" || selected == "exports" || selected == "batch-map")
+            TestKernelBatchMap();
+        if (selected == "all" || selected == "exports") TestKernelRuntimeCompatExports();
+        if (selected == "all" || selected == "exports" || selected == "pthread-keys")
+            TestPthreadKeysAndTimedwait();
+        if (selected == "all" || selected == "logging") TestLogRepeatSuppression();
         if (selected == "all" || selected == "abi") TestAbiAndGuestMemory();
         if (selected == "all" || selected == "exports") TestRegisteredExports();
         if (selected == "all" || selected == "exports") TestInitClusterHandlers();
@@ -3616,8 +4179,9 @@ int main(int argc, char** argv) {
         #endif
         if (selected != "all" && selected != "registry" && selected != "data-symbols" &&
             selected != "libc-internal" && selected != "abi" && selected != "exports"
-            && selected != "time" && selected != "module-info"
+            && selected != "batch-map" && selected != "time" && selected != "module-info"
             && selected != "tls" && selected != "videoout" && selected != "rwlock"
+            && selected != "logging" && selected != "pthread-keys"
             #ifdef _WIN32
             && selected != "e2e"
             && selected != "cancellation"

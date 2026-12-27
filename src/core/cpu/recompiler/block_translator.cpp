@@ -113,6 +113,15 @@ bool IsSupportedForm(const DecodedInstruction& ins, std::string& why) {
         why = "MULX takes two same-width 32/64-bit GPR destinations and a register/memory source";
         return false;
     }
+    case GuestOpcode::Rorx: {
+        if (ins.vex && ins.operandCount == 3 && IsRegister(ins.operands[0]) &&
+            (ins.operands[0].width == 32 || ins.operands[0].width == 64) &&
+            IsReadable(ins.operands[1]) &&
+            ins.operands[1].width == ins.operands[0].width &&
+            IsImmediate(ins.operands[2]) && ins.operands[2].width == 8) return true;
+        why = "RORX takes a VEX-encoded 32/64-bit GPR destination, register/memory source and imm8";
+        return false;
+    }
     case GuestOpcode::Shiftx: {
         if (ins.operandCount == 3 && IsRegister(ins.operands[0]) &&
             (ins.operands[0].width == 32 || ins.operands[0].width == 64) &&
@@ -384,6 +393,18 @@ bool IsSupportedForm(const DecodedInstruction& ins, std::string& why) {
              (IsMemory(ins.operands[1]) && ins.operands[1].width == 128))) return true;
         why = "CVTDQ2PS/CVTTPS2DQ/CVTPS2DQ take an XMM register or 128-bit memory source";
         return false;
+    case GuestOpcode::Cvtps2pd: {
+        if (ins.operandCount == 2) {
+            if (IsXmm(ins.operands[0]) &&
+                (IsXmm(ins.operands[1]) ||
+                 (IsMemory(ins.operands[1]) && ins.operands[1].width == 64))) return true;
+            if (ins.vex && IsYmm(ins.operands[0]) &&
+                (IsXmm(ins.operands[1]) ||
+                 (IsMemory(ins.operands[1]) && ins.operands[1].width == 128))) return true;
+        }
+        why = "CVTPS2PD/VCVTPS2PD take an XMM/YMM destination and a matching XMM or 64/128-bit memory source";
+        return false;
+    }
     case GuestOpcode::VectorCompare:
         if (ins.operandCount == 2 && IsXmm(ins.operands[0]) &&
             (IsXmm(ins.operands[1]) || (IsMemory(ins.operands[1]) &&
@@ -687,9 +708,10 @@ bool IsSupportedForm(const DecodedInstruction& ins, std::string& why) {
             return false;
         case VectorMiscOp::PmovSignExtend:
         case VectorMiscOp::PmovZeroExtend:
-            if (ins.operandCount == 2 && IsXmm(dst) &&
+            if (ins.operandCount == 2 &&
+                (IsXmm(dst) || (ins.vex && IsYmm(dst))) &&
                 (IsXmm(src1) || IsMemory(src1))) return true;
-            why = "PMOVSX/PMOVZX take an XMM destination and XMM/memory source";
+            why = "PMOVSX/PMOVZX take an XMM/YMM destination and XMM/memory source";
             return false;
         case VectorMiscOp::VpermQ:
             if (ins.operandCount == 3 && IsYmm(dst) &&

@@ -134,6 +134,8 @@ private:
     void ActivatePowerAction(int action);
     void ActivateGameOption(int action);
     void OpenExecutableDialog();
+    void OpenFolderDialog();
+    void ConsumePendingFolder();
     void Toast(const std::string& text);
     void ToggleFullscreen();
     void OpenConnectedGamepads();
@@ -172,6 +174,7 @@ private:
     const GameEntry* GameByPath(const std::string& path) const;
     bool IsRuntimeActive() const;
     static void OnOpenFileSelected(void* userdata, const char* const* filelist, int filter);
+    static void OnFolderSelected(void* userdata, const char* const* filelist, int filter);
 
     // --- SDL / ImGui -------------------------------------------------------
     SDL_Window* window_ = nullptr;
