@@ -124,7 +124,28 @@ public:
 
     size_t OpenHandleCount() const;
 
+    /// Runtime file-progress counters used by the diagnostic progress summary.
+    struct IoStatistics {
+        uint64_t opens = 0;
+        uint64_t reads = 0;
+        uint64_t bytesRead = 0;
+        size_t openHandles = 0;
+        std::string lastOpenPath;
+        std::string lastReadPath;
+    };
+    IoStatistics IoSnapshot() const;
+
 private:
+    struct IoCounters {
+        uint64_t opens = 0;
+        uint64_t reads = 0;
+        uint64_t bytesRead = 0;
+        std::string lastOpenPath;
+        std::string lastReadPath;
+    };
+
+    void RecordRead(int32_t handle, int64_t bytes);
+
     struct Mount {
         std::string prefix;
         std::filesystem::path root;
@@ -139,6 +160,8 @@ private:
     mutable std::mutex mutex_;
     std::vector<Mount> mounts_;
     std::unordered_map<int32_t, intptr_t> handles_;
+    std::unordered_map<int32_t, std::string> handlePaths_;
+    IoCounters ioCounters_;
     int32_t nextHandle_ = 100;
 };
 

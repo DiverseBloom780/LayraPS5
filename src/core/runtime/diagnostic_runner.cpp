@@ -7,9 +7,11 @@
 #include "../diagnostics/session_trace.h"
 #include "../diagnostics/execution_recorder.h"
 #include "../diagnostics/xref_scanner.h"
+#include "../cpu/cpu_execution_options.h"
 #include "../cpu/recompiler/instruction_decoder.h"
 #include "../gpu/gpu_service.h"
 #include "../../hle/hle_diagnostics.h"
+#include "../../libs/kernel/guest_filesystem.h"
 #include "../../libs/video_out/video_out_exports.h"
 
 #include <algorithm>
@@ -484,6 +486,7 @@ int RunDiagnosticSession(const DiagnosticOptions& options) {
         {"watch_limit", std::to_string(options.watchLimit)},
         {"xref_limit", std::to_string(options.xrefLimit)},
         {"progress_interval_seconds", std::to_string(options.progressIntervalSeconds)},
+        {"instruction_budget", std::to_string(Cpu::CpuExecutionOptions{}.instructionBudget)},
         {"stop_on_unresolved_required", options.stopOnUnresolvedRequired ? "true" : "false"},
     }});
 
@@ -701,6 +704,14 @@ int RunDiagnosticSession(const DiagnosticOptions& options) {
         }
         environment.frames = Libs::VideoOut::VideoOutService::Instance()
             .GetDiagnostics().flips;
+        if (runtime->GetGuestFileSystem()) {
+            const auto fileIo = runtime->GetGuestFileSystem()->IoSnapshot();
+            environment.fileOpens = fileIo.opens;
+            environment.fileReads = fileIo.reads;
+            environment.fileBytesRead = fileIo.bytesRead;
+            environment.lastOpenPath = fileIo.lastOpenPath;
+            environment.lastReadPath = fileIo.lastReadPath;
+        }
         if (recorder) recorder->EmitProgress(environment, final);
     };
 

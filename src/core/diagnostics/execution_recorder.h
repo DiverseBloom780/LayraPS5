@@ -7,6 +7,7 @@
 #include "guest_address_map.h"
 #include "session_trace.h"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -35,6 +36,11 @@ struct ProgressEnvironment {
     uint64_t gpuSubmissions = 0;
     uint64_t frames = 0;
     std::string gpuFirstError;
+    uint64_t fileOpens = 0;
+    uint64_t fileReads = 0;
+    uint64_t fileBytesRead = 0;
+    std::string lastOpenPath;
+    std::string lastReadPath;
 };
 
 struct ProgressSnapshot {
@@ -57,6 +63,9 @@ struct ProgressSnapshot {
     std::string lastRip;
     std::string lastLocation;
     std::string loopCandidate;
+    std::string hottestLast10mRip;
+    std::string hottestLast10mLocation;
+    uint64_t hottestLast10mCount = 0;
     std::vector<std::pair<uint64_t, uint64_t>> hotBlocks;
     std::vector<std::pair<std::string, uint64_t>> hotHle;
 };
@@ -141,7 +150,12 @@ private:
     uint64_t threadsExited_ = 0;
     uint64_t unresolvedRequiredHits_ = 0;
     std::atomic_bool stopHit_{false};
+    static constexpr uint64_t kRecentWindowBucketSize = 1'000'000;
+    static constexpr size_t kRecentWindowBucketCount = 10;
     std::unordered_map<uint64_t, uint64_t> blockCounts_;
+    std::array<std::unordered_map<uint64_t, uint64_t>, kRecentWindowBucketCount>
+        recentBlockBuckets_;
+    uint64_t recentCurrentBucket_ = ~uint64_t{0};
     std::unordered_map<std::string, uint64_t> hleCounts_;
     std::unordered_set<uint64_t> uniqueBlocks_;
     std::unordered_set<uint64_t> uniqueInstructions_;

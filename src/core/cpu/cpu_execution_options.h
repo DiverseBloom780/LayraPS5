@@ -3,7 +3,9 @@
 
 #pragma once
 
+#include <cerrno>
 #include <cstdint>
+#include <cstdlib>
 #include <atomic>
 #include <memory>
 #include <unordered_set>
@@ -11,6 +13,19 @@
 #include "../diagnostics/execution_observer.h"
 
 namespace Layra::Core::Cpu {
+
+/// Recompiler instruction budget override. Default is unchanged unless
+/// LAYRA_INSTRUCTION_BUDGET is set to a positive integer (base 0).
+inline uint64_t InstructionBudgetFromEnvironment() {
+    constexpr uint64_t kDefaultBudget = 100'000'000;
+    const char* text = std::getenv("LAYRA_INSTRUCTION_BUDGET");
+    if (!text || *text == '\0') return kDefaultBudget;
+    errno = 0;
+    char* end = nullptr;
+    const unsigned long long parsed = std::strtoull(text, &end, 0);
+    if (errno != 0 || end == text || *end != '\0' || parsed == 0) return kDefaultBudget;
+    return static_cast<uint64_t>(parsed);
+}
 
 /// Exit reason for a CPU execution session.
 /// Ported from SharpEmu.Core.Cpu.CpuExitReason.
@@ -39,7 +54,7 @@ struct CpuExecutionOptions {
     // guest BSS; one million instructions is not enough for a single
     // production initializer. The wall-clock timeout remains the runaway
     // guard, so keep a generous architectural budget here.
-    uint64_t instructionBudget = 100'000'000;
+    uint64_t instructionBudget = InstructionBudgetFromEnvironment();
     std::shared_ptr<std::atomic_bool> cancellationToken;
     std::shared_ptr<std::atomic<CpuExitReason>> exitReason;
     std::shared_ptr<std::atomic_bool> unsupportedOperationObserved;

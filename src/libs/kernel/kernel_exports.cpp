@@ -72,11 +72,26 @@ struct HostEventFlag {
     uint64_t bits = 0;
 };
 
+struct HostRwlock {
+    std::mutex gate;
+    std::condition_variable condition;
+    bool hasWriter = false;
+    uint64_t writerThread = 0;
+    std::unordered_map<uint64_t, uint32_t> readers;
+    uint32_t readerCount = 0;
+    uint32_t waitingWriters = 0;
+    int32_t attrType = 1;
+    std::string name;
+};
+
 std::mutex g_syncMutex;
 std::mutex g_mutexLazyInitGate;
 std::mutex g_condLazyInitGate;
+std::mutex g_rwlockLazyInitGate;
 std::unordered_map<uint64_t, std::shared_ptr<HostMutex>> g_mutexes;
 std::unordered_map<uint64_t, std::shared_ptr<HostCond>> g_conditions;
+std::unordered_map<uint64_t, std::shared_ptr<HostRwlock>> g_rwlocks;
+std::unordered_map<uint64_t, int32_t> g_rwlockAttrs;
 std::unordered_map<uint64_t, std::shared_ptr<HostSema>> g_semaphores;
 std::unordered_map<uint64_t, std::shared_ptr<HostEventFlag>> g_eventFlags;
 std::atomic<uint64_t> g_nextSyncHandle{1};
@@ -101,12 +116,21 @@ bool AllocateSyncObject(HLE::CpuContext& ctx, uint64_t& objectAddress) {
     {
         std::lock_guard<std::mutex> lock(g_syncMutex);
         Core::Memory::IVirtualMemory& memory = ctx.Memory();
-        if (g_syncObjectArenaMemory != &memory) {
+        bool resetArena = g_syncObjectArenaMemory != &memory;
+        if (!resetArena && g_syncObjectArenaMappedBytes > 0) {
+            // A freed memory object can be replaced at the same host address;
+            // verify the arena mapping still exists before reusing its offsets.
+            uint64_t probe = 0;
+            if (!ctx.TryReadUInt64(kSyncObjectArenaBase, probe)) resetArena = true;
+        }
+        if (resetArena) {
             g_syncObjectArenaMemory = &memory;
             g_syncObjectArenaNextOffset = 0;
             g_syncObjectArenaMappedBytes = 0;
             g_mutexes.clear();
             g_conditions.clear();
+            g_rwlocks.clear();
+            g_rwlockAttrs.clear();
         }
         offset = (g_syncObjectArenaNextOffset + kSyncObjectAlignment - 1) &
             ~(kSyncObjectAlignment - 1);
@@ -211,25 +235,150 @@ std::shared_ptr<HostEventFlag> FindEventFlag(uint64_t handle) {
     return found == g_eventFlags.end() ? nullptr : found->second;
 }
 
-// The sysmodule IDs observed in PPSA03390 startup, mapped to the libraries
-// from psdevwiki. Unknown IDs stay NOT_FOUND. Exports below come from the
-// pinned KytyPS5 and SharpEmu reference export tables. Kyty and SharpEmu
-// accept any module ID as a successful load; 0x112 is added here after the
-// SSL/Http2/NpWebApi2 init cluster in the observed startup sequence.
+std::shared_ptr<HostRwlock> FindRwlock(uint64_t handle) {
+    std::lock_guard<std::mutex> lock(g_syncMutex);
+    auto found = g_rwlocks.find(handle);
+    return found == g_rwlocks.end() ? nullptr : found->second;
+}
+
+bool ResolveRwlockObject(HLE::CpuContext& ctx, uint64_t storageAddress, bool createIfZero,
+                         uint64_t& objectAddress, std::shared_ptr<HostRwlock>& rwlock,
+                         bool& memoryFault) {
+    memoryFault = false;
+    if (storageAddress == 0) return false;
+    if (!ReadHandle(ctx, storageAddress, objectAddress)) {
+        memoryFault = true;
+        return false;
+    }
+    if (objectAddress != 0) {
+        rwlock = FindRwlock(objectAddress);
+        return rwlock != nullptr;
+    }
+    if (!createIfZero) return false;
+    // A zero-initialized static rwlock (PTHREAD_RWLOCK_INITIALIZER) gets a
+    // host object on first use, matching SharpEmu's createIfZero path.
+    std::lock_guard<std::mutex> gate(g_rwlockLazyInitGate);
+    if (!ReadHandle(ctx, storageAddress, objectAddress)) {
+        memoryFault = true;
+        return false;
+    }
+    if (objectAddress != 0) {
+        rwlock = FindRwlock(objectAddress);
+        return rwlock != nullptr;
+    }
+    uint64_t createdAddress = 0;
+    if (!AllocateSyncObject(ctx, createdAddress)) {
+        memoryFault = true;
+        return false;
+    }
+    auto created = std::make_shared<HostRwlock>();
+    {
+        std::lock_guard<std::mutex> lock(g_syncMutex);
+        g_rwlocks[createdAddress] = created;
+    }
+    if (!ctx.TryWriteUInt64(storageAddress, createdAddress)) {
+        std::lock_guard<std::mutex> lock(g_syncMutex);
+        g_rwlocks.erase(createdAddress);
+        memoryFault = true;
+        return false;
+    }
+    objectAddress = createdAddress;
+    rwlock = created;
+    return true;
+}
+
+int32_t ReadRwlockAttrType(HLE::CpuContext& ctx, uint64_t attrAddress, bool& memoryFault) {
+    memoryFault = false;
+    if (attrAddress == 0) return 1;
+    uint64_t attrHandle = 0;
+    if (!ctx.TryReadUInt64(attrAddress, attrHandle)) {
+        memoryFault = true;
+        return 1;
+    }
+    if (attrHandle == 0) return 1;
+    std::lock_guard<std::mutex> lock(g_syncMutex);
+    auto found = g_rwlockAttrs.find(attrHandle);
+    return found == g_rwlockAttrs.end() ? 1 : found->second;
+}
+
+int InitRwlockStorage(HLE::CpuContext& ctx, uint64_t nameAddress) {
+    const uint64_t storageAddress = ctx[HLE::CpuRegister::Rdi];
+    if (storageAddress == 0) {
+        return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+    }
+    bool attrFault = false;
+    const int32_t attrType = ReadRwlockAttrType(ctx, ctx[HLE::CpuRegister::Rsi], attrFault);
+    if (attrFault) {
+        return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    }
+    std::string name;
+    if (nameAddress != 0 && !ctx.TryReadNullTerminatedUtf8(nameAddress, 128, name)) {
+        name.clear();
+    }
+    uint64_t previousObject = 0;
+    if (ctx.TryReadUInt64(storageAddress, previousObject) && previousObject != 0) {
+        std::lock_guard<std::mutex> lock(g_syncMutex);
+        g_rwlocks.erase(previousObject);
+    }
+    uint64_t objectAddress = 0;
+    if (!AllocateSyncObject(ctx, objectAddress)) {
+        return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    }
+    auto rwlock = std::make_shared<HostRwlock>();
+    rwlock->attrType = attrType;
+    rwlock->name = name;
+    {
+        std::lock_guard<std::mutex> lock(g_syncMutex);
+        g_rwlocks[objectAddress] = rwlock;
+    }
+    if (!ctx.TryWriteUInt64(storageAddress, objectAddress)) {
+        std::lock_guard<std::mutex> lock(g_syncMutex);
+        g_rwlocks.erase(objectAddress);
+        return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    }
+    if (!name.empty()) {
+        HLE::HleDiagnostics::WriteInfo(HLE::HleDiagnostic::Synchronization,
+            "scePthreadRwlockInitNamed name='" + name + "' handle=" +
+            std::to_string(objectAddress));
+    }
+    return ReturnOk(ctx);
+}
+
+// The sysmodule IDs observed in PPSA03390 startup (26 distinct IDs), mapped
+// to public PS5 sysmodule library names. 0xba and 0x112 stay accepted from the
+// earlier baseline. Unknown IDs still return NOT_FOUND. Known export stubs
+// are registered separately by RegisterSysmoduleExportStubs; ID 0x115
+// (libSceNpCppWebApi) is a deferred real-PRX load case.
 bool IsKnownSysmoduleId(uint64_t moduleId) {
     switch (moduleId & 0xFFFF) {
+    case 0x06:  // libSceFiber
+    case 0x19:  // libSceNpUtility
+    case 0x1b:  // libSceVoiceQos
     case 0x83:  // libScePlayGo
+    case 0x88:  // libSceAudiodec
+    case 0x95:  // libSceIme
+    case 0x96:  // libSceImeDialog
     case 0x9d:  // libSceNpAuth
     case 0xa0:  // libSceSaveDataDialog
     case 0xa4:  // libSceMsgDialog
+    case 0xa5:  // libSceAvPlayer
+    case 0xa6:  // libSceContentExport
     case 0xa8:  // libSceNpCommerce
     case 0xab:  // libSceWebBrowserDialog
+    case 0xac:  // libSceErrorDialog
     case 0xb4:  // libSceAppContent
-    case 0xba:  // libSceRandom
+    case 0xba:  // libSceRandom (earlier baseline)
+    case 0xcc:  // libSceGameUpdate
+    case 0xcf:  // libSceVideodec2
+    case 0xe7:  // libSceJson2
     case 0x105: // libSceNpUniversalDataSystem
+    case 0x10b: // libSceAcm
     case 0x10d: // libScePlayerInvitationDialog
-    case 0x112: // observed init-cluster module load after NpWebApi2 init
+    case 0x10f: // libSceShare
+    case 0x110: // libSceNpTrophy2
+    case 0x112: // libSceNpSessionSignaling (earlier init-cluster baseline)
     case 0x113: // libSceNpEntitlementAccess
+    case 0x115: // libSceNpCppWebApi (real PRX loading deferred)
         return true;
     default:
         return false;
@@ -451,6 +600,30 @@ void KernelExports::RegisterExports(HLE::ModuleManager& manager) {
     manager.RegisterExport({"7H0iTOciTLo", "pthread_mutex_lock", "libKernel", Generation::Gen4 | Generation::Gen5, PthreadMutexLock});
     manager.RegisterExport({"K-jXhbt2gn4", "pthread_mutex_trylock", "libKernel", Generation::Gen4 | Generation::Gen5, PthreadMutexTrylock});
     manager.RegisterExport({"2Z+PpY6CaJg", "pthread_mutex_unlock", "libKernel", Generation::Gen4 | Generation::Gen5, PthreadMutexUnlock});
+
+    // Verified rwlock NIDs from KytyPS5 and SharpEmu. Kyty's PthreadRwlockInit
+    // forwards to PthreadRwlockInitNamed, but the reference registry has no
+    // distinct NID for the named entry; scePthreadRwlockInit reads the optional
+    // third-argument name for diagnostics, while pthread_rwlock_init ignores it.
+    manager.RegisterExport({"6ULAa0fq4jA", "scePthreadRwlockInit", "libKernel", Generation::Gen4 | Generation::Gen5, PthreadRwlockInit});
+    manager.RegisterExport({"ytQULN-nhL4", "pthread_rwlock_init", "libKernel", Generation::Gen4 | Generation::Gen5, PosixPthreadRwlockInit});
+    manager.RegisterExport({"BB+kb08Tl9A", "scePthreadRwlockDestroy", "libKernel", Generation::Gen4 | Generation::Gen5, PthreadRwlockDestroy});
+    manager.RegisterExport({"1471ajPzxh0", "pthread_rwlock_destroy", "libKernel", Generation::Gen4 | Generation::Gen5, PthreadRwlockDestroy});
+    manager.RegisterExport({"Ox9i0c7L5w0", "scePthreadRwlockRdlock", "libKernel", Generation::Gen4 | Generation::Gen5, PthreadRwlockRdlock});
+    manager.RegisterExport({"iGjsr1WAtI0", "pthread_rwlock_rdlock", "libKernel", Generation::Gen4 | Generation::Gen5, PthreadRwlockRdlock});
+    manager.RegisterExport({"mqdNorrB+gI", "scePthreadRwlockWrlock", "libKernel", Generation::Gen4 | Generation::Gen5, PthreadRwlockWrlock});
+    manager.RegisterExport({"sIlRvQqsN2Y", "pthread_rwlock_wrlock", "libKernel", Generation::Gen4 | Generation::Gen5, PthreadRwlockWrlock});
+    manager.RegisterExport({"XD3mDeybCnk", "scePthreadRwlockTryrdlock", "libKernel", Generation::Gen4 | Generation::Gen5, PthreadRwlockTryrdlock});
+    manager.RegisterExport({"SFxTMOfuCkE", "pthread_rwlock_tryrdlock", "libKernel", Generation::Gen4 | Generation::Gen5, PthreadRwlockTryrdlock});
+    manager.RegisterExport({"bIHoZCTomsI", "scePthreadRwlockTrywrlock", "libKernel", Generation::Gen4 | Generation::Gen5, PthreadRwlockTrywrlock});
+    manager.RegisterExport({"XhWHn6P5R7U", "pthread_rwlock_trywrlock", "libKernel", Generation::Gen4 | Generation::Gen5, PthreadRwlockTrywrlock});
+    manager.RegisterExport({"+L98PIbGttk", "scePthreadRwlockUnlock", "libKernel", Generation::Gen4 | Generation::Gen5, PthreadRwlockUnlock});
+    manager.RegisterExport({"EgmLo6EWgso", "pthread_rwlock_unlock", "libKernel", Generation::Gen4 | Generation::Gen5, PthreadRwlockUnlock});
+    manager.RegisterExport({"yOfGg-I1ZII", "scePthreadRwlockattrInit", "libKernel", Generation::Gen4 | Generation::Gen5, PthreadRwlockattrInit});
+    manager.RegisterExport({"xFebsA4YsFI", "pthread_rwlockattr_init", "libKernel", Generation::Gen4 | Generation::Gen5, PthreadRwlockattrInit});
+    manager.RegisterExport({"i2ifZ3fS2fo", "scePthreadRwlockattrDestroy", "libKernel", Generation::Gen4 | Generation::Gen5, PthreadRwlockattrDestroy});
+    manager.RegisterExport({"qsdmgXjqSgk", "pthread_rwlockattr_destroy", "libKernel", Generation::Gen4 | Generation::Gen5, PthreadRwlockattrDestroy});
+    manager.RegisterExport({"h-OifiouBd8", "scePthreadRwlockattrSettype", "libKernel", Generation::Gen4 | Generation::Gen5, PthreadRwlockattrSettype});
 
     manager.RegisterExport({"2Tb92quprl0", "scePthreadCondInit", "libKernel", Generation::Gen4 | Generation::Gen5, PthreadCondInit});
     manager.RegisterExport({"0TyVk4MSLt0", "pthread_cond_init", "libKernel", Generation::Gen4 | Generation::Gen5, PthreadCondInit});
@@ -986,6 +1159,261 @@ int KernelExports::PthreadMutexUnlock(HLE::CpuContext& ctx) {
     mutex->recursion.store(0, std::memory_order_relaxed);
     mutex->owner.store(0, std::memory_order_release);
     mutex->host.unlock();
+    return ReturnOk(ctx);
+}
+
+int KernelExports::PthreadRwlockInit(HLE::CpuContext& ctx) {
+    // scePthreadRwlockInit carries an optional third-argument name in Kyty's
+    // PthreadRwlockInit -> PthreadRwlockInitNamed path.
+    return InitRwlockStorage(ctx, ctx[HLE::CpuRegister::Rdx]);
+}
+
+int KernelExports::PosixPthreadRwlockInit(HLE::CpuContext& ctx) {
+    return InitRwlockStorage(ctx, 0);
+}
+
+int KernelExports::PthreadRwlockDestroy(HLE::CpuContext& ctx) {
+    const uint64_t storageAddress = ctx[HLE::CpuRegister::Rdi];
+    if (storageAddress == 0) {
+        return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+    }
+    uint64_t objectAddress = 0;
+    if (!ReadHandle(ctx, storageAddress, objectAddress)) {
+        return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    }
+    std::shared_ptr<HostRwlock> rwlock;
+    {
+        std::lock_guard<std::mutex> syncLock(g_syncMutex);
+        auto found = g_rwlocks.find(objectAddress);
+        if (found == g_rwlocks.end()) {
+            return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_FOUND);
+        }
+        rwlock = found->second;
+        std::lock_guard<std::mutex> stateLock(rwlock->gate);
+        if (rwlock->hasWriter || rwlock->readerCount != 0 || rwlock->waitingWriters != 0) {
+            return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_BUSY);
+        }
+        g_rwlocks.erase(found);
+    }
+    if (!ctx.TryWriteUInt64(storageAddress, 0)) {
+        return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    }
+    if (!rwlock->name.empty()) {
+        HLE::HleDiagnostics::WriteInfo(HLE::HleDiagnostic::Synchronization,
+            "scePthreadRwlockDestroy name='" + rwlock->name + "'");
+    }
+    return ReturnOk(ctx);
+}
+
+int KernelExports::PthreadRwlockRdlock(HLE::CpuContext& ctx) {
+    const uint64_t storageAddress = ctx[HLE::CpuRegister::Rdi];
+    if (storageAddress == 0) {
+        return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+    }
+    uint64_t objectAddress = 0;
+    std::shared_ptr<HostRwlock> rwlock;
+    bool memoryFault = false;
+    if (!ResolveRwlockObject(ctx, storageAddress, true, objectAddress, rwlock, memoryFault)) {
+        return ReturnError(ctx, memoryFault ? HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT
+                                           : HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_FOUND);
+    }
+    const uint64_t current = CurrentGuestThread();
+    std::unique_lock<std::mutex> lock(rwlock->gate);
+    if (rwlock->hasWriter && rwlock->writerThread == current) {
+        return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_DEADLOCK);
+    }
+    const auto canAcquire = [&] {
+        if (rwlock->hasWriter) return false;
+        if (rwlock->waitingWriters == 0) return true;
+        // An existing reader may re-enter while a writer waits.
+        return rwlock->readers.find(current) != rwlock->readers.end();
+    };
+    if (!WaitCancellable(ctx, rwlock->condition, lock, canAcquire)) {
+        return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_CANCELED);
+    }
+    ++rwlock->readerCount;
+    ++rwlock->readers[current];
+    return ReturnOk(ctx);
+}
+
+int KernelExports::PthreadRwlockTryrdlock(HLE::CpuContext& ctx) {
+    const uint64_t storageAddress = ctx[HLE::CpuRegister::Rdi];
+    if (storageAddress == 0) {
+        return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+    }
+    uint64_t objectAddress = 0;
+    std::shared_ptr<HostRwlock> rwlock;
+    bool memoryFault = false;
+    if (!ResolveRwlockObject(ctx, storageAddress, true, objectAddress, rwlock, memoryFault)) {
+        return ReturnError(ctx, memoryFault ? HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT
+                                           : HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_FOUND);
+    }
+    const uint64_t current = CurrentGuestThread();
+    std::lock_guard<std::mutex> lock(rwlock->gate);
+    if (rwlock->hasWriter && rwlock->writerThread == current) {
+        return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_DEADLOCK);
+    }
+    const bool alreadyReader = rwlock->readers.find(current) != rwlock->readers.end();
+    if (rwlock->hasWriter || (rwlock->waitingWriters > 0 && !alreadyReader)) {
+        return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_BUSY);
+    }
+    ++rwlock->readerCount;
+    ++rwlock->readers[current];
+    return ReturnOk(ctx);
+}
+
+int KernelExports::PthreadRwlockWrlock(HLE::CpuContext& ctx) {
+    const uint64_t storageAddress = ctx[HLE::CpuRegister::Rdi];
+    if (storageAddress == 0) {
+        return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+    }
+    uint64_t objectAddress = 0;
+    std::shared_ptr<HostRwlock> rwlock;
+    bool memoryFault = false;
+    if (!ResolveRwlockObject(ctx, storageAddress, true, objectAddress, rwlock, memoryFault)) {
+        return ReturnError(ctx, memoryFault ? HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT
+                                           : HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_FOUND);
+    }
+    const uint64_t current = CurrentGuestThread();
+    std::unique_lock<std::mutex> lock(rwlock->gate);
+    if ((rwlock->hasWriter && rwlock->writerThread == current) ||
+        rwlock->readers.find(current) != rwlock->readers.end()) {
+        return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_DEADLOCK);
+    }
+    const auto canAcquire = [&] { return !rwlock->hasWriter && rwlock->readerCount == 0; };
+    if (!canAcquire()) {
+        ++rwlock->waitingWriters;
+        const bool acquired = WaitCancellable(ctx, rwlock->condition, lock, canAcquire);
+        --rwlock->waitingWriters;
+        if (!acquired) {
+            rwlock->condition.notify_all();
+            return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_CANCELED);
+        }
+    }
+    rwlock->hasWriter = true;
+    rwlock->writerThread = current;
+    return ReturnOk(ctx);
+}
+
+int KernelExports::PthreadRwlockTrywrlock(HLE::CpuContext& ctx) {
+    const uint64_t storageAddress = ctx[HLE::CpuRegister::Rdi];
+    if (storageAddress == 0) {
+        return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+    }
+    uint64_t objectAddress = 0;
+    std::shared_ptr<HostRwlock> rwlock;
+    bool memoryFault = false;
+    if (!ResolveRwlockObject(ctx, storageAddress, true, objectAddress, rwlock, memoryFault)) {
+        return ReturnError(ctx, memoryFault ? HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT
+                                           : HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_FOUND);
+    }
+    const uint64_t current = CurrentGuestThread();
+    std::lock_guard<std::mutex> lock(rwlock->gate);
+    if ((rwlock->hasWriter && rwlock->writerThread == current) ||
+        rwlock->readers.find(current) != rwlock->readers.end()) {
+        return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_DEADLOCK);
+    }
+    if (rwlock->hasWriter || rwlock->readerCount != 0) {
+        return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_BUSY);
+    }
+    rwlock->hasWriter = true;
+    rwlock->writerThread = current;
+    return ReturnOk(ctx);
+}
+
+int KernelExports::PthreadRwlockUnlock(HLE::CpuContext& ctx) {
+    const uint64_t storageAddress = ctx[HLE::CpuRegister::Rdi];
+    if (storageAddress == 0) {
+        return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+    }
+    uint64_t objectAddress = 0;
+    std::shared_ptr<HostRwlock> rwlock;
+    bool memoryFault = false;
+    if (!ResolveRwlockObject(ctx, storageAddress, false, objectAddress, rwlock, memoryFault)) {
+        return ReturnError(ctx, memoryFault ? HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT
+                                           : HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_FOUND);
+    }
+    const uint64_t current = CurrentGuestThread();
+    std::lock_guard<std::mutex> lock(rwlock->gate);
+    if (rwlock->hasWriter && rwlock->writerThread == current) {
+        rwlock->hasWriter = false;
+        rwlock->writerThread = 0;
+        rwlock->condition.notify_all();
+        return ReturnOk(ctx);
+    }
+    auto reader = rwlock->readers.find(current);
+    if (reader == rwlock->readers.end()) {
+        return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_PERMISSION_DENIED);
+    }
+    --rwlock->readerCount;
+    if (--reader->second == 0) rwlock->readers.erase(reader);
+    if (rwlock->readerCount == 0 || rwlock->waitingWriters > 0) {
+        rwlock->condition.notify_all();
+    }
+    return ReturnOk(ctx);
+}
+
+int KernelExports::PthreadRwlockattrInit(HLE::CpuContext& ctx) {
+    const uint64_t attrAddress = ctx[HLE::CpuRegister::Rdi];
+    if (attrAddress == 0) {
+        return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+    }
+    const uint64_t attrHandle = AllocateSyncHandle();
+    {
+        std::lock_guard<std::mutex> lock(g_syncMutex);
+        g_rwlockAttrs[attrHandle] = 1; // Kyty defaults the rwlock attr type to 1.
+    }
+    if (!ctx.TryWriteUInt64(attrAddress, attrHandle)) {
+        std::lock_guard<std::mutex> lock(g_syncMutex);
+        g_rwlockAttrs.erase(attrHandle);
+        return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    }
+    return ReturnOk(ctx);
+}
+
+int KernelExports::PthreadRwlockattrDestroy(HLE::CpuContext& ctx) {
+    const uint64_t attrAddress = ctx[HLE::CpuRegister::Rdi];
+    if (attrAddress == 0) {
+        return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+    }
+    uint64_t attrHandle = 0;
+    if (!ctx.TryReadUInt64(attrAddress, attrHandle)) {
+        return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    }
+    if (attrHandle != 0) {
+        std::lock_guard<std::mutex> lock(g_syncMutex);
+        g_rwlockAttrs.erase(attrHandle);
+    }
+    if (!ctx.TryWriteUInt64(attrAddress, 0)) {
+        return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    }
+    return ReturnOk(ctx);
+}
+
+int KernelExports::PthreadRwlockattrSettype(HLE::CpuContext& ctx) {
+    const uint64_t attrAddress = ctx[HLE::CpuRegister::Rdi];
+    const int32_t type = static_cast<int32_t>(ctx[HLE::CpuRegister::Rsi]);
+    if (attrAddress == 0) {
+        return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+    }
+    if (type < 0 || type > 2) {
+        return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+    }
+    uint64_t attrHandle = 0;
+    if (!ctx.TryReadUInt64(attrAddress, attrHandle)) {
+        return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    }
+    if (attrHandle == 0) {
+        return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_syncMutex);
+        auto found = g_rwlockAttrs.find(attrHandle);
+        if (found == g_rwlockAttrs.end()) {
+            return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+        }
+        found->second = type;
+    }
     return ReturnOk(ctx);
 }
 

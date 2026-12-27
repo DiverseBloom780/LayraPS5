@@ -725,16 +725,28 @@ void TestInitClusterHandlers() {
     const int32_t notFound =
         static_cast<int32_t>(HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_FOUND);
 
-    // sceSysmoduleLoadModule: the 11 observed module IDs succeed, unknown IDs
-    // still fail with NOT_FOUND, and known module exports exist as success stubs.
-    for (uint64_t moduleId : {uint64_t{0x83}, uint64_t{0x9d}, uint64_t{0xa0},
-                              uint64_t{0xa4}, uint64_t{0xa8}, uint64_t{0xab},
-                              uint64_t{0xb4}, uint64_t{0xba}, uint64_t{0x105},
-                              uint64_t{0x10d}, uint64_t{0x112}, uint64_t{0x113}}) {
+    // sceSysmoduleLoadModule: all 26 observed module IDs plus the two earlier
+    // baseline IDs succeed, unknown IDs still fail with NOT_FOUND, and known
+    // module exports exist as success stubs.
+    for (uint64_t moduleId : {uint64_t{0x06}, uint64_t{0x19}, uint64_t{0x1b},
+                              uint64_t{0x83}, uint64_t{0x88}, uint64_t{0x95},
+                              uint64_t{0x96}, uint64_t{0x9d}, uint64_t{0xa0},
+                              uint64_t{0xa4}, uint64_t{0xa5}, uint64_t{0xa6},
+                              uint64_t{0xa8}, uint64_t{0xab}, uint64_t{0xac},
+                              uint64_t{0xb4}, uint64_t{0xba}, uint64_t{0xcc},
+                              uint64_t{0xcf}, uint64_t{0xe7}, uint64_t{0x105},
+                              uint64_t{0x10b}, uint64_t{0x10d}, uint64_t{0x10f},
+                              uint64_t{0x110}, uint64_t{0x112}, uint64_t{0x113},
+                              uint64_t{0x115}}) {
         context.SetReg(HLE::CpuRegister::Rdi, moduleId);
         Require(invoke("g8cM39EUZ6o") == 0,
             "sceSysmoduleLoadModule rejected a known module ID");
     }
+    // Explicit newly added ID: 277 (0x115) libSceNpCppWebApi; acceptance is
+    // tracked here while real PRX loading stays deferred.
+    context.SetReg(HLE::CpuRegister::Rdi, 277);
+    Require(invoke("g8cM39EUZ6o") == 0,
+        "sceSysmoduleLoadModule rejected newly added ID 277");
     context.SetReg(HLE::CpuRegister::Rdi, 0x1234);
     Require(invoke("g8cM39EUZ6o") == errorValue(notFound),
         "sceSysmoduleLoadModule did not return NOT_FOUND for an unknown module ID");
@@ -1003,13 +1015,106 @@ void TestInitClusterHandlers() {
     Require(invoke("ysmw6J-P8Ak") == 0,
         "NpSessionSignalingInitialize(null) failed");
 
-    // SystemServiceParamGetInt: writes default 0 and reports the asked id.
-    const uint64_t systemParamOut = scratch + 0x160;
-    writeI32(systemParamOut, -1);
+    // NP startup chain shapes only: HttpInit -> HttpCreateTemplate, Json2
+    // initializers, PushEventCreateHandle, VoiceQoSInit, ShareInitialize and
+    // NetResolverCreate. Real UDS data, entitlement lists and HTTP request
+    // template connection semantics remain deferred.
     context.SetReg(HLE::CpuRegister::Rdi, 1);
-    context.SetReg(HLE::CpuRegister::Rsi, systemParamOut);
-    Require(invoke("fZo48un7LK4") == 0 && readU32(systemParamOut) == 0,
-        "SystemServiceParamGetInt did not write the default 0");
+    context.SetReg(HLE::CpuRegister::Rsi, static_cast<int32_t>(sslId));
+    context.SetReg(HLE::CpuRegister::Rdx, 0xC0000);
+    const uint64_t httpContextId = invoke("A9cVMUtEp4Y");
+    Require(static_cast<int32_t>(httpContextId) > 0,
+        "HttpInit did not return a positive context id");
+    context.SetReg(HLE::CpuRegister::Rdx, 0);
+    Require(invoke("A9cVMUtEp4Y") == errorValue(static_cast<int32_t>(0x804311FEu)),
+        "HttpInit accepted zero pool size");
+
+    const uint64_t userAgentAddress = scratch + 0x400;
+    const char userAgent[] = "LayraTest/1.0";
+    Require(memory->TryWrite(userAgentAddress,
+            reinterpret_cast<const uint8_t*>(userAgent), sizeof(userAgent)),
+        "could not seed HTTP user agent");
+    context.SetReg(HLE::CpuRegister::Rdi, static_cast<int32_t>(httpContextId));
+    context.SetReg(HLE::CpuRegister::Rsi, userAgentAddress);
+    context.SetReg(HLE::CpuRegister::Rdx, 1);
+    context.SetReg(HLE::CpuRegister::Rcx, 0);
+    const uint64_t httpTemplateId = invoke("0gYjPTR-6cY");
+    Require(static_cast<int32_t>(httpTemplateId) > 0,
+        "HttpCreateTemplate did not return a positive template id");
+    context.SetReg(HLE::CpuRegister::Rdi, 0x7FFFFFFF);
+    Require(invoke("0gYjPTR-6cY") == errorValue(static_cast<int32_t>(0x80431100u)),
+        "HttpCreateTemplate accepted an unknown context id");
+
+    const uint64_t jsonSelf = scratch + 0x420;
+    const uint64_t jsonInitParam = scratch + 0x440;
+    writeU64(jsonInitParam, 0);
+    context.SetReg(HLE::CpuRegister::Rdi, jsonSelf);
+    context.SetReg(HLE::CpuRegister::Rsi, jsonInitParam);
+    Require(invoke("Cxwy7wHq4J0") == 0,
+        "JsonInitializerInitializeV1 failed for non-null self");
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    Require(invoke("Cxwy7wHq4J0") == errorValue(invalidArgument),
+        "JsonInitializerInitializeV1 accepted null self");
+    context.SetReg(HLE::CpuRegister::Rdi, jsonInitParam);
+    context.SetReg(HLE::CpuRegister::Rsi, jsonSelf);
+    Require(invoke("IXW-z8pggfg") == 0,
+        "JsonInitializerInitialize2 failed for non-null arguments");
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    Require(invoke("IXW-z8pggfg") == errorValue(invalidArgument),
+        "JsonInitializerInitialize2 accepted null self");
+
+    context.SetReg(HLE::CpuRegister::Rdi, static_cast<int32_t>(webApi2Id));
+    const uint64_t pushEventHandle = invoke("WV1GwM32NgY");
+    Require(static_cast<int32_t>(pushEventHandle) > 0,
+        "NpWebApi2PushEventCreateHandle did not return a positive handle");
+    context.SetReg(HLE::CpuRegister::Rdi, 0x7FFFFFFF);
+    Require(invoke("WV1GwM32NgY") == errorValue(static_cast<int32_t>(0x80553402u)),
+        "NpWebApi2PushEventCreateHandle accepted an unknown context id");
+
+    context.SetReg(HLE::CpuRegister::Rdi, scratch + 0x460);
+    context.SetReg(HLE::CpuRegister::Rsi, 262144);
+    context.SetReg(HLE::CpuRegister::Rdx, 536870912);
+    Require(invoke("U8IfNl6-Css") == 0,
+        "VoiceQoSInit did not return 0");
+
+    context.SetReg(HLE::CpuRegister::Rdi, 131072);
+    context.SetReg(HLE::CpuRegister::Rsi, 700);
+    context.SetReg(HLE::CpuRegister::Rdx, 0x1FFF);
+    Require(invoke("nBDD66kiFW8") == 0,
+        "ShareInitialize did not return 0");
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    Require(invoke("nBDD66kiFW8") == errorValue(invalidArgument),
+        "ShareInitialize accepted zero heap size");
+
+    const uint64_t resolverNameAddress = scratch + 0x480;
+    const char resolverName[] = "SonyResolver";
+    Require(memory->TryWrite(resolverNameAddress,
+            reinterpret_cast<const uint8_t*>(resolverName), sizeof(resolverName)),
+        "could not seed resolver name");
+    context.SetReg(HLE::CpuRegister::Rdi, resolverNameAddress);
+    context.SetReg(HLE::CpuRegister::Rsi, 3);
+    context.SetReg(HLE::CpuRegister::Rdx, 0);
+    const uint64_t resolverId = invoke("C4UgDHHPvdw");
+    Require(static_cast<int32_t>(resolverId) > 0,
+        "NetResolverCreate did not return a positive resolver id");
+    context.SetReg(HLE::CpuRegister::Rdx, 1);
+    Require(invoke("C4UgDHHPvdw") == errorValue(static_cast<int32_t>(0x80410116u)),
+        "NetResolverCreate accepted nonzero flags");
+
+    // SystemServiceParamGetInt: reference-observed defaults are param 1 -> 1,
+    // param 4 -> 180, param 5 -> 0; unknown params -> 0.
+    const uint64_t systemParamOut = scratch + 0x160;
+    const auto checkSystemParam = [&](int32_t paramId, uint32_t expected) {
+        writeI32(systemParamOut, -1);
+        context.SetReg(HLE::CpuRegister::Rdi, static_cast<uint64_t>(paramId));
+        context.SetReg(HLE::CpuRegister::Rsi, systemParamOut);
+        Require(invoke("fZo48un7LK4") == 0 && readU32(systemParamOut) == expected,
+            "SystemServiceParamGetInt wrote the wrong value for param " + std::to_string(paramId));
+    };
+    checkSystemParam(1, 1);
+    checkSystemParam(4, 180);
+    checkSystemParam(5, 0);
+    checkSystemParam(99, 0);
     context.SetReg(HLE::CpuRegister::Rdi, 1);
     context.SetReg(HLE::CpuRegister::Rsi, 0);
     Require(invoke("fZo48un7LK4") == errorValue(static_cast<int32_t>(0x80A10003u)),
@@ -1052,6 +1157,270 @@ void TestInitClusterHandlers() {
     context.SetReg(HLE::CpuRegister::Rsi, 0x600000000000ULL);
     Require(invoke("8+s5BzZjxSg") == errorValue(memoryFault),
         "PthreadAttrGetaffinity accepted an unwritable mask pointer");
+}
+
+void TestPthreadRwlock() {
+    auto memory = std::make_shared<Core::Memory::NativeVirtualMemory>();
+    HLE::ModuleManager manager;
+    Libs::Kernel::KernelExports::RegisterExports(manager);
+    HLE::CpuContext context(*memory, HLE::Generation::Gen5);
+    constexpr uint64_t scratch = 0x24000000;
+    const auto flags = Core::Loader::ProgramHeaderFlags::Read |
+        Core::Loader::ProgramHeaderFlags::Write;
+    memory->Map(scratch, 0x4000, 0, nullptr, 0, flags);
+    const auto invokeIn = [&](HLE::CpuContext& worker, const char* nid) {
+        HLE::ExportedFunction function;
+        Require(manager.TryGetExport(nid, HLE::Generation::Gen5, function),
+            std::string("missing rwlock export ") + nid);
+        const auto result = HLE::InvokeHleHandler(function, worker);
+        Require(!result.threw, std::string("rwlock export threw: ") + nid);
+        return result.guestRax;
+    };
+    const auto invoke = [&](const char* nid) { return invokeIn(context, nid); };
+    const auto errorValue = [](int32_t code) {
+        return static_cast<uint64_t>(static_cast<int64_t>(code));
+    };
+    const uint64_t invalidArgument = errorValue(
+        static_cast<int32_t>(HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_INVALID_ARGUMENT));
+    const uint64_t memoryFault = errorValue(
+        static_cast<int32_t>(HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT));
+    const uint64_t notFound = errorValue(
+        static_cast<int32_t>(HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_FOUND));
+    const uint64_t busy = errorValue(
+        static_cast<int32_t>(HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_BUSY));
+    const uint64_t deadlock = errorValue(
+        static_cast<int32_t>(HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_DEADLOCK));
+    const uint64_t permissionDenied = errorValue(
+        static_cast<int32_t>(HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_PERMISSION_DENIED));
+    const auto readU64 = [&](uint64_t address) {
+        uint64_t value = 0;
+        Require(memory->TryRead(address, reinterpret_cast<uint8_t*>(&value), sizeof(value)),
+            "rwlock guest u64 read failed");
+        return value;
+    };
+    const uint64_t attrStorage = scratch + 0x100;
+    const uint64_t storage = scratch + 0x108;
+    const uint64_t storage2 = scratch + 0x110;
+    const uint64_t nameAddress = scratch + 0x180;
+    const char name[] = "rw-diagnostics";
+    Require(memory->TryWrite(nameAddress,
+            reinterpret_cast<const uint8_t*>(name), sizeof(name)),
+        "rwlock name was not writable");
+    const uint64_t previousThread = HLE::GuestThreadExecution::CurrentGuestThreadHandle();
+    HLE::GuestThreadExecution::SetCurrentGuestThreadHandle(1);
+
+    // Attribute init/settype/destroy; setpshared/getpshared have no registry NID.
+    context.SetReg(HLE::CpuRegister::Rdi, attrStorage);
+    Require(invoke("yOfGg-I1ZII") == 0 && readU64(attrStorage) != 0,
+        "scePthreadRwlockattrInit did not write an attribute handle");
+    context.SetReg(HLE::CpuRegister::Rdi, attrStorage);
+    context.SetReg(HLE::CpuRegister::Rsi, 1);
+    Require(invoke("h-OifiouBd8") == 0,
+        "scePthreadRwlockattrSettype rejected a valid type");
+    context.SetReg(HLE::CpuRegister::Rsi, 3);
+    Require(invoke("h-OifiouBd8") == invalidArgument,
+        "scePthreadRwlockattrSettype accepted an invalid type");
+    context.SetReg(HLE::CpuRegister::Rdi, attrStorage);
+    Require(invoke("i2ifZ3fS2fo") == 0 && readU64(attrStorage) == 0,
+        "scePthreadRwlockattrDestroy did not clear the attribute handle");
+    context.SetReg(HLE::CpuRegister::Rdi, attrStorage);
+    context.SetReg(HLE::CpuRegister::Rsi, 1);
+    Require(invoke("h-OifiouBd8") == invalidArgument,
+        "scePthreadRwlockattrSettype accepted a destroyed attribute");
+
+    // Named init: scePthreadRwlockInit reads the optional third-argument name
+    // for diagnostics; pthread_rwlock_init uses the same storage contract.
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    context.SetReg(HLE::CpuRegister::Rsi, 0);
+    context.SetReg(HLE::CpuRegister::Rdx, nameAddress);
+    Require(invoke("6ULAa0fq4jA") == invalidArgument,
+        "scePthreadRwlockInit accepted a null storage pointer");
+    context.SetReg(HLE::CpuRegister::Rdi, storage);
+    context.SetReg(HLE::CpuRegister::Rsi, 0);
+    context.SetReg(HLE::CpuRegister::Rdx, nameAddress);
+    Require(invoke("6ULAa0fq4jA") == 0 && readU64(storage) != 0,
+        "scePthreadRwlockInitNamed did not write an rwlock handle");
+
+    // Two readers concurrent: the main thread holds a read lock while a second
+    // thread takes tryrdlock and a blocking rdlock successfully.
+    context.SetReg(HLE::CpuRegister::Rdi, storage);
+    Require(invoke("Ox9i0c7L5w0") == 0, "main reader could not acquire rdlock");
+    std::atomic_bool readerEntered{false};
+    std::atomic_bool releaseReader{false};
+    uint64_t readerTryResult = 1;
+    uint64_t readerBlockingResult = 1;
+    uint64_t readerUnlockResult = 1;
+    std::thread reader([&] {
+        HLE::GuestThreadExecution::SetCurrentGuestThreadHandle(101);
+        HLE::CpuContext worker(*memory, HLE::Generation::Gen5);
+        worker.SetReg(HLE::CpuRegister::Rdi, storage);
+        readerTryResult = invokeIn(worker, "XD3mDeybCnk");
+        if (readerTryResult == 0) {
+            worker.SetReg(HLE::CpuRegister::Rdi, storage);
+            readerUnlockResult = invokeIn(worker, "+L98PIbGttk");
+        }
+        worker.SetReg(HLE::CpuRegister::Rdi, storage);
+        readerBlockingResult = invokeIn(worker, "iGjsr1WAtI0");
+        readerEntered.store(true, std::memory_order_release);
+        while (!releaseReader.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        worker.SetReg(HLE::CpuRegister::Rdi, storage);
+        readerUnlockResult = invokeIn(worker, "+L98PIbGttk");
+        HLE::GuestThreadExecution::SetCurrentGuestThreadHandle(0);
+    });
+    const auto readerDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (!readerEntered.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < readerDeadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    Require(readerEntered.load(std::memory_order_acquire) &&
+            readerTryResult == 0 && readerBlockingResult == 0,
+        "second reader could not hold the rwlock concurrently");
+    context.SetReg(HLE::CpuRegister::Rdi, storage);
+    Require(invoke("+L98PIbGttk") == 0, "main reader unlock failed");
+    releaseReader.store(true, std::memory_order_release);
+    reader.join();
+    Require(readerUnlockResult == 0, "second reader unlock failed");
+
+    // Writer excludes readers: a writer blocks a blocking rdlock; tryrdlock and
+    // trywrlock from another thread return BUSY; self-conflicting calls return
+    // DEADLOCK; non-holder unlock returns PERMISSION_DENIED.
+    context.SetReg(HLE::CpuRegister::Rdi, storage);
+    Require(invoke("mqdNorrB+gI") == 0, "writer could not acquire wrlock");
+    std::atomic_bool blockedReaderStarted{false};
+    std::atomic_bool blockedReaderFinished{false};
+    uint64_t blockedReaderResult = 1;
+    std::thread blockedReader([&] {
+        HLE::GuestThreadExecution::SetCurrentGuestThreadHandle(102);
+        HLE::CpuContext worker(*memory, HLE::Generation::Gen5);
+        blockedReaderStarted.store(true, std::memory_order_release);
+        worker.SetReg(HLE::CpuRegister::Rdi, storage);
+        blockedReaderResult = invokeIn(worker, "Ox9i0c7L5w0");
+        blockedReaderFinished.store(true, std::memory_order_release);
+        if (blockedReaderResult == 0) {
+            worker.SetReg(HLE::CpuRegister::Rdi, storage);
+            invokeIn(worker, "+L98PIbGttk");
+        }
+        HLE::GuestThreadExecution::SetCurrentGuestThreadHandle(0);
+    });
+    const auto blockedReaderDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (!blockedReaderStarted.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < blockedReaderDeadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    Require(blockedReaderStarted.load(std::memory_order_acquire) &&
+            !blockedReaderFinished.load(std::memory_order_acquire),
+        "writer did not block a second reader");
+    HLE::GuestThreadExecution::SetCurrentGuestThreadHandle(2);
+    context.SetReg(HLE::CpuRegister::Rdi, storage);
+    Require(invoke("XD3mDeybCnk") == busy,
+        "tryrdlock did not return BUSY while write-held");
+    context.SetReg(HLE::CpuRegister::Rdi, storage);
+    Require(invoke("bIHoZCTomsI") == busy,
+        "trywrlock did not return BUSY while write-held");
+    context.SetReg(HLE::CpuRegister::Rdi, storage);
+    Require(invoke("+L98PIbGttk") == permissionDenied,
+        "non-holder unlock of write-held rwlock did not return PERMISSION_DENIED");
+    HLE::GuestThreadExecution::SetCurrentGuestThreadHandle(1);
+    context.SetReg(HLE::CpuRegister::Rdi, storage);
+    Require(invoke("mqdNorrB+gI") == deadlock,
+        "recursive wrlock did not return DEADLOCK");
+    context.SetReg(HLE::CpuRegister::Rdi, storage);
+    Require(invoke("Ox9i0c7L5w0") == deadlock,
+        "writer rdlock did not return DEADLOCK");
+    context.SetReg(HLE::CpuRegister::Rdi, storage);
+    Require(invoke("+L98PIbGttk") == 0, "writer unlock failed");
+    blockedReader.join();
+    Require(blockedReaderResult == 0 &&
+            blockedReaderFinished.load(std::memory_order_acquire),
+        "blocked reader did not wake after writer unlock");
+
+    // A writer blocks while a reader holds the lock, then acquires on release.
+    context.SetReg(HLE::CpuRegister::Rdi, storage);
+    Require(invoke("Ox9i0c7L5w0") == 0, "reader could not acquire for writer wait");
+    std::atomic_bool waitingWriterStarted{false};
+    std::atomic_bool waitingWriterFinished{false};
+    uint64_t waitingWriterResult = 1;
+    std::thread waitingWriter([&] {
+        HLE::GuestThreadExecution::SetCurrentGuestThreadHandle(103);
+        HLE::CpuContext worker(*memory, HLE::Generation::Gen5);
+        waitingWriterStarted.store(true, std::memory_order_release);
+        worker.SetReg(HLE::CpuRegister::Rdi, storage);
+        waitingWriterResult = invokeIn(worker, "sIlRvQqsN2Y");
+        waitingWriterFinished.store(true, std::memory_order_release);
+        if (waitingWriterResult == 0) {
+            worker.SetReg(HLE::CpuRegister::Rdi, storage);
+            invokeIn(worker, "EgmLo6EWgso");
+        }
+        HLE::GuestThreadExecution::SetCurrentGuestThreadHandle(0);
+    });
+    const auto writerDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (!waitingWriterStarted.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < writerDeadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    Require(waitingWriterStarted.load(std::memory_order_acquire) &&
+            !waitingWriterFinished.load(std::memory_order_acquire),
+        "writer did not wait for an existing reader");
+    context.SetReg(HLE::CpuRegister::Rdi, storage);
+    Require(invoke("+L98PIbGttk") == 0, "reader unlock before writer wake failed");
+    waitingWriter.join();
+    Require(waitingWriterResult == 0 &&
+            waitingWriterFinished.load(std::memory_order_acquire),
+        "waiting writer did not acquire after reader unlock");
+
+    // Reader non-holder unlock and unlock of an unlocked rwlock.
+    context.SetReg(HLE::CpuRegister::Rdi, storage);
+    Require(invoke("Ox9i0c7L5w0") == 0, "reader lock before non-holder unlock failed");
+    HLE::GuestThreadExecution::SetCurrentGuestThreadHandle(2);
+    context.SetReg(HLE::CpuRegister::Rdi, storage);
+    Require(invoke("+L98PIbGttk") == permissionDenied,
+        "non-holder reader unlock did not return PERMISSION_DENIED");
+    HLE::GuestThreadExecution::SetCurrentGuestThreadHandle(1);
+    context.SetReg(HLE::CpuRegister::Rdi, storage);
+    Require(invoke("+L98PIbGttk") == 0,
+        "reader unlock failed after rejected non-holder unlock");
+    context.SetReg(HLE::CpuRegister::Rdi, storage);
+    Require(invoke("+L98PIbGttk") == permissionDenied,
+        "unlock of an unlocked rwlock did not return PERMISSION_DENIED");
+
+    // Destroy while read-held or write-held returns BUSY; destroy clears the
+    // handle and a second destroy returns NOT_FOUND.
+    context.SetReg(HLE::CpuRegister::Rdi, storage2);
+    context.SetReg(HLE::CpuRegister::Rsi, 0);
+    context.SetReg(HLE::CpuRegister::Rdx, 0);
+    Require(invoke("ytQULN-nhL4") == 0, "pthread_rwlock_init failed");
+    context.SetReg(HLE::CpuRegister::Rdi, storage2);
+    Require(invoke("Ox9i0c7L5w0") == 0, "reader lock for destroy busy test failed");
+    context.SetReg(HLE::CpuRegister::Rdi, storage2);
+    Require(invoke("BB+kb08Tl9A") == busy,
+        "destroy while read-held did not return BUSY");
+    context.SetReg(HLE::CpuRegister::Rdi, storage2);
+    Require(invoke("+L98PIbGttk") == 0, "reader unlock for destroy test failed");
+    context.SetReg(HLE::CpuRegister::Rdi, storage2);
+    Require(invoke("mqdNorrB+gI") == 0, "writer lock for destroy busy test failed");
+    context.SetReg(HLE::CpuRegister::Rdi, storage2);
+    Require(invoke("BB+kb08Tl9A") == busy,
+        "destroy while write-held did not return BUSY");
+    context.SetReg(HLE::CpuRegister::Rdi, storage2);
+    Require(invoke("+L98PIbGttk") == 0, "writer unlock for destroy test failed");
+    context.SetReg(HLE::CpuRegister::Rdi, storage2);
+    Require(invoke("1471ajPzxh0") == 0 && readU64(storage2) == 0,
+        "pthread_rwlock_destroy did not clear the handle");
+    context.SetReg(HLE::CpuRegister::Rdi, storage2);
+    Require(invoke("1471ajPzxh0") == notFound,
+        "destroy of an already destroyed rwlock did not return NOT_FOUND");
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    Require(invoke("BB+kb08Tl9A") == invalidArgument,
+        "destroy of null rwlock storage did not return INVALID_ARGUMENT");
+    context.SetReg(HLE::CpuRegister::Rdi, 0x600000000000ULL);
+    Require(invoke("BB+kb08Tl9A") == memoryFault,
+        "destroy of unwritable rwlock storage did not return MEMORY_FAULT");
+
+    HLE::GuestThreadExecution::SetCurrentGuestThreadHandle(previousThread);
 }
 
 void TestPthreadMutexRecursion() {
@@ -3230,6 +3599,7 @@ int main(int argc, char** argv) {
         if (selected == "all" || selected == "abi") TestAbiAndGuestMemory();
         if (selected == "all" || selected == "exports") TestRegisteredExports();
         if (selected == "all" || selected == "exports") TestInitClusterHandlers();
+        if (selected == "all" || selected == "exports" || selected == "rwlock") TestPthreadRwlock();
         if (selected == "all" || selected == "exports") TestPthreadMutexRecursion();
         if (selected == "all" || selected == "exports") TestKernelFileExports();
         if (selected == "all" || selected == "exports") TestPthreadAttrGet();
@@ -3247,7 +3617,7 @@ int main(int argc, char** argv) {
         if (selected != "all" && selected != "registry" && selected != "data-symbols" &&
             selected != "libc-internal" && selected != "abi" && selected != "exports"
             && selected != "time" && selected != "module-info"
-            && selected != "tls" && selected != "videoout"
+            && selected != "tls" && selected != "videoout" && selected != "rwlock"
             #ifdef _WIN32
             && selected != "e2e"
             && selected != "cancellation"

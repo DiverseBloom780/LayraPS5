@@ -1599,6 +1599,8 @@ constexpr int32_t kNetErrorBadFileDescriptor = static_cast<int32_t>(0x80410109u)
 constexpr int32_t kNetErrorFault = static_cast<int32_t>(0x8041010Eu);
 constexpr int32_t kNetErrorInvalidArgument = static_cast<int32_t>(0x80410116u);
 constexpr int32_t kSslErrorOutOfSize = static_cast<int32_t>(0x8095F008u);
+constexpr int32_t kHttpErrorInvalidId = static_cast<int32_t>(0x80431100u);
+constexpr int32_t kHttpErrorInvalidValue = static_cast<int32_t>(0x804311FEu);
 constexpr int32_t kHttp2ErrorInvalidValue = static_cast<int32_t>(0x817B11FEu);
 constexpr int32_t kNpWebApi2ErrorInvalidArgument = static_cast<int32_t>(0x80553402u);
 constexpr int32_t kUserServiceErrorInvalidArgument = static_cast<int32_t>(0x80960005u);
@@ -1926,11 +1928,279 @@ inline int NpSessionSignalingInitialize(CpuContext& ctx) {
     return 0;
 }
 
+struct HttpContextState {
+    int32_t netMemoryId = 0;
+    int32_t sslContextId = 0;
+    uint64_t poolSize = 0;
+};
+
+struct HttpTemplateState {
+    int32_t contextId = 0;
+    uint64_t userAgentAddress = 0;
+    int32_t httpVersion = 0;
+    bool autoProxyConfig = false;
+};
+
+inline std::mutex& HttpContextMutex() {
+    static std::mutex value;
+    return value;
+}
+
+inline std::map<int32_t, HttpContextState>& HttpContexts() {
+    static std::map<int32_t, HttpContextState> value;
+    return value;
+}
+
+inline std::map<int32_t, HttpTemplateState>& HttpTemplates() {
+    static std::map<int32_t, HttpTemplateState> value;
+    return value;
+}
+
+inline int HttpInit(CpuContext& ctx) {
+    const int32_t netMemoryId = static_cast<int32_t>(ctx[CpuRegister::Rdi]);
+    const int32_t sslContextId = static_cast<int32_t>(ctx[CpuRegister::Rsi]);
+    const uint64_t poolSize = ctx[CpuRegister::Rdx];
+    if (poolSize == 0) return ctx.SetReturn(kHttpErrorInvalidValue);
+    static std::atomic<int32_t> nextContextId{0};
+    int32_t contextId = nextContextId.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (contextId <= 0) contextId = nextContextId.fetch_add(1, std::memory_order_relaxed) + 1;
+    {
+        std::lock_guard<std::mutex> lock(HttpContextMutex());
+        HttpContexts()[contextId] = {netMemoryId, sslContextId, poolSize};
+    }
+    HleDiagnostics::WriteInfo(HleDiagnostic::ImportResolution,
+        "sceHttpInit net_mem_id=" + std::to_string(netMemoryId) +
+        " ssl_ctx_id=" + std::to_string(sslContextId) +
+        " pool_size=" + std::to_string(poolSize) +
+        " -> id=" + std::to_string(contextId));
+    ctx.SetReg(CpuRegister::Rax, static_cast<uint64_t>(static_cast<uint32_t>(contextId)));
+    return 0;
+}
+
+inline int HttpCreateTemplate(CpuContext& ctx) {
+    const int32_t contextId = static_cast<int32_t>(ctx[CpuRegister::Rdi]);
+    {
+        std::lock_guard<std::mutex> lock(HttpContextMutex());
+        if (HttpContexts().find(contextId) == HttpContexts().end()) {
+            return ctx.SetReturn(kHttpErrorInvalidId);
+        }
+    }
+    const uint64_t userAgentAddress = ctx[CpuRegister::Rsi];
+    const int32_t httpVersion = static_cast<int32_t>(ctx[CpuRegister::Rdx]);
+    const bool autoProxyConfig = ctx[CpuRegister::Rcx] != 0;
+    static std::atomic<int32_t> nextTemplateId{0x0FFF};
+    int32_t templateId = nextTemplateId.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (templateId <= 0) templateId = nextTemplateId.fetch_add(1, std::memory_order_relaxed) + 1;
+    {
+        std::lock_guard<std::mutex> lock(HttpContextMutex());
+        HttpTemplates()[templateId] = {contextId, userAgentAddress, httpVersion, autoProxyConfig};
+    }
+    HleDiagnostics::WriteInfo(HleDiagnostic::ImportResolution,
+        "sceHttpCreateTemplate http_ctx_id=" + std::to_string(contextId) +
+        " http_ver=" + std::to_string(httpVersion) +
+        " auto_proxy=" + std::string(autoProxyConfig ? "1" : "0") +
+        " -> id=" + std::to_string(templateId));
+    ctx.SetReg(CpuRegister::Rax, static_cast<uint64_t>(static_cast<uint32_t>(templateId)));
+    return 0;
+}
+
+inline std::mutex& JsonInitializerMutex() {
+    static std::mutex value;
+    return value;
+}
+
+inline std::map<uint64_t, uint64_t>& JsonInitializerStates() {
+    static std::map<uint64_t, uint64_t> value;
+    return value;
+}
+
+inline int JsonInitializerInitializeV1(CpuContext& ctx) {
+    const uint64_t self = ctx[CpuRegister::Rdi];
+    const uint64_t initParameter = ctx[CpuRegister::Rsi];
+    if (self == 0) return ctx.SetReturn(OrbisGen2Result::ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+    {
+        std::lock_guard<std::mutex> lock(JsonInitializerMutex());
+        JsonInitializerStates()[self] = initParameter;
+    }
+    HleDiagnostics::WriteInfo(HleDiagnostic::ImportResolution,
+        "sceJsonJsonInitializerInitializeV1 self=" + std::to_string(self) +
+        " init_param=" + std::to_string(initParameter) + " -> 0");
+    ctx.SetReg(CpuRegister::Rax, 0);
+    return 0;
+}
+
+inline int JsonInitializerInitialize2(CpuContext& ctx) {
+    const uint64_t self = ctx[CpuRegister::Rdi];
+    const uint64_t initParameter = ctx[CpuRegister::Rsi];
+    if (self == 0 || initParameter == 0)
+        return ctx.SetReturn(OrbisGen2Result::ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+    {
+        std::lock_guard<std::mutex> lock(JsonInitializerMutex());
+        JsonInitializerStates()[self] = initParameter;
+    }
+    HleDiagnostics::WriteInfo(HleDiagnostic::ImportResolution,
+        "sceJsonJsonInitializerInitialize2 self=" + std::to_string(self) +
+        " init_param=" + std::to_string(initParameter) + " -> 0");
+    ctx.SetReg(CpuRegister::Rax, 0);
+    return 0;
+}
+
+inline std::mutex& NpWebApi2PushHandleMutex() {
+    static std::mutex value;
+    return value;
+}
+
+inline std::map<int32_t, int32_t>& NpWebApi2PushHandles() {
+    static std::map<int32_t, int32_t> value;
+    return value;
+}
+
+inline int NpWebApi2PushEventCreateHandle(CpuContext& ctx) {
+    const int32_t libContextId = static_cast<int32_t>(ctx[CpuRegister::Rdi]);
+    {
+        std::lock_guard<std::mutex> lock(NpWebApi2ContextMutex());
+        if (libContextId <= 0 || NpWebApi2Contexts().find(libContextId) == NpWebApi2Contexts().end()) {
+            return ctx.SetReturn(kNpWebApi2ErrorInvalidArgument);
+        }
+    }
+    static std::atomic<int32_t> nextPushHandle{0};
+    int32_t handle = nextPushHandle.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (handle <= 0) handle = nextPushHandle.fetch_add(1, std::memory_order_relaxed) + 1;
+    {
+        std::lock_guard<std::mutex> lock(NpWebApi2PushHandleMutex());
+        NpWebApi2PushHandles()[handle] = libContextId;
+    }
+    HleDiagnostics::WriteInfo(HleDiagnostic::ImportResolution,
+        "sceNpWebApi2PushEventCreateHandle lib_ctx_id=" + std::to_string(libContextId) +
+        " -> handle=" + std::to_string(handle));
+    ctx.SetReg(CpuRegister::Rax, static_cast<uint64_t>(static_cast<uint32_t>(handle)));
+    return 0;
+}
+
+struct VoiceQoSState {
+    bool initialized = false;
+    uint64_t memBlock = 0;
+    uint32_t memSize = 0;
+    int32_t appType = 0;
+};
+
+inline std::mutex& VoiceQoSStateMutex() {
+    static std::mutex value;
+    return value;
+}
+
+inline VoiceQoSState& VoiceQoSStateValue() {
+    static VoiceQoSState value;
+    return value;
+}
+
+inline int VoiceQoSInit(CpuContext& ctx) {
+    const uint64_t memBlock = ctx[CpuRegister::Rdi];
+    const uint32_t memSize = static_cast<uint32_t>(ctx[CpuRegister::Rsi]);
+    const int32_t appType = static_cast<int32_t>(ctx[CpuRegister::Rdx]);
+    {
+        std::lock_guard<std::mutex> lock(VoiceQoSStateMutex());
+        VoiceQoSStateValue() = {true, memBlock, memSize, appType};
+    }
+    HleDiagnostics::WriteInfo(HleDiagnostic::ImportResolution,
+        "sceVoiceQoSInit mem_block=" + std::to_string(memBlock) +
+        " mem_size=" + std::to_string(memSize) +
+        " app_type=" + std::to_string(appType) + " -> 0");
+    ctx.SetReg(CpuRegister::Rax, 0);
+    return 0;
+}
+
+struct ShareState {
+    bool initialized = false;
+    uint64_t heapSize = 0;
+    int32_t threadPriority = 0;
+    uint64_t affinityMask = 0;
+};
+
+inline std::mutex& ShareStateMutex() {
+    static std::mutex value;
+    return value;
+}
+
+inline ShareState& ShareStateValue() {
+    static ShareState value;
+    return value;
+}
+
+inline int ShareInitialize(CpuContext& ctx) {
+    const uint64_t heapSize = ctx[CpuRegister::Rdi];
+    const int32_t threadPriority = static_cast<int32_t>(ctx[CpuRegister::Rsi]);
+    const uint64_t affinityMask = ctx[CpuRegister::Rdx];
+    if (heapSize == 0)
+        return ctx.SetReturn(OrbisGen2Result::ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+    {
+        std::lock_guard<std::mutex> lock(ShareStateMutex());
+        ShareStateValue() = {true, heapSize, threadPriority, affinityMask};
+    }
+    HleDiagnostics::WriteInfo(HleDiagnostic::ImportResolution,
+        "sceShareInitialize heap_size=" + std::to_string(heapSize) +
+        " priority=" + std::to_string(threadPriority) +
+        " affinity=0x" + [&] {
+            char text[32]{};
+            std::snprintf(text, sizeof(text), "%llx", static_cast<unsigned long long>(affinityMask));
+            return std::string(text);
+        }() + " -> 0");
+    ctx.SetReg(CpuRegister::Rax, 0);
+    return 0;
+}
+
+struct NetResolverState {
+    std::string name;
+    int32_t poolId = 0;
+    int32_t flags = 0;
+};
+
+inline std::mutex& NetResolverMutex() {
+    static std::mutex value;
+    return value;
+}
+
+inline std::map<int32_t, NetResolverState>& NetResolvers() {
+    static std::map<int32_t, NetResolverState> value;
+    return value;
+}
+
+inline int NetResolverCreate(CpuContext& ctx) {
+    const uint64_t nameAddress = ctx[CpuRegister::Rdi];
+    const int32_t poolId = static_cast<int32_t>(ctx[CpuRegister::Rsi]);
+    const int32_t flags = static_cast<int32_t>(ctx[CpuRegister::Rdx]);
+    if (flags != 0) return ctx.SetReturn(kNetErrorInvalidArgument);
+    std::string name;
+    if (nameAddress != 0 && !ctx.TryReadNullTerminatedUtf8(nameAddress, 256, name)) {
+        name.clear();
+    }
+    static std::atomic<int32_t> nextResolverId{0};
+    int32_t resolverId = nextResolverId.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (resolverId <= 0) resolverId = nextResolverId.fetch_add(1, std::memory_order_relaxed) + 1;
+    {
+        std::lock_guard<std::mutex> lock(NetResolverMutex());
+        NetResolvers()[resolverId] = {name, poolId, flags};
+    }
+    HleDiagnostics::WriteInfo(HleDiagnostic::ImportResolution,
+        "sceNetResolverCreate name='" + name + "' memid=" + std::to_string(poolId) +
+        " flags=" + std::to_string(flags) + " -> id=" + std::to_string(resolverId));
+    ctx.SetReg(CpuRegister::Rax, static_cast<uint64_t>(static_cast<uint32_t>(resolverId)));
+    return 0;
+}
+
 inline int SystemServiceParamGetInt(CpuContext& ctx) {
     const int32_t paramId = static_cast<int32_t>(ctx[CpuRegister::Rdi]);
     const uint64_t valueAddress = ctx[CpuRegister::Rsi];
     if (valueAddress == 0) return ctx.SetReturn(kSystemServiceErrorParameter);
-    const int32_t value = 0;
+    // Reference-observed values from Kyty, not documented public defaults:
+    // param 1 -> 1, param 4 -> 180, param 5 -> 0; unknown params -> 0.
+    int32_t value = 0;
+    switch (paramId) {
+    case 1: value = 1; break;
+    case 4: value = 180; break;
+    case 5: value = 0; break;
+    default: value = 0; break;
+    }
     if (!Detail::Write(ctx, valueAddress, &value, sizeof(value)))
         return ctx.SetReturn(OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
     static std::mutex loggedMutex;
@@ -1943,7 +2213,7 @@ inline int SystemServiceParamGetInt(CpuContext& ctx) {
     if (firstRequest) {
         HleDiagnostics::WriteInfo(HleDiagnostic::ImportResolution,
             "sceSystemServiceParamGetInt param_id=" + std::to_string(paramId) +
-            " -> default 0");
+            " -> " + std::to_string(value) + " (reference-observed)");
     }
     ctx.SetReg(CpuRegister::Rax, 0);
     return 0;
@@ -5029,6 +5299,16 @@ inline void Register(ModuleManager& manager) {
     manager.RegisterExport({"lPDO62PpJIA", "sceNpEntitlementAccessGetSkuFlag", "libSceNpEntitlementAccess", gen, NpEntitlementAccessGetSkuFlag});
     manager.RegisterExport({"eiqMCt9UshI", "sceNpCreateAsyncRequest", "libSceNpManager", gen, NpCreateAsyncRequest});
     manager.RegisterExport({"KfGZg2y73oM", "sceNpCheckNpReachability", "libSceNpManager", gen, NpCheckNpReachability});
+    // NP startup chain shapes only; real UDS data, entitlement lists and HTTP
+    // request/template connection semantics remain deferred.
+    manager.RegisterExport({"A9cVMUtEp4Y", "sceHttpInit", "libSceHttp", gen, HttpInit});
+    manager.RegisterExport({"0gYjPTR-6cY", "sceHttpCreateTemplate", "libSceHttp", gen, HttpCreateTemplate});
+    manager.RegisterExport({"Cxwy7wHq4J0", "sceJsonInitializerInitializeV1", "libSceJson2", gen, JsonInitializerInitializeV1});
+    manager.RegisterExport({"IXW-z8pggfg", "sceJsonInitializerInitialize2", "libSceJson2", Generation::Gen5, JsonInitializerInitialize2});
+    manager.RegisterExport({"WV1GwM32NgY", "sceNpWebApi2PushEventCreateHandle", "libSceNpWebApi2", gen, NpWebApi2PushEventCreateHandle});
+    manager.RegisterExport({"U8IfNl6-Css", "sceVoiceQoSInit", "libSceVoiceQos", gen, VoiceQoSInit});
+    manager.RegisterExport({"nBDD66kiFW8", "sceShareInitialize", "libSceShareUtility", gen, ShareInitialize});
+    manager.RegisterExport({"C4UgDHHPvdw", "sceNetResolverCreate", "libSceNet", gen, NetResolverCreate});
     manager.RegisterExport({"fZo48un7LK4", "sceSystemServiceParamGetInt", "libSceSystemService", gen, SystemServiceParamGetInt});
 }
 

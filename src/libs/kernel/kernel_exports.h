@@ -99,6 +99,17 @@ private:
     static int PthreadMutexLock(HLE::CpuContext& ctx);
     static int PthreadMutexTrylock(HLE::CpuContext& ctx);
     static int PthreadMutexUnlock(HLE::CpuContext& ctx);
+    static int PthreadRwlockInit(HLE::CpuContext& ctx);
+    static int PosixPthreadRwlockInit(HLE::CpuContext& ctx);
+    static int PthreadRwlockDestroy(HLE::CpuContext& ctx);
+    static int PthreadRwlockRdlock(HLE::CpuContext& ctx);
+    static int PthreadRwlockTryrdlock(HLE::CpuContext& ctx);
+    static int PthreadRwlockWrlock(HLE::CpuContext& ctx);
+    static int PthreadRwlockTrywrlock(HLE::CpuContext& ctx);
+    static int PthreadRwlockUnlock(HLE::CpuContext& ctx);
+    static int PthreadRwlockattrInit(HLE::CpuContext& ctx);
+    static int PthreadRwlockattrDestroy(HLE::CpuContext& ctx);
+    static int PthreadRwlockattrSettype(HLE::CpuContext& ctx);
     static int PthreadCondInit(HLE::CpuContext& ctx);
     static int PthreadCondDestroy(HLE::CpuContext& ctx);
     static int PthreadCondWait(HLE::CpuContext& ctx);

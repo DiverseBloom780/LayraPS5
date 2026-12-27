@@ -432,6 +432,7 @@ void GuestFileSystem::CloseAllLocked() {
 #endif
     }
     handles_.clear();
+    handlePaths_.clear();
 }
 
 void GuestFileSystem::Reset() {
@@ -585,6 +586,9 @@ int32_t GuestFileSystem::Open(const std::string& guestPath, uint32_t flags,
         return -1;
     }
     handles_.emplace(handle, opened);
+    handlePaths_[handle] = guestPath;
+    ++ioCounters_.opens;
+    ioCounters_.lastOpenPath = guestPath;
     error = 0;
     return handle;
 }
@@ -600,6 +604,7 @@ int GuestFileSystem::Close(int32_t handle, int& error) {
         }
         descriptor = it->second;
         handles_.erase(it);
+        handlePaths_.erase(handle);
     }
 #ifdef _WIN32
     if (!CloseHandle(reinterpret_cast<HANDLE>(descriptor))) {
@@ -634,12 +639,14 @@ int64_t GuestFileSystem::Read(int32_t handle, void* buffer, size_t count, int& e
         const DWORD code = GetLastError();
         // Reading at end of file is a successful zero-byte read, not an error.
         if (code == ERROR_HANDLE_EOF) {
+            RecordRead(handle, 0);
             error = 0;
             return 0;
         }
         error = LastErrorToErrno(code);
         return -1;
     }
+    RecordRead(handle, static_cast<int64_t>(read));
     error = 0;
     return static_cast<int64_t>(read);
 #else
@@ -648,9 +655,18 @@ int64_t GuestFileSystem::Read(int32_t handle, void* buffer, size_t count, int& e
         error = errno;
         return -1;
     }
+    RecordRead(handle, static_cast<int64_t>(result));
     error = 0;
     return result;
 #endif
+}
+
+void GuestFileSystem::RecordRead(int32_t handle, int64_t bytes) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ++ioCounters_.reads;
+    if (bytes > 0) ioCounters_.bytesRead += static_cast<uint64_t>(bytes);
+    const auto path = handlePaths_.find(handle);
+    if (path != handlePaths_.end()) ioCounters_.lastReadPath = path->second;
 }
 
 int64_t GuestFileSystem::Write(int32_t handle, const void* buffer, size_t count, int& error) {
@@ -905,6 +921,18 @@ bool GuestFileSystem::Access(const std::string& guestPath, int mode, int& error)
 size_t GuestFileSystem::OpenHandleCount() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return handles_.size();
+}
+
+GuestFileSystem::IoStatistics GuestFileSystem::IoSnapshot() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    IoStatistics stats;
+    stats.opens = ioCounters_.opens;
+    stats.reads = ioCounters_.reads;
+    stats.bytesRead = ioCounters_.bytesRead;
+    stats.openHandles = handles_.size();
+    stats.lastOpenPath = ioCounters_.lastOpenPath;
+    stats.lastReadPath = ioCounters_.lastReadPath;
+    return stats;
 }
 
 } // namespace Layra::Libs::Kernel

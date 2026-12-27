@@ -125,6 +125,25 @@ void ExecutionRecorder::OnBlock(uint64_t guestAddress, const uint64_t* instructi
         if (blockCounts_.size() < 65536 || blockCounts_.contains(guestAddress)) {
             ++blockCounts_[guestAddress];
         }
+        const uint64_t bucketNumber = instructions_ / kRecentWindowBucketSize;
+        if (bucketNumber != recentCurrentBucket_) {
+            if (recentCurrentBucket_ == ~uint64_t{0}) {
+                for (auto& bucket : recentBlockBuckets_) bucket.clear();
+            } else {
+                const uint64_t advance = bucketNumber - recentCurrentBucket_;
+                const uint64_t clearCount = (std::min)(advance,
+                    static_cast<uint64_t>(kRecentWindowBucketCount));
+                for (uint64_t step = 1; step <= clearCount; ++step) {
+                    recentBlockBuckets_[(recentCurrentBucket_ + step) %
+                        kRecentWindowBucketCount].clear();
+                }
+            }
+            recentCurrentBucket_ = bucketNumber;
+        }
+        auto& recentBucket = recentBlockBuckets_[bucketNumber % kRecentWindowBucketCount];
+        if (recentBucket.size() < 65536 || recentBucket.contains(guestAddress)) {
+            ++recentBucket[guestAddress];
+        }
         if (instructionAddresses) {
             for (size_t index = 0; index < instructionCount; ++index) {
                 if (uniqueInstructions_.size() >= 1000000) break;
@@ -440,7 +459,23 @@ ProgressSnapshot ExecutionRecorder::Snapshot() const {
     for (const auto& [name, count] : hleCounts_) snapshot.hotHle.push_back({name, count});
     std::sort(snapshot.hotHle.begin(), snapshot.hotHle.end(),
         [](const auto& a, const auto& b) { return a.second > b.second; });
-    if (snapshot.hotHle.size() > 8) snapshot.hotHle.resize(8);
+    if (snapshot.hotHle.size() > 10) snapshot.hotHle.resize(10);
+    if (!progressOnly_ && recentCurrentBucket_ != ~uint64_t{0}) {
+        std::unordered_map<uint64_t, uint64_t> windowCounts;
+        size_t entries = 0;
+        for (const auto& bucket : recentBlockBuckets_) entries += bucket.size();
+        windowCounts.reserve(entries);
+        for (const auto& bucket : recentBlockBuckets_) {
+            for (const auto& [address, count] : bucket) windowCounts[address] += count;
+        }
+        for (const auto& [address, count] : windowCounts) {
+            if (count > snapshot.hottestLast10mCount) {
+                snapshot.hottestLast10mCount = count;
+                snapshot.hottestLast10mRip = Hex(address);
+                snapshot.hottestLast10mLocation = Describe(address);
+            }
+        }
+    }
     if (!snapshot.hotBlocks.empty() && blocks_ >= 100) {
         const auto& top = snapshot.hotBlocks.front();
         if (top.second * 100 >= snapshot.blocks * 80) {
@@ -480,6 +515,14 @@ void ExecutionRecorder::EmitProgress(const ProgressEnvironment& environment, boo
         {"frames", std::to_string(environment.frames)},
         {"gpu_first_error", environment.gpuFirstError},
         {"last_thread", lastThreadState_},
+        {"file_opens", std::to_string(environment.fileOpens)},
+        {"file_reads", std::to_string(environment.fileReads)},
+        {"file_bytes_read", std::to_string(environment.fileBytesRead)},
+        {"last_open_path", environment.lastOpenPath},
+        {"last_read_path", environment.lastReadPath},
+        {"hottest_last10m_rip", snapshot.hottestLast10mRip},
+        {"hottest_last10m_location", snapshot.hottestLast10mLocation},
+        {"hottest_last10m_count", std::to_string(snapshot.hottestLast10mCount)},
     };
     for (size_t index = 0; index < snapshot.hotBlocks.size() && index < 4; ++index) {
         fields.push_back({"hot_block_" + std::to_string(index),
@@ -487,7 +530,7 @@ void ExecutionRecorder::EmitProgress(const ProgressEnvironment& environment, boo
             std::to_string(snapshot.hotBlocks[index].second) + " " +
             Describe(snapshot.hotBlocks[index].first)});
     }
-    for (size_t index = 0; index < snapshot.hotHle.size() && index < 4; ++index) {
+    for (size_t index = 0; index < snapshot.hotHle.size() && index < 10; ++index) {
         fields.push_back({"hot_hle_" + std::to_string(index),
             snapshot.hotHle[index].first + " count=" +
             std::to_string(snapshot.hotHle[index].second)});
