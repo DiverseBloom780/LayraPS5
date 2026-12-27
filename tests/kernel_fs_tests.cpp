@@ -73,8 +73,8 @@ void TestMetadataAndNames() {
     GuestFileSystem& files = GuestFileSystem::Instance();
     int error = 0;
     bool created = false;
-    Require(files.Mkdir("/saves", created, error) || error == EEXIST,
-            "mkdir of existing directory reported an unexpected error");
+    Require(!files.Mkdir("/saves", created, error) && error == EEXIST,
+            "mkdir of existing directory did not report EEXIST");
     GuestStat stat{};
     Require(files.Stat("/saves/slot1.bin", stat, error),
             "stat failed, errno=" + std::to_string(error));
@@ -90,6 +90,55 @@ void TestMetadataAndNames() {
             "unlink failed, errno=" + std::to_string(error));
     Require(!files.Stat("/saves/slot2.bin", stat, error) && error == ENOENT,
             "unlinked file still exists");
+}
+
+void TestDirectoryAndNameMutations() {
+    GuestFileSystem& files = GuestFileSystem::Instance();
+    int error = 0;
+    bool created = false;
+
+    Require(files.Mkdir("/saves/sub", created, error) && created &&
+                std::filesystem::is_directory(files.MountRoot() / "saves" / "sub"),
+            "mkdir did not create a new directory, errno=" + std::to_string(error));
+    Require(!files.Mkdir("/saves/sub", created, error) && error == EEXIST,
+            "mkdir on an existing directory did not report EEXIST");
+    Require(files.Mkdir("/saves/sub/child", created, error) && created,
+            "mkdir below an existing directory failed, errno=" + std::to_string(error));
+
+    Require(!files.Rmdir("/saves/sub", error) && error == ENOTEMPTY,
+            "rmdir on a non-empty directory did not report ENOTEMPTY");
+    Require(files.Rmdir("/saves/sub/child", error),
+            "rmdir on an empty directory failed, errno=" + std::to_string(error));
+    Require(!files.Rmdir("/saves/sub/child", error) && error == ENOENT,
+            "rmdir on a missing directory did not report ENOENT");
+
+    const int32_t unlinkFd = files.Open("/saves/unlink-me.bin",
+        kGuestOReadWrite | kGuestOCreate | kGuestOTruncate, 0644, error);
+    Require(unlinkFd > 0, "could not create the unlink fixture");
+    Require(files.Close(unlinkFd, error) == 0, "could not close the unlink fixture");
+    Require(files.Unlink("/saves/unlink-me.bin", error),
+            "unlink failed, errno=" + std::to_string(error));
+    Require(!std::filesystem::exists(files.MountRoot() / "saves" / "unlink-me.bin"),
+            "unlink did not remove the host file");
+    Require(!files.Unlink("/saves/unlink-me.bin", error) && error == ENOENT,
+            "unlink on a missing file did not report ENOENT");
+
+    const int32_t renameFd = files.Open("/saves/rename-from.bin",
+        kGuestOReadWrite | kGuestOCreate | kGuestOTruncate, 0644, error);
+    Require(renameFd > 0, "could not create the rename fixture");
+    Require(files.Write(renameFd, "rename", 6, error) == 6,
+            "could not write the rename fixture");
+    Require(files.Close(renameFd, error) == 0, "could not close the rename fixture");
+    Require(files.Rename("/saves/rename-from.bin", "/saves/rename-to.bin", error),
+            "rename failed, errno=" + std::to_string(error));
+    GuestStat stat{};
+    Require(!files.Stat("/saves/rename-from.bin", stat, error) && error == ENOENT,
+            "rename left the old name in place");
+    Require(files.Stat("/saves/rename-to.bin", stat, error) && stat.st_size == 6,
+            "rename did not produce the new file");
+    Require(!files.Rename("/saves/rename-missing.bin", "/saves/rename-never.bin", error) &&
+                error == ENOENT,
+            "rename of a missing file did not report ENOENT");
 }
 
 void TestSandbox() {
@@ -259,6 +308,7 @@ int main() {
 
         TestFileRoundTrip();
         TestMetadataAndNames();
+        TestDirectoryAndNameMutations();
         TestSandbox();
         TestDescriptorErrors();
         TestMountReset();

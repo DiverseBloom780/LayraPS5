@@ -118,6 +118,7 @@ public:
     bool Stat(const std::string& guestPath, GuestStat& out, int& error) const;
     bool Fstat(int32_t handle, GuestStat& out, int& error) const;
     bool Mkdir(const std::string& guestPath, bool& created, int& error);
+    bool Rmdir(const std::string& guestPath, int& error);
     bool Unlink(const std::string& guestPath, int& error);
     bool Rename(const std::string& from, const std::string& to, int& error);
     bool Access(const std::string& guestPath, int mode, int& error) const;

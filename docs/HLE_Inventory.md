@@ -53,7 +53,7 @@ Cycle 11 aligns the runtime with SharpEmu's observed startup order. Dependency `
 
 ## Kernel file operations
 
-The seven `sceKernel*` file NIDs and the POSIX `_open`/`_read`/`_write`/`_close`/`lseek` aliases are implemented and registered by `CreateDefault` against the runtime-owned `GuestFileSystem`. NIDs, success/errno convention and layout were taken from the local SharpEmu reference (`KernelRuntimeCompatExports` / `KernelMemoryCompatExports`): success returns 0 with the value in RAX, failure returns -1 and writes a 32-bit errno at `ctx.fsBase + 0x40`. `GuestFileSystem` resolves every guest path inside the most specific configured mount and rejects absolute host paths, drive letters, UNC prefixes, `..`, reparse points and paths canonicalizing outside the root; Windows handles are re-checked with `GetFinalPathNameByHandleW` after opening. Read-only mounts reject mutation before touching the host. `LayraRuntime::SetGuestMounts` installs the mount table, and completion closes every guest descriptor.
+The eleven `sceKernel*` file NIDs and the POSIX `_open`/`_read`/`_write`/`_close`/`lseek` aliases are implemented and registered by `CreateDefault` against the runtime-owned `GuestFileSystem`. NIDs, success/errno convention and layout were taken from the local SharpEmu reference (`KernelRuntimeCompatExports` / `KernelMemoryCompatExports`): success returns 0 with the value in RAX, failure returns -1 and writes a 32-bit errno at `ctx.fsBase + 0x40`. `GuestFileSystem` resolves every guest path inside the most specific configured mount and rejects absolute host paths, drive letters, UNC prefixes, `..`, reparse points and paths canonicalizing outside the root; Windows handles are re-checked with `GetFinalPathNameByHandleW` after opening. Read-only mounts reject mutation before touching the host. `LayraRuntime::SetGuestMounts` installs the mount table, and completion closes every guest descriptor.
 
 | Symbol | NID | Status | Default runtime | Notes |
 | --- | --- | --- | --- | --- |
@@ -65,8 +65,12 @@ The seven `sceKernel*` file NIDs and the POSIX `_open`/`_read`/`_write`/`_close`
 | `sceKernelLseek` | `oib76F-12fk` | Functional | Yes | SET/CUR/END with negative and overflow checks. |
 | `lseek` | `Oy6IpwgtYOk` | Functional | Yes | POSIX alias of `sceKernelLseek`; same handler and errno rules. |
 | `sceKernelWrite` | `4wSze92BhLI` | Functional | Yes | Read-only mounts fail before writing; bounded host write, checked guest source. |
+| `sceKernelMkdir` | `1-LFLmRFxxM` | Functional | Yes | Creates one directory on a writable mount; existing path `EEXIST`, missing parent `ENOENT`, read-only mount `EACCES`; mode is ignored. |
+| `sceKernelRmdir` | `naInUjYt3so` | Functional | Yes | Removes an empty directory; non-empty `ENOTEMPTY`, missing `ENOENT`, read-only mount `EACCES`; mount root is refused. |
+| `sceKernelUnlink` | `AUXVxWeJU-A` | Functional | Yes | Removes one file; missing `ENOENT`, read-only mount `EACCES`. |
+| `sceKernelRename` | `52NcYU9+lEo` | Functional | Yes | Moves one file or directory inside a writable mount; cross-mount `EXDEV`, missing source `ENOENT`, read-only mount `EACCES`. |
 
-`ioctl`, `fcntl`, `mkdir`, `unlink`, `rename` and `access` are not registered because their NIDs/ABI were not part of the reviewed SharpEmu set. `LayraPS5KernelFsTests` covers the sandbox and host I/O; `LayraPS5GuestFsAbiTests` covers NID registration, guest ABI, errno and mounted descriptors directly; `LayraPS5GuestFsRuntimeTests` executes open → read → lseek → fstat → stat → close, a writable-mount open/write/close, and bad-open → errno through the production loader, recompiler and HLE registry.
+`ioctl`, `fcntl` and `access` are not registered. `LayraPS5KernelFsTests` covers the sandbox and host I/O, plus mkdir/rmdir/unlink/rename success and error cases; `LayraPS5GuestFsAbiTests` covers NID registration, guest ABI, errno and mounted descriptors directly, plus the four mutation exports; `LayraPS5GuestFsRuntimeTests` executes open → read → lseek → fstat → stat → close, a writable-mount open/write/close, and bad-open → errno through the production loader, recompiler and HLE registry.
 
 ## Guest exception handlers
 

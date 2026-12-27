@@ -46,6 +46,7 @@ int LastErrorToErrno(DWORD code) {
     case ERROR_ALREADY_EXISTS:
     case ERROR_FILE_EXISTS: return EEXIST;
     case ERROR_DIRECTORY: return ENOTDIR;
+    case ERROR_DIR_NOT_EMPTY: return ENOTEMPTY;
     case ERROR_DISK_FULL:
     case ERROR_HANDLE_DISK_FULL: return ENOSPC;
     case ERROR_TOO_MANY_OPEN_FILES: return EMFILE;
@@ -827,6 +828,33 @@ bool GuestFileSystem::Mkdir(const std::string& guestPath, bool& created, int& er
     }
 #endif
     created = true;
+    error = 0;
+    return true;
+}
+
+bool GuestFileSystem::Rmdir(const std::string& guestPath, int& error) {
+    std::filesystem::path path;
+    Mount mount;
+    if (!Resolve(guestPath, path, mount, error)) return false;
+    if (mount.readOnly) {
+        error = EACCES;
+        return false;
+    }
+    if (path == mount.root) {
+        error = EBUSY;
+        return false;
+    }
+#ifdef _WIN32
+    if (!RemoveDirectoryW(path.wstring().c_str())) {
+        error = LastErrorToErrno(GetLastError());
+        return false;
+    }
+#else
+    if (::rmdir(path.c_str()) != 0) {
+        error = errno;
+        return false;
+    }
+#endif
     error = 0;
     return true;
 }

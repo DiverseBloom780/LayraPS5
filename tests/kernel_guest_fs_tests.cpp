@@ -139,8 +139,13 @@ void TestGuestFileExports() {
     const char* nidWrite = "4wSze92BhLI";
     const char* nidPosixOpen = "6c3rCVE-fTU";
     const char* nidPosixWrite = "FxVZqBAA7ks";
+    const char* nidMkdir = "1-LFLmRFxxM";
+    const char* nidRmdir = "naInUjYt3so";
+    const char* nidUnlink = "AUXVxWeJU-A";
+    const char* nidRename = "52NcYU9+lEo";
     for (const char* nid : {nidOpen, nidClose, nidStat, nidFstat, nidRead, nidLseek,
-            nidLseekPosix, nidWrite, nidPosixOpen, nidPosixWrite}) {
+            nidLseekPosix, nidWrite, nidPosixOpen, nidPosixWrite, nidMkdir, nidRmdir,
+            nidUnlink, nidRename}) {
         HLE::ExportedFunction function;
         Require(manager.TryGetExport(nid, HLE::Generation::Gen5, function),
                 std::string("unregistered file NID ") + nid);
@@ -384,6 +389,167 @@ void TestGuestFileExports() {
     Require(!result.threw && result.guestRax == static_cast<uint64_t>(-1) &&
                 GuestErrno(memory) == EFAULT,
             "_write with an unreadable buffer did not report EFAULT");
+
+    // sceKernelMkdir creates one directory on a writable mount and reports an
+    // existing path, missing parent, read-only mount and bad path.
+    WriteString(memory, kStrings, "/savedata0/newdir");
+    SetArgs(context, kStrings, 0755, 0);
+    result = Invoke(manager, nidMkdir, context);
+    Require(!result.threw && result.guestRax == 0,
+            "sceKernelMkdir did not create a new directory");
+    Require(std::filesystem::is_directory(saves / "newdir"),
+            "sceKernelMkdir did not create the host directory");
+
+    WriteString(memory, kStrings, "/savedata0/newdir");
+    SetArgs(context, kStrings, 0755, 0);
+    result = Invoke(manager, nidMkdir, context);
+    Require(!result.threw && result.guestRax == static_cast<uint64_t>(-1) &&
+                GuestErrno(memory) == EEXIST,
+            "sceKernelMkdir on an existing directory did not report EEXIST");
+
+    WriteString(memory, kStrings, "/savedata0/missing/child");
+    SetArgs(context, kStrings, 0755, 0);
+    result = Invoke(manager, nidMkdir, context);
+    Require(!result.threw && result.guestRax == static_cast<uint64_t>(-1) &&
+                GuestErrno(memory) == ENOENT,
+            "sceKernelMkdir with a missing parent did not report ENOENT");
+
+    WriteString(memory, kStrings, "/app0/blocked");
+    SetArgs(context, kStrings, 0755, 0);
+    result = Invoke(manager, nidMkdir, context);
+    Require(!result.threw && result.guestRax == static_cast<uint64_t>(-1) &&
+                GuestErrno(memory) == EACCES,
+            "sceKernelMkdir on a read-only mount did not report EACCES");
+
+    SetArgs(context, 0, 0755, 0);
+    result = Invoke(manager, nidMkdir, context);
+    Require(!result.threw && result.guestRax == static_cast<uint64_t>(-1) &&
+                GuestErrno(memory) == EFAULT,
+            "sceKernelMkdir with a null path did not report EFAULT");
+
+    // sceKernelRmdir removes an empty directory only.
+    WriteString(memory, kStrings, "/savedata0/newdir");
+    SetArgs(context, kStrings);
+    result = Invoke(manager, nidRmdir, context);
+    Require(!result.threw && result.guestRax == 0,
+            "sceKernelRmdir did not remove an empty directory");
+    Require(!std::filesystem::exists(saves / "newdir"),
+            "sceKernelRmdir did not remove the host directory");
+
+    WriteString(memory, kStrings, "/savedata0/newdir");
+    SetArgs(context, kStrings);
+    result = Invoke(manager, nidRmdir, context);
+    Require(!result.threw && result.guestRax == static_cast<uint64_t>(-1) &&
+                GuestErrno(memory) == ENOENT,
+            "sceKernelRmdir on a missing directory did not report ENOENT");
+
+    WriteString(memory, kStrings, "/savedata0/keep");
+    SetArgs(context, kStrings, 0755, 0);
+    result = Invoke(manager, nidMkdir, context);
+    Require(!result.threw && result.guestRax == 0,
+            "sceKernelMkdir setup for the non-empty rmdir test failed");
+    WriteString(memory, kStrings, "/savedata0/keep/item.bin");
+    SetArgs(context, kStrings, Libs::Kernel::kGuestOReadWrite |
+        Libs::Kernel::kGuestOCreate | Libs::Kernel::kGuestOTruncate, 0644);
+    result = Invoke(manager, nidOpen, context);
+    Require(!result.threw && result.guestRax > 0,
+            "could not create the non-empty rmdir fixture");
+    const uint64_t keepFd = result.guestRax;
+    SetArgs(context, keepFd);
+    result = Invoke(manager, nidClose, context);
+    Require(!result.threw && result.guestRax == 0,
+            "could not close the non-empty rmdir fixture");
+
+    WriteString(memory, kStrings, "/savedata0/keep");
+    SetArgs(context, kStrings);
+    result = Invoke(manager, nidRmdir, context);
+    Require(!result.threw && result.guestRax == static_cast<uint64_t>(-1) &&
+                GuestErrno(memory) == ENOTEMPTY,
+            "sceKernelRmdir on a non-empty directory did not report ENOTEMPTY");
+
+    WriteString(memory, kStrings, "/app0/blocked");
+    SetArgs(context, kStrings);
+    result = Invoke(manager, nidRmdir, context);
+    Require(!result.threw && result.guestRax == static_cast<uint64_t>(-1) &&
+                GuestErrno(memory) == EACCES,
+            "sceKernelRmdir on a read-only mount did not report EACCES");
+
+    // sceKernelUnlink removes an existing file and reports a missing file.
+    WriteString(memory, kStrings, "/savedata0/unlink.bin");
+    SetArgs(context, kStrings, Libs::Kernel::kGuestOReadWrite |
+        Libs::Kernel::kGuestOCreate | Libs::Kernel::kGuestOTruncate, 0644);
+    result = Invoke(manager, nidOpen, context);
+    Require(!result.threw && result.guestRax > 0,
+            "could not create the unlink fixture");
+    const uint64_t unlinkFd = result.guestRax;
+    SetArgs(context, unlinkFd);
+    result = Invoke(manager, nidClose, context);
+    Require(!result.threw && result.guestRax == 0, "could not close the unlink fixture");
+
+    WriteString(memory, kStrings, "/savedata0/unlink.bin");
+    SetArgs(context, kStrings);
+    result = Invoke(manager, nidUnlink, context);
+    Require(!result.threw && result.guestRax == 0,
+            "sceKernelUnlink did not remove an existing file");
+    Require(!std::filesystem::exists(saves / "unlink.bin"),
+            "sceKernelUnlink did not remove the host file");
+
+    WriteString(memory, kStrings, "/savedata0/unlink.bin");
+    SetArgs(context, kStrings);
+    result = Invoke(manager, nidUnlink, context);
+    Require(!result.threw && result.guestRax == static_cast<uint64_t>(-1) &&
+                GuestErrno(memory) == ENOENT,
+            "sceKernelUnlink on a missing file did not report ENOENT");
+
+    // sceKernelRename moves a file inside one writable mount.
+    WriteString(memory, kStrings, "/savedata0/old.bin");
+    SetArgs(context, kStrings, Libs::Kernel::kGuestOReadWrite |
+        Libs::Kernel::kGuestOCreate | Libs::Kernel::kGuestOTruncate, 0644);
+    result = Invoke(manager, nidOpen, context);
+    Require(!result.threw && result.guestRax > 0,
+            "could not create the rename fixture");
+    const uint64_t renameFd = result.guestRax;
+    Require(memory.TryWrite(kBuffer, reinterpret_cast<const uint8_t*>("rename"), 6),
+            "could not prepare the rename payload");
+    SetArgs(context, renameFd, kBuffer, 6);
+    result = Invoke(manager, nidWrite, context);
+    Require(!result.threw && result.guestRax == 6,
+            "could not write the rename fixture payload");
+    SetArgs(context, renameFd);
+    result = Invoke(manager, nidClose, context);
+    Require(!result.threw && result.guestRax == 0, "could not close the rename fixture");
+
+    WriteString(memory, kStrings, "/savedata0/old.bin");
+    WriteString(memory, kStrings + 0x100, "/savedata0/new.bin");
+    SetArgs(context, kStrings, kStrings + 0x100);
+    result = Invoke(manager, nidRename, context);
+    Require(!result.threw && result.guestRax == 0,
+            "sceKernelRename did not rename an existing file");
+    Require(!std::filesystem::exists(saves / "old.bin") &&
+                std::filesystem::exists(saves / "new.bin"),
+            "sceKernelRename did not move the host file");
+    {
+        std::ifstream renamed(saves / "new.bin", std::ios::binary);
+        std::string renamedBytes((std::istreambuf_iterator<char>(renamed)),
+                                 std::istreambuf_iterator<char>());
+        Require(renamedBytes == "rename", "sceKernelRename changed the file contents");
+    }
+
+    WriteString(memory, kStrings, "/savedata0/missing.bin");
+    WriteString(memory, kStrings + 0x100, "/savedata0/never.bin");
+    SetArgs(context, kStrings, kStrings + 0x100);
+    result = Invoke(manager, nidRename, context);
+    Require(!result.threw && result.guestRax == static_cast<uint64_t>(-1) &&
+                GuestErrno(memory) == ENOENT,
+            "sceKernelRename on a missing source did not report ENOENT");
+
+    WriteString(memory, kStrings, "/app0/asset.bin");
+    WriteString(memory, kStrings + 0x100, "/app0/renamed.bin");
+    SetArgs(context, kStrings, kStrings + 0x100);
+    result = Invoke(manager, nidRename, context);
+    Require(!result.threw && result.guestRax == static_cast<uint64_t>(-1) &&
+                GuestErrno(memory) == EACCES,
+            "sceKernelRename on a read-only mount did not report EACCES");
 
     files->Reset();
     std::filesystem::remove_all(base, ec);

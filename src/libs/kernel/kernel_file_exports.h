@@ -37,6 +37,10 @@ private:
     static int KernelLseek(HLE::CpuContext& ctx, GuestFileSystem& files);
     static int KernelFstat(HLE::CpuContext& ctx, GuestFileSystem& files);
     static int KernelStat(HLE::CpuContext& ctx, GuestFileSystem& files);
+    static int KernelMkdir(HLE::CpuContext& ctx, GuestFileSystem& files);
+    static int KernelRmdir(HLE::CpuContext& ctx, GuestFileSystem& files);
+    static int KernelUnlink(HLE::CpuContext& ctx, GuestFileSystem& files);
+    static int KernelRename(HLE::CpuContext& ctx, GuestFileSystem& files);
 };
 
 } // namespace Layra::Libs::Kernel

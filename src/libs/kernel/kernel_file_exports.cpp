@@ -88,6 +88,18 @@ void KernelFileExports::RegisterExports(ModuleManager& manager,
     const auto write = [fileSystem](CpuContext& ctx) {
         return KernelWrite(ctx, *fileSystem);
     };
+    const auto mkdir = [fileSystem](CpuContext& ctx) {
+        return KernelMkdir(ctx, *fileSystem);
+    };
+    const auto rmdir = [fileSystem](CpuContext& ctx) {
+        return KernelRmdir(ctx, *fileSystem);
+    };
+    const auto unlink = [fileSystem](CpuContext& ctx) {
+        return KernelUnlink(ctx, *fileSystem);
+    };
+    const auto rename = [fileSystem](CpuContext& ctx) {
+        return KernelRename(ctx, *fileSystem);
+    };
     const auto posixOpen = [fileSystem](CpuContext& ctx) {
         return PosixOpen(ctx, *fileSystem);
     };
@@ -125,6 +137,14 @@ void KernelFileExports::RegisterExports(ModuleManager& manager,
         Generation::Gen4 | Generation::Gen5, posixRead});
     manager.RegisterExport({"NNtFaKJbPt0", "_close", "libKernel",
         Generation::Gen4 | Generation::Gen5, posixClose});
+    manager.RegisterExport({"1-LFLmRFxxM", "sceKernelMkdir", "libKernel",
+        Generation::Gen4 | Generation::Gen5, mkdir});
+    manager.RegisterExport({"naInUjYt3so", "sceKernelRmdir", "libKernel",
+        Generation::Gen4 | Generation::Gen5, rmdir});
+    manager.RegisterExport({"AUXVxWeJU-A", "sceKernelUnlink", "libKernel",
+        Generation::Gen4 | Generation::Gen5, unlink});
+    manager.RegisterExport({"52NcYU9+lEo", "sceKernelRename", "libKernel",
+        Generation::Gen4 | Generation::Gen5, rename});
 }
 
 int KernelFileExports::KernelOpen(CpuContext& ctx, GuestFileSystem& files) {
@@ -287,6 +307,43 @@ int KernelFileExports::KernelStat(CpuContext& ctx, GuestFileSystem& files) {
     if (!ctx.Memory().TryWrite(target, reinterpret_cast<const uint8_t*>(&stat), sizeof(stat))) {
         return Fail(ctx, EFAULT);
     }
+    return Succeed(ctx, 0);
+}
+
+int KernelFileExports::KernelMkdir(CpuContext& ctx, GuestFileSystem& files) {
+    std::string path;
+    if (!ReadGuestPath(ctx, ctx[CpuRegister::Rdi], path)) return Fail(ctx, EFAULT);
+    bool created = false;
+    int error = 0;
+    if (!files.Mkdir(path, created, error)) return Fail(ctx, error ? error : EIO);
+    return Succeed(ctx, 0);
+}
+
+int KernelFileExports::KernelRmdir(CpuContext& ctx, GuestFileSystem& files) {
+    std::string path;
+    if (!ReadGuestPath(ctx, ctx[CpuRegister::Rdi], path)) return Fail(ctx, EFAULT);
+    int error = 0;
+    if (!files.Rmdir(path, error)) return Fail(ctx, error ? error : EIO);
+    return Succeed(ctx, 0);
+}
+
+int KernelFileExports::KernelUnlink(CpuContext& ctx, GuestFileSystem& files) {
+    std::string path;
+    if (!ReadGuestPath(ctx, ctx[CpuRegister::Rdi], path)) return Fail(ctx, EFAULT);
+    int error = 0;
+    if (!files.Unlink(path, error)) return Fail(ctx, error ? error : EIO);
+    return Succeed(ctx, 0);
+}
+
+int KernelFileExports::KernelRename(CpuContext& ctx, GuestFileSystem& files) {
+    std::string from;
+    std::string to;
+    if (!ReadGuestPath(ctx, ctx[CpuRegister::Rdi], from) ||
+        !ReadGuestPath(ctx, ctx[CpuRegister::Rsi], to)) {
+        return Fail(ctx, EFAULT);
+    }
+    int error = 0;
+    if (!files.Rename(from, to, error)) return Fail(ctx, error ? error : EIO);
     return Succeed(ctx, 0);
 }
 
