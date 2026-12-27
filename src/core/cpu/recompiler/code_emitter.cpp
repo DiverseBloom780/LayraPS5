@@ -758,6 +758,35 @@ bool ExecuteRotate(ExecutionState* state, const DecodedInstruction* ins) {
     return true;
 }
 
+bool ExecuteMovbe(ExecutionState* state, const DecodedInstruction* ins) {
+    const auto& dst = ins->operands[0];
+    const auto& src = ins->operands[1];
+    const unsigned bits = dst.width;
+    const uint64_t mask = WidthMask(bits);
+    const auto byteSwap = [&](uint64_t value) {
+        uint64_t swapped = 0;
+        for (unsigned byte = 0; byte < bits / 8; ++byte) {
+            swapped = (swapped << 8) | ((value >> (byte * 8)) & 0xFF);
+        }
+        return swapped & mask;
+    };
+    if (dst.kind == OperandKind::Register && src.kind == OperandKind::Memory) {
+        const uint64_t address = CalculateEffectiveAddress(state, ins, src, true);
+        if (!LoadGuestValue(state, address, bits)) return false;
+        const uint64_t result = byteSwap(state->scratch);
+        if (bits == 32) state->gpr[dst.reg] = result;
+        else state->gpr[dst.reg] = (state->gpr[dst.reg] & ~mask) | result;
+    } else if (dst.kind == OperandKind::Memory && src.kind == OperandKind::Register) {
+        const uint64_t result = byteSwap(state->gpr[src.reg] & mask);
+        const uint64_t address = CalculateEffectiveAddress(state, ins, dst, true);
+        if (!StoreGuestValue(state, address, bits, result)) return false;
+    } else {
+        return false;
+    }
+    state->rip = ins->nextAddress;
+    return true;
+}
+
 bool ExecuteBitScan(ExecutionState* state, const DecodedInstruction* ins) {
     const auto& dst = ins->operands[0];
     const auto& src = ins->operands[1];
@@ -1881,11 +1910,14 @@ bool X87StoreReal(ExecutionState* state, const DecodedInstruction* ins,
 }
 
 bool X87StoreInteger(ExecutionState* state, const DecodedInstruction* ins,
-                     const GuestOperand& operand, double value) {
+                     const GuestOperand& operand, double value,
+                     int forcedRoundingMode = -1) {
     if (operand.kind != OperandKind::Memory) return false;
     const unsigned generation = operand.width;
     if (generation != 16 && generation != 32 && generation != 64) return false;
-    const double rounded = X87RoundIntegral(value, X87RoundingControl(state));
+    const unsigned roundingMode = forcedRoundingMode < 0
+        ? X87RoundingControl(state) : static_cast<unsigned>(forcedRoundingMode);
+    const double rounded = X87RoundIntegral(value, roundingMode);
     bool invalid = X87IsNaN(value) || std::isinf(value);
     int64_t converted = 0;
     if (!invalid) {
@@ -1977,6 +2009,13 @@ bool ExecuteX87(ExecutionState* state, const DecodedInstruction* ins) {
         if (count < 1) return false;
         if (!X87StoreInteger(state, ins, op0, X87GetST(state, 0))) return false;
         if (ins->x87Pop) popMany();
+        break;
+    }
+    case X87Op::Fisttp: {
+        if (count < 1) return false;
+        // FISTTP truncates toward zero regardless of the control-word mode.
+        if (!X87StoreInteger(state, ins, op0, X87GetST(state, 0), 3)) return false;
+        popMany();
         break;
     }
     case X87Op::Fiadd:
@@ -3021,8 +3060,9 @@ bool EmitVectorMove(Assembler& a, const DecodedInstruction& ins) {
     const auto& src = ins.operands[1];
     const bool wide = ins.opcode == GuestOpcode::Movaps || ins.opcode == GuestOpcode::Movups ||
         ins.opcode == GuestOpcode::Movdqa || ins.opcode == GuestOpcode::Movdqu ||
-        ins.opcode == GuestOpcode::Movntdq;
-    const bool aligned = ins.opcode == GuestOpcode::Movaps || ins.opcode == GuestOpcode::Movdqa;
+        ins.opcode == GuestOpcode::Movntdq || ins.opcode == GuestOpcode::Movntdqa;
+    const bool aligned = ins.opcode == GuestOpcode::Movaps || ins.opcode == GuestOpcode::Movdqa ||
+        ins.opcode == GuestOpcode::Movntdqa;
     const unsigned scalarBits = ins.opcode == GuestOpcode::Movss ||
         ins.opcode == GuestOpcode::Movd ? 32 : 64;
     if (dst.kind == OperandKind::Xmm) {
@@ -3151,7 +3191,8 @@ bool EmitVexMove(Assembler& a, const DecodedInstruction& ins, std::string& error
     const auto& dst = ins.operands[0];
     const auto& src = ins.operands[1];
     const bool scalar = ins.opcode == GuestOpcode::Movss || ins.opcode == GuestOpcode::Movsd;
-    const bool aligned = ins.opcode == GuestOpcode::Movaps || ins.opcode == GuestOpcode::Movdqa;
+    const bool aligned = ins.opcode == GuestOpcode::Movaps || ins.opcode == GuestOpcode::Movdqa ||
+        ins.opcode == GuestOpcode::Movntdqa;
     if (scalar) {
         const unsigned bits = ins.opcode == GuestOpcode::Movss ? 32u : 64u;
         if (dst.kind == OperandKind::Xmm) {
@@ -3910,6 +3951,9 @@ bool EmitOne(Assembler& a, const DecodedInstruction& ins, std::string& error) {
         return true;
     case GuestOpcode::Mov:
         return EmitMov(a, ins);
+    case GuestOpcode::Movbe:
+        EmitCheckedHelper(a, &ExecuteMovbe, ins);
+        return true;
     case GuestOpcode::Movzx:
     case GuestOpcode::Movsx: {
         const auto& dst = ins.operands[0];
@@ -3976,6 +4020,7 @@ bool EmitOne(Assembler& a, const DecodedInstruction& ins, std::string& error) {
     case GuestOpcode::Movups:
     case GuestOpcode::Movdqa:
     case GuestOpcode::Movdqu:
+    case GuestOpcode::Movntdqa:
     case GuestOpcode::Movss:
     case GuestOpcode::Movsd:
         if (ins.vex) return EmitVexMove(a, ins, error);
@@ -4170,6 +4215,12 @@ bool EmitOne(Assembler& a, const DecodedInstruction& ins, std::string& error) {
         EmitReadGuestReg(a, 0, rax);
         a.movsxd(rax, eax);
         EmitWriteGuestReg(a, 0, 64, rax);
+        return true;
+    case GuestOpcode::Cwde:
+        EmitReadGuestReg(a, 0, rax);
+        a.movsx(rax, ax);
+        // CWDE writes EAX, which zero-extends into RAX.
+        EmitWriteGuestReg(a, 0, 32, rax);
         return true;
     case GuestOpcode::Cqo:
         EmitReadGuestReg(a, 0, rax);

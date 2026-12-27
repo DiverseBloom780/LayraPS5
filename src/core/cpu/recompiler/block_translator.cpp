@@ -73,6 +73,7 @@ bool IsSupportedForm(const DecodedInstruction& ins, std::string& why) {
             ins.operands[0].immediate == 0x41;
     case GuestOpcode::Leave:
     case GuestOpcode::Cdqe:
+    case GuestOpcode::Cwde:
     case GuestOpcode::Cqo:
         if (ins.operandCount == 0) return true;
         why = "operand-less guest instruction reported operands"; return false;
@@ -190,6 +191,18 @@ bool IsSupportedForm(const DecodedInstruction& ins, std::string& why) {
         why = "MOVZX/MOVSX extend an 8/16-bit register or memory source into a wider GPR";
         return false;
     }
+    case GuestOpcode::Movbe: {
+        if (ins.operandCount == 2) {
+            const auto& dst = ins.operands[0];
+            const auto& src = ins.operands[1];
+            if ((dst.width == 16 || dst.width == 32 || dst.width == 64) &&
+                dst.width == src.width &&
+                ((IsRegister(dst) && IsMemory(src)) || (IsMemory(dst) && IsRegister(src))))
+                return true;
+        }
+        why = "MOVBE takes one 16/32/64-bit register and one same-width memory operand";
+        return false;
+    }
     case GuestOpcode::Imul: {
         if (ins.operandCount != 2 && ins.operandCount != 3) break;
         const auto& dst = ins.operands[0];
@@ -239,6 +252,12 @@ bool IsSupportedForm(const DecodedInstruction& ins, std::string& why) {
             IsMemory(ins.operands[0]) && ins.operands[0].width == 128 &&
             IsXmm(ins.operands[1]) && ins.operands[1].width == 128) return true;
         why = "VMOVNTDQ requires a VEX.128 XMM source and a 128-bit memory destination";
+        return false;
+    case GuestOpcode::Movntdqa:
+        if (ins.operandCount == 2 && IsXmm(ins.operands[0]) && ins.operands[0].width == 128 &&
+            IsMemory(ins.operands[1]) && ins.operands[1].width == 128 &&
+            (!ins.vex || ins.vectorWidth == 128)) return true;
+        why = "MOVNTDQA/VMOVNTDQA requires a 128-bit memory source and an XMM destination";
         return false;
     case GuestOpcode::Movss:
     case GuestOpcode::Movsd: {

@@ -194,11 +194,25 @@ bool MapOpcode(ZydisMnemonic mnemonic, GuestOpcode& opcode, Condition& condition
         }
     }
     switch (mnemonic) {
-    case ZYDIS_MNEMONIC_NOP: opcode = GuestOpcode::Nop; return true;
+    case ZYDIS_MNEMONIC_NOP:
+    // Cache-hint and cache-maintenance instructions are architectural no-ops
+    // with no memory access, fault, or register effect. Map them to Nop so the
+    // translator accepts any decoded address without validating the operand.
+    case ZYDIS_MNEMONIC_PREFETCH:
+    case ZYDIS_MNEMONIC_PREFETCHNTA:
+    case ZYDIS_MNEMONIC_PREFETCHT0:
+    case ZYDIS_MNEMONIC_PREFETCHT1:
+    case ZYDIS_MNEMONIC_PREFETCHT2:
+    case ZYDIS_MNEMONIC_PREFETCHW:
+    case ZYDIS_MNEMONIC_CLFLUSH:
+    case ZYDIS_MNEMONIC_CLFLUSHOPT:
+    case ZYDIS_MNEMONIC_CLWB:
+        opcode = GuestOpcode::Nop; return true;
     case ZYDIS_MNEMONIC_MOV: opcode = GuestOpcode::Mov; return true;
     case ZYDIS_MNEMONIC_MOVZX: opcode = GuestOpcode::Movzx; return true;
     case ZYDIS_MNEMONIC_MOVSX:
     case ZYDIS_MNEMONIC_MOVSXD: opcode = GuestOpcode::Movsx; return true;
+    case ZYDIS_MNEMONIC_MOVBE: opcode = GuestOpcode::Movbe; return true;
     case ZYDIS_MNEMONIC_ADD: opcode = GuestOpcode::Add; return true;
     case ZYDIS_MNEMONIC_ADC: opcode = GuestOpcode::Adc; return true;
     case ZYDIS_MNEMONIC_SHLX: opcode = GuestOpcode::Shiftx; return true;
@@ -238,6 +252,7 @@ bool MapOpcode(ZydisMnemonic mnemonic, GuestOpcode& opcode, Condition& condition
     case ZYDIS_MNEMONIC_LEA: opcode = GuestOpcode::Lea; return true;
     case ZYDIS_MNEMONIC_LEAVE: opcode = GuestOpcode::Leave; return true;
     case ZYDIS_MNEMONIC_CDQE: opcode = GuestOpcode::Cdqe; return true;
+    case ZYDIS_MNEMONIC_CWDE: opcode = GuestOpcode::Cwde; return true;
     case ZYDIS_MNEMONIC_CQO: opcode = GuestOpcode::Cqo; return true;
     case ZYDIS_MNEMONIC_SETO: opcode = GuestOpcode::Setcc; condition = Condition::Overflow; return true;
     case ZYDIS_MNEMONIC_SETNO: opcode = GuestOpcode::Setcc; condition = Condition::NoOverflow; return true;
@@ -271,6 +286,7 @@ bool MapOpcode(ZydisMnemonic mnemonic, GuestOpcode& opcode, Condition& condition
     case ZYDIS_MNEMONIC_FILD:
     case ZYDIS_MNEMONIC_FIST:
     case ZYDIS_MNEMONIC_FISTP:
+    case ZYDIS_MNEMONIC_FISTTP:
     case ZYDIS_MNEMONIC_FIADD:
     case ZYDIS_MNEMONIC_FISUB:
     case ZYDIS_MNEMONIC_FIMUL:
@@ -351,6 +367,8 @@ bool MapOpcode(ZydisMnemonic mnemonic, GuestOpcode& opcode, Condition& condition
     case ZYDIS_MNEMONIC_MOVDQU:
     case ZYDIS_MNEMONIC_VMOVDQU: opcode = GuestOpcode::Movdqu; return true;
     case ZYDIS_MNEMONIC_VMOVNTDQ: opcode = GuestOpcode::Movntdq; return true;
+    case ZYDIS_MNEMONIC_MOVNTDQA:
+    case ZYDIS_MNEMONIC_VMOVNTDQA: opcode = GuestOpcode::Movntdqa; return true;
     case ZYDIS_MNEMONIC_MOVSS:
     case ZYDIS_MNEMONIC_VMOVSS: opcode = GuestOpcode::Movss; return true;
     case ZYDIS_MNEMONIC_MOVSD:
@@ -1240,6 +1258,7 @@ void ApplyX87Metadata(ZydisMnemonic mnemonic, DecodedInstruction& decoded) {
     case ZYDIS_MNEMONIC_FILD: decoded.x87 = X87Op::Fild; break;
     case ZYDIS_MNEMONIC_FIST: decoded.x87 = X87Op::Fist; break;
     case ZYDIS_MNEMONIC_FISTP: decoded.x87 = X87Op::Fistp; decoded.x87Pop = 1; break;
+    case ZYDIS_MNEMONIC_FISTTP: decoded.x87 = X87Op::Fisttp; decoded.x87Pop = 1; break;
     case ZYDIS_MNEMONIC_FIADD: decoded.x87 = X87Op::Fiadd; break;
     case ZYDIS_MNEMONIC_FISUB: decoded.x87 = X87Op::Fisub; break;
     case ZYDIS_MNEMONIC_FIMUL: decoded.x87 = X87Op::Fimul; break;
@@ -1640,6 +1659,14 @@ bool InstructionDecoder::DecodeOne(const Memory::IVirtualMemory& memory, uint64_
             operands[0].type != ZYDIS_OPERAND_TYPE_MEMORY || operands[0].size != 128 ||
             operands[1].type != ZYDIS_OPERAND_TYPE_REGISTER || operands[1].size != 128) {
             error = "VMOVNTDQ requires a VEX.128 XMM source and a 128-bit memory destination.";
+            return false;
+        }
+    } else if (opcode == GuestOpcode::Movntdqa) {
+        if (ins.operand_count_visible != 2 ||
+            operands[0].type != ZYDIS_OPERAND_TYPE_REGISTER || operands[0].size != 128 ||
+            operands[1].type != ZYDIS_OPERAND_TYPE_MEMORY || operands[1].size != 128 ||
+            ((ins.attributes & ZYDIS_ATTRIB_HAS_VEX) != 0 && ins.raw.vex.L != 0)) {
+            error = "MOVNTDQA/VMOVNTDQA requires a 128-bit memory load into an XMM register.";
             return false;
         }
     } else if (opcode == GuestOpcode::Cvtss2sd || opcode == GuestOpcode::Cvtsd2ss) {

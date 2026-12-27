@@ -3801,6 +3801,17 @@ struct FlexibleRegion {
     uint64_t backingOffset = 0; // relative to DirectBytes()
 };
 
+inline bool EnvFlagEnabled(const char* name) {
+    const char* value = std::getenv(name);
+    return value != nullptr && value[0] == '1' && value[1] == '\0';
+}
+inline bool ReleaseUnmapAliasesEnabled() {
+    return EnvFlagEnabled("LAYRA_RELEASE_UNMAP_ALIASES");
+}
+inline bool DirectAllocNextFitEnabled() {
+    return EnvFlagEnabled("LAYRA_DIRECT_ALLOC_NEXT_FIT");
+}
+
 struct Pool {
     std::vector<Allocation> allocations; // sorted by start
     std::vector<std::pair<uint64_t, uint64_t>> freeRanges;
@@ -3808,6 +3819,7 @@ struct Pool {
     std::vector<FlexibleRegion> flexibleRegions;
     std::vector<std::pair<uint64_t, uint64_t>> flexibleFree;
     uint64_t flexibleUsed = 0;
+    uint64_t nextFitCursor = 0; // diagnostic next-fit search position
 
     Pool() {
         freeRanges.push_back({0, DirectBytes()});
@@ -3928,30 +3940,50 @@ inline bool TryAllocateLocked(uint64_t searchStart, uint64_t searchEnd,
                               int32_t memoryType, uint64_t& selected) {
     auto& pool = PoolState();
     if (length == 0 || searchStart >= searchEnd) return false;
-    for (auto it = pool.freeRanges.begin(); it != pool.freeRanges.end(); ++it) {
-        const uint64_t rangeStart = (std::max)(searchStart, it->first);
-        const uint64_t rangeEnd = (std::min)(searchEnd, it->first + it->second);
-        if (rangeEnd <= rangeStart) continue;
-        uint64_t candidate = 0;
-        if (!AlignUpChecked(rangeStart, alignment, candidate)) continue;
-        if (candidate > rangeEnd || length > rangeEnd - candidate) continue;
+    const auto tryWindow = [&](uint64_t windowStart, uint64_t windowEnd) -> bool {
+        if (windowStart >= windowEnd) return false;
+        for (auto it = pool.freeRanges.begin(); it != pool.freeRanges.end(); ++it) {
+            const uint64_t rangeStart = (std::max)(windowStart, it->first);
+            const uint64_t rangeEnd = (std::min)(windowEnd, it->first + it->second);
+            if (rangeEnd <= rangeStart) continue;
+            uint64_t candidate = 0;
+            if (!AlignUpChecked(rangeStart, alignment, candidate)) continue;
+            if (candidate > rangeEnd || length > rangeEnd - candidate) continue;
 
-        const uint64_t originalStart = it->first;
-        const uint64_t originalEnd = originalStart + it->second;
-        it = pool.freeRanges.erase(it);
-        if (originalStart < candidate) pool.freeRanges.insert(it, {originalStart, candidate - originalStart});
-        if (candidate + length < originalEnd) {
-            pool.freeRanges.insert(it, {candidate + length, originalEnd - candidate - length});
+            const uint64_t originalStart = it->first;
+            const uint64_t originalEnd = originalStart + it->second;
+            it = pool.freeRanges.erase(it);
+            if (originalStart < candidate) pool.freeRanges.insert(it, {originalStart, candidate - originalStart});
+            if (candidate + length < originalEnd) {
+                pool.freeRanges.insert(it, {candidate + length, originalEnd - candidate - length});
+            }
+
+            Allocation allocation{candidate, length, memoryType};
+            auto position = std::lower_bound(pool.allocations.begin(), pool.allocations.end(), candidate,
+                [](const Allocation& value, uint64_t address) { return value.start < address; });
+            pool.allocations.insert(position, allocation);
+            selected = candidate;
+            return true;
         }
-
-        Allocation allocation{candidate, length, memoryType};
-        auto position = std::lower_bound(pool.allocations.begin(), pool.allocations.end(), candidate,
-            [](const Allocation& value, uint64_t address) { return value.start < address; });
-        pool.allocations.insert(position, allocation);
-        selected = candidate;
-        return true;
+        return false;
+    };
+    if (!DirectAllocNextFitEnabled()) {
+        return tryWindow(searchStart, searchEnd);
     }
-    return false;
+    // Diagnostic next-fit: start at the end of the previous allocation and
+    // scan to searchEnd; wrap to searchStart only after searchEnd is reached.
+    // A free range before the cursor is reused only after that single wrap.
+    const uint64_t cursor = pool.nextFitCursor;
+    bool allocated = false;
+    if (cursor >= searchStart && cursor < searchEnd) {
+        allocated = tryWindow(cursor, searchEnd);
+        if (!allocated) allocated = tryWindow(searchStart, cursor);
+    } else {
+        allocated = tryWindow(searchStart, searchEnd);
+    }
+    if (!allocated) return false;
+    pool.nextFitCursor = selected + length;
+    return true;
 }
 
 inline bool CoveredLocked(uint64_t start, uint64_t length) {
@@ -4679,12 +4711,19 @@ inline int Release(CpuContext& ctx, bool checked) {
         }
     }
     // A released direct allocation loses its physical backing and its direct
-    // bookkeeping, but existing virtual views stay mapped until the guest
-    // unmaps them. Titles read those views after release; unmapping them here
-    // creates a fault that the console does not produce. The in-tree AnyPS5
-    // release rule (docs/SHARPEMU_REFERENCE.md, PR #686) matches this; note
-    // SharpEmu's TryReleaseDirectMemoryRangeLocked currently unmaps aliases.
-    (void)removed;
+    // bookkeeping, but by default existing virtual views stay mapped until the
+    // guest unmaps them. Titles read those views after release; unmapping them
+    // here creates a fault that the console does not produce. The in-tree
+    // AnyPS5 release rule (docs/SHARPEMU_REFERENCE.md, PR #686) matches this;
+    // note SharpEmu's TryReleaseDirectMemoryRangeLocked unmaps aliases.
+    // Diagnostic flag LAYRA_RELEASE_UNMAP_ALIASES=1 unmaps every recorded
+    // virtual view overlapping the released physical range.
+    size_t aliasesUnmapped = 0;
+    if (ReleaseUnmapAliasesEnabled()) {
+        for (const auto& view : removed) {
+            if (ctx.Memory().Unmap(view.virtualAddress, view.length)) ++aliasesUnmapped;
+        }
+    }
     if (checked && !released) {
         // Keep the failure visible in guest RAX; InvokeHleHandler preserves an
         // explicit RAX write instead of the handler's int return.
@@ -4695,9 +4734,9 @@ inline int Release(CpuContext& ctx, bool checked) {
     if (tracesTarget) {
         char head[220]{};
         std::snprintf(head, sizeof(head),
-            "ret=0x%llx released=%d view_records_removed=%zu aliases_unmapped=0",
+            "ret=0x%llx released=%d view_records_removed=%zu aliases_unmapped=%zu",
             static_cast<unsigned long long>(ctx[CpuRegister::Rax]),
-            released ? 1 : 0, removed.size());
+            released ? 1 : 0, removed.size(), aliasesUnmapped);
         std::string result = head;
         if (!removed.empty()) {
             result += " removed=[";

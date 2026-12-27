@@ -1061,6 +1061,116 @@ void TestVmovntdq() {
     }
 }
 
+void TestVmovntdqa() {
+    // Exact reached encoding: c4 e2 79 2a 06 = vmovntdqa xmm0, [rsi].
+    {
+        Fixture f;
+        const uint64_t source = kData + 0x100;
+        const std::array<uint8_t, 16> input{
+            0xEF,0xCD,0xAB,0x89,0x67,0x45,0x23,0x01,
+            0x10,0x32,0x54,0x76,0x98,0xBA,0xDC,0xFE};
+        Require(f.memory->TryWrite(source, input.data(), input.size()),
+            "could not write the VMOVNTDQA source");
+        f.context.SetReg(CpuRegister::Rsi, source);
+        f.WriteCode({0xC4,0xE2,0x79,0x2A,0x06, 0xC3});
+        f.Run();
+        uint64_t low = 0, high = 0;
+        f.context.GetXmmRegister(0, low, high);
+        Require(low == 0x0123456789ABCDEFULL && high == 0xFEDCBA9876543210ULL,
+            "VMOVNTDQA did not load the full 128-bit XMM source");
+        InstructionDecoder decoder;
+        DecodedInstruction ins;
+        std::string error;
+        Require(decoder.DecodeOne(*f.memory, kCode, ins, error) &&
+                ins.opcode == GuestOpcode::Movntdqa && ins.vex && ins.vectorWidth == 128 &&
+                ins.operandCount == 2,
+            "VMOVNTDQA did not decode as a VEX.128 memory load: " + error);
+    }
+    // VEX.256 encoding is not implemented.
+    {
+        Fixture f;
+        f.WriteCode({0xC4,0xE2,0x7D,0x2A,0x06}); // vmovntdqa ymm0, [rsi] (VEX.L=1)
+        HLE::OrbisGen2Result result{};
+        Require(!f.backend.TryExecute(f.context, kCode, Generation::Gen5, {}, {}, {}, result) &&
+                !f.backend.LastError().empty(),
+            "VEX.256 VMOVNTDQA was accepted instead of rejected");
+    }
+}
+
+void TestCwde() {
+    {
+        Fixture f;
+        f.context.SetReg(CpuRegister::Rax, 0xDEADBEEF00008000ULL);
+        f.WriteCode({0x98, 0xC3}); // cwde; ret
+        f.Run();
+        Require(f.context.GetReg(CpuRegister::Rax) == 0x00000000FFFF8000ULL,
+            "CWDE did not sign-extend AX into EAX and zero the upper half");
+        InstructionDecoder decoder;
+        DecodedInstruction ins;
+        std::string error;
+        Require(decoder.DecodeOne(*f.memory, kCode, ins, error) &&
+                ins.opcode == GuestOpcode::Cwde && ins.operandCount == 0 && ins.length == 1,
+            "CWDE did not decode as a one-byte operand-less operation: " + error);
+    }
+    {
+        Fixture f;
+        f.context.SetReg(CpuRegister::Rax, 0x123456789ABCDEF0ULL);
+        f.WriteCode({0x98, 0xC3});
+        f.Run();
+        Require(f.context.GetReg(CpuRegister::Rax) == 0x00000000FFFFDEF0ULL,
+            "CWDE did not extend a negative AX word correctly");
+    }
+}
+
+void TestMovbe() {
+    // Exact reached encoding: 0f 38 f1 06 = movbe dword ptr [rsi], eax.
+    {
+        Fixture f;
+        const uint64_t destination = kData + 0x100;
+        f.context.SetReg(CpuRegister::Rsi, destination);
+        f.context.SetReg(CpuRegister::Rax, 0x11223344ULL);
+        f.WriteCode({0x0F,0x38,0xF1,0x06, 0xC3});
+        f.Run();
+        uint8_t stored[4]{};
+        Require(f.memory->TryRead(destination, stored, sizeof(stored)) &&
+                stored[0] == 0x11 && stored[1] == 0x22 && stored[2] == 0x33 && stored[3] == 0x44,
+            "32-bit MOVBE store did not byte-swap");
+        InstructionDecoder decoder;
+        DecodedInstruction ins;
+        std::string error;
+        Require(decoder.DecodeOne(*f.memory, kCode, ins, error) &&
+                ins.opcode == GuestOpcode::Movbe && ins.operandCount == 2 &&
+                ins.operands[0].kind == OperandKind::Memory && ins.operands[0].width == 32 &&
+                ins.operands[1].kind == OperandKind::Register && ins.operands[1].width == 32,
+            "MOVBE did not decode as a 32-bit memory store: " + error);
+    }
+    {
+        Fixture f;
+        const uint64_t source = kData + 0x100;
+        const std::array<uint8_t, 4> input{0x44, 0x33, 0x22, 0x11};
+        Require(f.memory->TryWrite(source, input.data(), input.size()),
+            "could not write the MOVBE source");
+        f.context.SetReg(CpuRegister::Rsi, source);
+        f.context.SetReg(CpuRegister::Rax, 0xFFFFFFFFFFFFFFFFULL);
+        f.WriteCode({0x0F,0x38,0xF0,0x06, 0xC3}); // movbe eax, [rsi]
+        f.Run();
+        Require(f.context.GetReg(CpuRegister::Rax) == 0x0000000044332211ULL,
+            "32-bit MOVBE load did not byte-swap and zero-extend");
+    }
+    {
+        Fixture f;
+        const uint64_t source = kData + 0x100;
+        const std::array<uint8_t, 8> input{0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08};
+        Require(f.memory->TryWrite(source, input.data(), input.size()),
+            "could not write the 64-bit MOVBE source");
+        f.context.SetReg(CpuRegister::Rsi, source);
+        f.WriteCode({0x48,0x0F,0x38,0xF0,0x06, 0xC3}); // movbe rax, [rsi]
+        f.Run();
+        Require(f.context.GetReg(CpuRegister::Rax) == 0x0102030405060708ULL,
+            "64-bit MOVBE load did not byte-swap");
+    }
+}
+
 void WriteF32(CpuContext& c, uint64_t address, float value) {
     uint32_t bits = 0;
     std::memcpy(&bits, &value, sizeof(bits));
@@ -5168,6 +5278,75 @@ void TestSystemOps() {
     }
 }
 
+void TestPrefetchNoOps() {
+    struct Form {
+        const char* name;
+        std::vector<uint8_t> bytes;
+        bool memoryAddress;
+    };
+    const std::vector<Form> forms = {
+        {"prefetchnta", {0x0F,0x18,0x00}, true},
+        {"prefetcht0", {0x0F,0x18,0x08}, true},
+        {"prefetcht1", {0x0F,0x18,0x10}, true},
+        {"prefetcht2", {0x0F,0x18,0x18}, true},
+        {"prefetch", {0x0F,0x0D,0x00}, true},
+        {"prefetchw", {0x0F,0x0D,0x08}, true},
+        {"clflush", {0x0F,0xAE,0x38}, true},
+        {"clflushopt", {0x66,0x0F,0xAE,0x38}, true},
+        {"clwb", {0x66,0x0F,0xAE,0x30}, true},
+        {"lfence", {0x0F,0xAE,0xE8}, false},
+        {"mfence", {0x0F,0xAE,0xF0}, false},
+        {"sfence", {0x0F,0xAE,0xF8}, false},
+        {"pause", {0xF3,0x90}, false},
+    };
+    InstructionDecoder decoder;
+    for (const auto& form : forms) {
+        {
+            Fixture f;
+            f.WriteCode(form.bytes);
+            DecodedInstruction ins;
+            std::string error;
+            Require(decoder.DecodeOne(*f.memory, kCode, ins, error),
+                    std::string("decode failed for ") + form.name + ": " + error);
+            Require(ins.length == form.bytes.size(),
+                    std::string("wrong length decoding ") + form.name);
+            if (form.memoryAddress) {
+                Require(ins.opcode == GuestOpcode::Nop && ins.operandCount == 1,
+                        std::string("cache-hint instruction did not decode as a one-operand no-op: ") + form.name);
+            } else {
+                Require(ins.opcode == GuestOpcode::Fence && ins.operandCount == 0,
+                        std::string("fence/PAUSE did not decode as a zero-operand fence: ") + form.name);
+            }
+            Require(ins.text.find(form.name) != std::string::npos,
+                    std::string("decoded text did not name ") + form.name);
+        }
+        auto execute = [&](uint64_t address) {
+            Fixture f;
+            const uint64_t location = kData + 0x300;
+            std::vector<uint8_t> code = form.bytes;
+            // mov qword ptr [rbx], 42; ret
+            code.insert(code.end(), {0x48,0xC7,0x03,0x2A,0x00,0x00,0x00,0xC3});
+            f.WriteCode(code);
+            f.context.SetReg(CpuRegister::Rbx, location);
+            f.context.SetReg(CpuRegister::Rax, address);
+            f.Run();
+            uint64_t marker = 0;
+            Require(f.context.TryReadUInt64(location, marker) && marker == 42,
+                    std::string(form.name) + " did not execute as a no-op");
+            if (form.memoryAddress) {
+                Require(f.context.GetReg(CpuRegister::Rax) == address,
+                        std::string(form.name) + " changed its address register");
+            }
+        };
+        if (form.memoryAddress) {
+            execute(0);
+            execute(0x00007A0000000000ULL); // unmapped in this fixture
+        } else {
+            execute(0);
+        }
+    }
+}
+
 void TestStringCompare() {
     {
         Fixture f;
@@ -5401,6 +5580,34 @@ void TestX87() {
         }
     }
     {
+        // FISTTP truncates toward zero and pops regardless of the control-word
+        // rounding mode. Exact reached encoding form: dd /1 m64.
+        Fixture f;
+        const uint64_t cwAddress = kData + 0x100;
+        const uint64_t valueAddress = kData + 0x108;
+        const uint64_t out = kData + 0x110;
+        const uint16_t cw = static_cast<uint16_t>(0x0B7F); // round toward +inf
+        const double value = 2.9;
+        Require(f.memory->TryWrite(cwAddress, reinterpret_cast<const uint8_t*>(&cw), 2) &&
+                f.memory->TryWrite(valueAddress, reinterpret_cast<const uint8_t*>(&value), 8),
+                "could not write FISTTP fixture");
+        f.context.SetReg(CpuRegister::Rbx, cwAddress);
+        f.context.SetReg(CpuRegister::Rcx, valueAddress);
+        f.context.SetReg(CpuRegister::Rdx, out);
+        // fldcw [rbx]; fld qword [rcx]; fisttp qword [rdx]; ret
+        f.WriteCode({0xD9,0x2B, 0xDD,0x01, 0xDD,0x0A, 0xC3});
+        f.Run();
+        int64_t stored = 0;
+        Require(f.memory->TryRead(out, reinterpret_cast<uint8_t*>(&stored), 8) && stored == 2,
+                "FISTTP did not truncate toward zero with round-up control word");
+        InstructionDecoder decoder;
+        DecodedInstruction ins;
+        std::string error;
+        Require(decoder.DecodeOne(*f.memory, kCode + 4, ins, error) &&
+                ins.x87 == X87Op::Fisttp && ins.x87Pop == 1 && ins.operandCount == 1,
+                "FISTTP did not decode as a popping x87 integer store: " + error);
+    }
+    {
         // FXCH swaps ST0/ST1; FFREE leaves TOP unchanged; FINCSTP/FDECSTP move it.
         Fixture f;
         const double a = 3.0, b = 5.0;
@@ -5532,6 +5739,9 @@ int main(int argc, char** argv) {
         else if (test == "hle") TestHleDispatch();
         else if (test == "debug_raise") TestDebugRaiseException();
         else if (test == "vmovntdq") TestVmovntdq();
+        else if (test == "vmovntdqa") TestVmovntdqa();
+        else if (test == "cwde") TestCwde();
+        else if (test == "movbe") TestMovbe();
         else if (test == "simd") { TestSimd(); TestSimdExtensions(); }
         else if (test == "vptest") TestVptest();
         else if (test == "vpcmpistrm") TestVpcmpistrm();
@@ -5554,6 +5764,7 @@ int main(int argc, char** argv) {
         else if (test == "cpuid") TestCpuid();
         else if (test == "mxcsr") TestMxcsr();
         else if (test == "atomics") { TestAtomics(); TestSystemOps(); }
+        else if (test == "prefetch") TestPrefetchNoOps();
         else if (test == "strings_compare") TestStringCompare();
         else if (test == "x87") TestX87();
         else return 2;

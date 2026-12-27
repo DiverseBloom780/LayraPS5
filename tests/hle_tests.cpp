@@ -24,6 +24,7 @@
 #include <array>
 #include <cerrno>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -2049,6 +2050,116 @@ void TestLibcInternalServices() {
     context.SetReg(HLE::CpuRegister::Rsi, 0x8000);
     Require(invoke("hwVSPCmp5tM") != 0,
         "checked direct-memory release accepted an already released allocation");
+
+    const auto setEnv = [](const char* name, const char* value) {
+#ifdef _WIN32
+        _putenv_s(name, value);
+#else
+        if (value == nullptr || value[0] == '\0') unsetenv(name);
+        else setenv(name, value, 1);
+#endif
+    };
+
+    // Diagnostic LAYRA_RELEASE_UNMAP_ALIASES=1: release must unmap every view
+    // of the released physical range. The default path above kept them live.
+    setEnv("LAYRA_RELEASE_UNMAP_ALIASES", "1");
+    {
+        const uint64_t probeZero = 0;
+        context.SetReg(HLE::CpuRegister::Rdi, 0);
+        context.SetReg(HLE::CpuRegister::Rsi, 0);
+        context.SetReg(HLE::CpuRegister::Rdx, 0x4000);
+        context.SetReg(HLE::CpuRegister::Rcx, 0x4000);
+        context.SetReg(HLE::CpuRegister::R8, 3);
+        context.SetReg(HLE::CpuRegister::R9, physicalSlot);
+        Require(invoke("rTXw65xmLIA") == 0, "alias-release test allocation failed");
+        int64_t aliasPhysical = -1;
+        Require(memory->TryRead(physicalSlot, reinterpret_cast<uint8_t*>(&aliasPhysical), sizeof(aliasPhysical)) &&
+                aliasPhysical >= 0, "alias-release test physical slot unreadable");
+        Require(memory->TryWrite(mappedSlot, reinterpret_cast<const uint8_t*>(&probeZero), 8),
+                "alias-release mapped slot was not writable");
+        context.SetReg(HLE::CpuRegister::Rdi, mappedSlot);
+        context.SetReg(HLE::CpuRegister::Rsi, 0x4000);
+        context.SetReg(HLE::CpuRegister::Rdx, 3);
+        context.SetReg(HLE::CpuRegister::Rcx, 0);
+        context.SetReg(HLE::CpuRegister::R8, aliasPhysical);
+        context.SetReg(HLE::CpuRegister::R9, 0x4000);
+        context.SetReg(HLE::CpuRegister::Rsp, scratch + 0xF00);
+        Require(memory->TryWrite(scratch + 0xF08,
+                reinterpret_cast<const uint8_t*>(&probeZero), 8),
+                "alias-release name slot was not writable");
+        Require(invoke("NcaWUxfMNIQ") == 0, "alias-release named map failed");
+        uint64_t aliasAddress = 0;
+        Require(memory->TryRead(mappedSlot, reinterpret_cast<uint8_t*>(&aliasAddress), sizeof(aliasAddress)) &&
+                aliasAddress != 0, "alias-release map did not return an address");
+        const uint8_t aliasMarker = 0x6B;
+        Require(memory->TryWrite(aliasAddress, &aliasMarker, 1),
+                "alias-release view was not writable");
+        context.SetReg(HLE::CpuRegister::Rdi, aliasPhysical);
+        context.SetReg(HLE::CpuRegister::Rsi, 0x4000);
+        Require(invoke("hwVSPCmp5tM") == 0, "alias-release release failed");
+        uint8_t aliasReadBack = 0;
+        Require(!memory->TryRead(aliasAddress, &aliasReadBack, 1),
+                "LAYRA_RELEASE_UNMAP_ALIASES=1 left the released view mapped");
+    }
+    setEnv("LAYRA_RELEASE_UNMAP_ALIASES", "0");
+
+    // Diagnostic LAYRA_DIRECT_ALLOC_NEXT_FIT=1: lowest-fit default reuses a
+    // released hole, while next-fit continues from the last allocation end and
+    // wraps only after searchEnd.
+    const auto allocateWindow = [&](uint64_t start, uint64_t end, uint64_t length) {
+        context.SetReg(HLE::CpuRegister::Rdi, start);
+        context.SetReg(HLE::CpuRegister::Rsi, end);
+        context.SetReg(HLE::CpuRegister::Rdx, length);
+        context.SetReg(HLE::CpuRegister::Rcx, 0x4000);
+        context.SetReg(HLE::CpuRegister::R8, 3);
+        context.SetReg(HLE::CpuRegister::R9, physicalSlot);
+        Require(invoke("rTXw65xmLIA") == 0, "window direct allocation failed");
+        int64_t offset = -1;
+        Require(memory->TryRead(physicalSlot, reinterpret_cast<uint8_t*>(&offset), sizeof(offset)) &&
+                offset >= 0, "window allocation output was unreadable");
+        return static_cast<uint64_t>(offset);
+    };
+    const uint64_t windowStart = 0x300000000ULL;
+    const uint64_t windowEnd = windowStart + 0x80000ULL;
+    setEnv("LAYRA_DIRECT_ALLOC_NEXT_FIT", "0");
+    {
+        const uint64_t first = allocateWindow(windowStart, windowEnd, 0x4000);
+        const uint64_t second = allocateWindow(windowStart, windowEnd, 0x4000);
+        Require(first == windowStart && second == windowStart + 0x4000,
+                "lowest-fit direct allocation returned unexpected offsets");
+        context.SetReg(HLE::CpuRegister::Rdi, first);
+        context.SetReg(HLE::CpuRegister::Rsi, 0x4000);
+        Require(invoke("hwVSPCmp5tM") == 0, "lowest-fit release failed");
+        const uint64_t reused = allocateWindow(windowStart, windowEnd, 0x4000);
+        Require(reused == first,
+                "default direct allocation did not reuse the lowest released hole");
+        context.SetReg(HLE::CpuRegister::Rdi, second);
+        context.SetReg(HLE::CpuRegister::Rsi, 0x4000);
+        Require(invoke("hwVSPCmp5tM") == 0, "lowest-fit cleanup release failed");
+        context.SetReg(HLE::CpuRegister::Rdi, reused);
+        context.SetReg(HLE::CpuRegister::Rsi, 0x4000);
+        Require(invoke("hwVSPCmp5tM") == 0, "lowest-fit cleanup release failed");
+    }
+    setEnv("LAYRA_DIRECT_ALLOC_NEXT_FIT", "1");
+    {
+        const uint64_t first = allocateWindow(windowStart, windowEnd, 0x4000);
+        const uint64_t second = allocateWindow(windowStart, windowEnd, 0x4000);
+        Require(first == windowStart && second == windowStart + 0x4000,
+                "next-fit direct allocation did not start at the window base");
+        context.SetReg(HLE::CpuRegister::Rdi, first);
+        context.SetReg(HLE::CpuRegister::Rsi, 0x4000);
+        Require(invoke("hwVSPCmp5tM") == 0, "next-fit release failed");
+        const uint64_t continued = allocateWindow(windowStart, windowEnd, 0x4000);
+        Require(continued == windowStart + 0x8000,
+                "next-fit direct allocation reused an earlier hole before searchEnd");
+        context.SetReg(HLE::CpuRegister::Rdi, second);
+        context.SetReg(HLE::CpuRegister::Rsi, 0x4000);
+        Require(invoke("hwVSPCmp5tM") == 0, "next-fit cleanup release failed");
+        context.SetReg(HLE::CpuRegister::Rdi, continued);
+        context.SetReg(HLE::CpuRegister::Rsi, 0x4000);
+        Require(invoke("hwVSPCmp5tM") == 0, "next-fit cleanup release failed");
+    }
+    setEnv("LAYRA_DIRECT_ALLOC_NEXT_FIT", "0");
 
     symbols.Shutdown();
     HLE::HleDataSymbols::SetActive(nullptr);
