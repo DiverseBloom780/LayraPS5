@@ -118,6 +118,7 @@ set(SOURCES
     src/libs/libc_stdio/libc_stdio_exports.cpp
     src/libs/pad/pad_exports.cpp
     src/libs/video_out/video_out_exports.cpp
+    src/libs/agc/agc_exports.cpp
     src/libs/audio/audio_out_exports.cpp
     src/libs/gpu/gpu_exports.cpp
     src/libs/user_service/user_service_exports.cpp
@@ -213,6 +214,7 @@ if(BUILD_TESTING)
         src/libs/libc_internal/libc_internal_exports.cpp
         src/libs/stubs/game_service_stubs.cpp
         src/libs/video_out/video_out_exports.cpp
+        src/libs/agc/agc_exports.cpp
         src/libs/gpu/gpu_exports.cpp
         src/logging/log.cpp
     )
@@ -293,6 +295,7 @@ if(BUILD_TESTING)
         src/libs/libc_internal/libc_internal_exports.cpp
         src/libs/stubs/game_service_stubs.cpp
         src/libs/video_out/video_out_exports.cpp
+        src/libs/agc/agc_exports.cpp
         src/libs/gpu/gpu_exports.cpp
         src/logging/log.cpp
     )
@@ -511,6 +514,7 @@ if(BUILD_TESTING)
             src/libs/libc_internal/libc_internal_exports.cpp
             src/libs/stubs/game_service_stubs.cpp
             src/libs/video_out/video_out_exports.cpp
+            src/libs/agc/agc_exports.cpp
             src/libs/gpu/gpu_exports.cpp
             src/logging/log.cpp
             native_tls_probe.asm
@@ -580,6 +584,7 @@ if(BUILD_TESTING)
             src/libs/libc_internal/libc_internal_exports.cpp
             src/libs/stubs/game_service_stubs.cpp
             src/libs/video_out/video_out_exports.cpp
+            src/libs/agc/agc_exports.cpp
             src/libs/gpu/gpu_exports.cpp
             src/libs/audio/audio_out_exports.cpp
             src/libs/pad/pad_exports.cpp
@@ -676,6 +681,8 @@ if(BUILD_TESTING)
         set_tests_properties(LayraPS5MultiModuleGuestTests PROPERTIES TIMEOUT 60)
         add_test(NAME LayraPS5GuestLibcPrxTests COMMAND LayraPS5LoaderTests --guest-libc)
         set_tests_properties(LayraPS5GuestLibcPrxTests PROPERTIES TIMEOUT 30)
+        add_test(NAME LayraPS5FakelibPolicyTests COMMAND LayraPS5LoaderTests --fakelib-policy)
+        set_tests_properties(LayraPS5FakelibPolicyTests PROPERTIES TIMEOUT 30)
         add_test(NAME LayraPS5KernelProcParamTests COMMAND LayraPS5LoaderTests --kernel-proc-param)
         set_tests_properties(LayraPS5KernelProcParamTests PROPERTIES TIMEOUT 30)
         add_test(NAME LayraPS5KernelSanitizerTests COMMAND LayraPS5LoaderTests --kernel-sanitizer)
@@ -728,6 +735,7 @@ if(BUILD_TESTING)
     src/hle/guest_exception_handlers.cpp
         src/libs/stubs/game_service_stubs.cpp
         src/libs/video_out/video_out_exports.cpp
+        src/libs/agc/agc_exports.cpp
         src/logging/log.cpp
     )
     if(WIN32)

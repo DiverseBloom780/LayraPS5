@@ -24,7 +24,7 @@ Status meanings:
 | Test-only synthetic exports (not default) | 1 |
 | CMake HLE implementation units compiled | 11 |
 
-The summary counts below predate the Cycle 3 audio/pad additions and the three Cycle 4 exception-handler mappings; the device/exception sections are authoritative for those runtime-registered mappings. The current default registry registers 442 HLE exports after the Cycle 15 runtime additions (432 in the Cycle 14 build plus 10 added in Cycle 15). These are bookkeeping numbers, not an ABI total.
+The summary counts below predate the Cycle 3 audio/pad additions and the three Cycle 4 exception-handler mappings; the device/exception sections are authoritative for those runtime-registered mappings. The current default registry registers 465 HLE exports after the Cycle 16 runtime additions (442 after Cycle 15 plus 23 AGC HLE exports added in Cycle 16). These are bookkeeping numbers, not an ABI total.
 
 The classifications describe the candidate implementations, not the total public PS5 ABI. The project does not yet have a complete export database, so the number of exports still missing from LayraPS5 as a whole is unknown.
 
@@ -406,6 +406,45 @@ The same log had four unresolved import hits, now registered:
 `TestInitClusterHandlers` covers `sceSysmoduleLoadModuleInternal`. `LayraPS5HleTests` groups `exports` and
 `registry`, `LayraPS5GuestFsAbiTests` and `LayraPS5KernelFsTests` pass in Release. These are synthetic tests; no
 game was run on this machine.
+
+## Cycle 16 additions (AGC fakelib policy and minimal AGC HLE)
+
+Loader policy (`LayraRuntime::LoadImage`):
+- Guest modules from `fakelib/` whose module stem contains `agc` or `gnm` (case-insensitive) are not loaded: `libSceAgc`, `libSceAgcDriver`, `libSceGnmDriver` and any other Agc/Gnm-named fakelib module. Each skip logs `Skipping fakelib GPU module '<name>' ('<path>') required by '<module>'` and emits a loader diagnostic.
+- `libSceAgc` and `libSceAgcDriver` are also registered HLE library names, so guest copies are HLE-provided and skipped wherever they are found.
+- `libc.prx` and `Ak*.prx` keep their existing load path. Other fakelib modules keep loading; each loaded fakelib module logs `Loaded fakelib module '<name>' from '<path>'`.
+
+PPSA29344 eboot import census: 71 unique NIDs from `libSceAgc` and 6 unique NIDs from `libSceAgcDriver`; every count is 1. The new `src/libs/agc/agc_exports.{h,cpp}` unit registers 23 of them for Gen5 (23 of 23 accepted; default registry total 465):
+
+| NID | Export | Library | Behaviour |
+| --- | --- | --- | --- |
+| `23LRUSvYu1M` | `sceAgcInit` | libSceAgc | Versions 7..13 write `{version, 0}` to the state pointer and return 0; bad pointer or version returns `INVALID_ARGUMENT` or `MEMORY_FAULT` |
+| `2JtWUUiYBXs` | `sceAgcGetRegisterDefaults2` | libSceAgc | Versions 7..13 return a lazily mapped guest pointer to a zeroed placeholder chunk at `0x6FFE00000000`; other versions return 0 |
+| `wRbq6ZjNop4` | `sceAgcGetRegisterDefaults2Internal` | libSceAgc | Same query; separate zeroed placeholder chunk |
+| `BfBDZGbti7A` | `sceAgcGetIsTrinityMode` | libSceAgc | Writes byte 0 (base PS5) to the output pointer; null or unwritable returns `MEMORY_FAULT` |
+| `f3dg2CSgRKY` | `sceAgcCreateShader` | libSceAgc | Null header or code returns `INVALID_ARGUMENT`; otherwise writes the header pointer to `*dst` (when non-null) as a fake shader handle and returns 0. No header relocation or shader register patching (partial) |
+| `dolOmWH+huQ` | `sceAgcGetFusedShaderSize` | libSceAgc | Validates dst/front/back and the GS(4)/GS(6) or HS(5)/HS(7) half pair; writes `registerCount*8` at +0 and alignment 4 at +8 |
+| `D9sr1xGUriE` | `sceAgcCreatePrimState` | libSceAgc | Simplified create: returns 0 for a geometry shader and for empty cx/uc; null geometry shader returns `INVALID_ARGUMENT`. CX/UC register tables are not generated (partial) |
+| `dbOlWdppb4o` | `sceAgcCreateInterpolantMapping2` | libSceAgc | Writes the 32-entry identity table (`0x191+i`, `i`); per-slot pixel-shader remapping is deferred (partial) |
+| `X-Nm5KLREeg` | `sceAgcDriverRegisterOwner` | libSceAgcDriver | Null output returns `INVALID_ARGUMENT`; otherwise writes a fake owner handle (first is 2) |
+| `W5z4eZrjEas` | `sceAgcDriverRegisterResource` | libSceAgcDriver | Writes a fake resource handle (first is 1) when the output is non-null; returns 0 |
+| `UglJIZjGssM` | `sceAgcDriverSubmitDcb` | libSceAgcDriver | Counted no-op returning 0; first call logs packet address, dwords and flags |
+| `AhGvpITrf4M` | `sceAgcDriverAgrSubmitDcb` | libSceAgcDriver | Counted no-op returning 0; first call logs packet fields |
+| `gSRnr79F8tQ` | `sceAgcDriverSubmitAcb` | libSceAgcDriver | Counted no-op returning 0; first call logs queue and packet fields |
+| `Yw0jKSqop+E` | `sceAgcDcbDrawIndexAuto` | libSceAgc | Counted draw no-op returning 0; first call logged |
+| `B+aG9DUnTKA` | `sceAgcDcbDrawIndexOffset` | libSceAgc | Counted draw no-op returning 0; first call logged |
+| `1q1titRBL6o` | `sceAgcDcbDrawIndirect` | libSceAgc | Counted draw no-op returning 0; first call logged |
+| `t1vNu082-jM` | `sceAgcDcbDrawIndexIndirect` | libSceAgc | Counted draw no-op returning 0; first call logged |
+| `k3GhuSNmBLU` | `sceAgcCbDispatch` | libSceAgc | Counted dispatch no-op returning 0; first call logged |
+| `CtB+A9-VxO0` | `sceAgcDcbDispatchIndirect` | libSceAgc | Counted dispatch no-op returning 0; first call logged |
+| `j3EtxFkSIhQ` | `sceAgcAcbDispatchIndirect` | libSceAgc | Counted dispatch no-op returning 0; first call logged |
+| `YUeqkyT7mEQ` | `sceAgcDcbSetFlip` | libSceAgc | Counted flip no-op returning 0; first call logged. This shape has no label pointer; no VideoOut flip is submitted |
+| `h9z6+0hEydk` | `sceAgcSuspendPoint` | libSceAgc | Counted frame-boundary no-op returning 0; first call logged |
+| `wr23dPKyWc0` | `sceAgcCbReleaseMem` | libSceAgc | Counted fence no-op returning 0. When R9 (`Label*`) is non-null and stack `data_sel` is 1/5 (32-bit) or 2/3 (64-bit), the stack `data` value is written to the label immediately |
+
+All 23 log their arguments on first hit (`[AGC]`). The remaining 54 imports stay unregistered (deferred): `sceAgcDriverAddEqEvent` (`w2rJhmD+dsE`, needs kernel event-queue integration), `sceAgcFuseShaderHalves` (`fd5Bp5tGTgo`), `sceAgcGetDataPacketPayloadAddress` (`V++UgBtQhn0`), `sceAgcDebugRaiseException` (`T6xuVw0KUJo`), three unknown NIDs (`-KRzWekV120`, `7Wa3aeJgeVU`, `qj7QZpgr9Uw`), all register/state/predication/marker/branch/nop/jump packet builders and their `GetSize` calls, event write, wait, acquire, release-patch, write-data and DMA calls, and the deferred details of `sceAgcCreatePrimState` and `sceAgcCreateInterpolantMapping2`. A call to a deferred import stops at the unresolved-import trap; no return value is guessed.
+
+Tests: `TestAgcExports` (group `exports`) covers registration, init, owner/resource handles, shader handle, trinity query, register-defaults pointers, fused shader size, interpolant table, prim-state validation, submit/draw/dispatch/flip/suspend counters and immediate label completion. `TestFakelibGpuModulePolicy` (`LayraPS5LoaderTests --fakelib-policy`, CTest `LayraPS5FakelibPolicyTests`) loads a synthetic eboot that depends on fakelib `libSceAgc.sprx`, `libSceAgcDriver.prx`, `libSceGnmDriver.prx`, `libSceAgcHelper.sprx`, `libSceRtc.prx` and `AkAudio.prx`; the GPU modules are absent from `GuestModules`, and `libSceRtc.prx` and `AkAudio.prx` load and initialize. Release build, `LayraPS5HleTests exports`, `--fakelib-policy` and `--guest-libc` pass. No retail software was run on this machine.
 
 ## Licensing
 

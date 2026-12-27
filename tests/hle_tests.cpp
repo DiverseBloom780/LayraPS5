@@ -15,6 +15,7 @@
 #include "libs/libc_internal/libc_internal_exports.h"
 #include "libs/stubs/game_service_stubs.h"
 #include "libs/video_out/video_out_exports.h"
+#include "libs/agc/agc_exports.h"
 #include "logging/log.h"
 #ifdef _WIN32
 #include "core/cpu/cpu_dispatcher.h"
@@ -1175,6 +1176,264 @@ void TestInitClusterHandlers() {
     context.SetReg(HLE::CpuRegister::Rsi, 0x600000000000ULL);
     Require(invoke("8+s5BzZjxSg") == errorValue(memoryFault),
         "PthreadAttrGetaffinity accepted an unwritable mask pointer");
+}
+
+void TestAgcExports() {
+    auto memory = std::make_shared<Core::Memory::NativeVirtualMemory>();
+    HLE::ModuleManager manager;
+    Libs::Agc::AgcExports::RegisterExports(manager);
+    manager.Freeze();
+    Libs::Agc::AgcExports::ResetState();
+    HLE::CpuContext context(*memory, HLE::Generation::Gen5);
+    constexpr uint64_t scratch = 0x21000000;
+    const auto flags = Core::Loader::ProgramHeaderFlags::Read |
+        Core::Loader::ProgramHeaderFlags::Write;
+    memory->Map(scratch, 0x9000, 0, nullptr, 0, flags);
+    const auto invoke = [&](const char* nid) {
+        HLE::ExportedFunction function;
+        Require(manager.TryGetExport(nid, HLE::Generation::Gen5, function),
+            std::string("missing AGC export ") + nid);
+        const auto result = HLE::InvokeHleHandler(function, context);
+        Require(!result.threw, std::string("AGC export threw: ") + nid);
+        return result.guestRax;
+    };
+    const auto errorValue = [](int32_t code) {
+        return static_cast<uint64_t>(static_cast<int64_t>(code));
+    };
+    const int32_t invalidArgument =
+        static_cast<int32_t>(HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+    const int32_t memoryFault =
+        static_cast<int32_t>(HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    const auto writeBytes = [&](uint64_t address, const void* data, size_t size) {
+        Require(memory->TryWrite(address, reinterpret_cast<const uint8_t*>(data), size),
+            "AGC test guest write failed");
+    };
+    const auto readBytes = [&](uint64_t address, void* data, size_t size) {
+        Require(memory->TryRead(address, reinterpret_cast<uint8_t*>(data), size),
+            "AGC test guest read failed");
+    };
+    const auto writeU32 = [&](uint64_t address, uint32_t value) { writeBytes(address, &value, sizeof(value)); };
+    const auto writeU64 = [&](uint64_t address, uint64_t value) { writeBytes(address, &value, sizeof(value)); };
+    const auto writeByte = [&](uint64_t address, uint8_t value) { writeBytes(address, &value, sizeof(value)); };
+    const auto readU32 = [&](uint64_t address) {
+        uint32_t value = 0;
+        readBytes(address, &value, sizeof(value));
+        return value;
+    };
+    const auto readU64 = [&](uint64_t address) {
+        uint64_t value = 0;
+        readBytes(address, &value, sizeof(value));
+        return value;
+    };
+    const auto readByte = [&](uint64_t address) {
+        uint8_t value = 0;
+        readBytes(address, &value, sizeof(value));
+        return value;
+    };
+
+    for (const char* nid : {"23LRUSvYu1M", "2JtWUUiYBXs", "wRbq6ZjNop4", "BfBDZGbti7A",
+                             "f3dg2CSgRKY", "dolOmWH+huQ", "D9sr1xGUriE", "dbOlWdppb4o",
+                             "X-Nm5KLREeg", "W5z4eZrjEas", "UglJIZjGssM", "AhGvpITrf4M",
+                             "gSRnr79F8tQ", "Yw0jKSqop+E", "B+aG9DUnTKA", "1q1titRBL6o",
+                             "t1vNu082-jM", "k3GhuSNmBLU", "CtB+A9-VxO0", "j3EtxFkSIhQ",
+                             "YUeqkyT7mEQ", "h9z6+0hEydk", "wr23dPKyWc0"}) {
+        HLE::ExportedFunction function;
+        Require(manager.TryGetExport(nid, HLE::Generation::Gen5, function),
+            std::string("AGC export was not registered: ") + nid);
+    }
+
+    // sceAgcInit: success writes {version, 0} into the state; bad input fails.
+    const uint64_t stateAddress = scratch + 0x100;
+    context.SetReg(HLE::CpuRegister::Rdi, stateAddress);
+    context.SetReg(HLE::CpuRegister::Rsi, 12);
+    Require(invoke("23LRUSvYu1M") == 0, "sceAgcInit did not succeed for version 12");
+    Require(readU32(stateAddress) == 12 && readU32(stateAddress + 4) == 0,
+        "sceAgcInit did not write {version, 0}");
+    context.SetReg(HLE::CpuRegister::Rsi, 6);
+    Require(invoke("23LRUSvYu1M") == errorValue(invalidArgument),
+        "sceAgcInit accepted an out-of-range version");
+
+    // Driver context registration returns fake handles: owner starts at 2,
+    // resource starts at 1.
+    const uint64_t ownerOut = scratch + 0x200;
+    const uint64_t ownerName = scratch + 0x300;
+    const char ownerText[] = "agc-test-owner";
+    writeBytes(ownerName, ownerText, sizeof(ownerText));
+    context.SetReg(HLE::CpuRegister::Rdi, ownerOut);
+    context.SetReg(HLE::CpuRegister::Rsi, ownerName);
+    Require(invoke("X-Nm5KLREeg") == 0, "sceAgcDriverRegisterOwner failed");
+    const uint32_t ownerHandle = readU32(ownerOut);
+    Require(ownerHandle == 2, "first fake AGC owner handle was not 2");
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    Require(invoke("X-Nm5KLREeg") == errorValue(invalidArgument),
+        "sceAgcDriverRegisterOwner accepted a null output pointer");
+
+    const uint64_t resourceOut = scratch + 0x210;
+    context.SetReg(HLE::CpuRegister::Rdi, resourceOut);
+    context.SetReg(HLE::CpuRegister::Rsi, ownerHandle);
+    context.SetReg(HLE::CpuRegister::Rdx, 0x50000000);
+    context.SetReg(HLE::CpuRegister::Rcx, 0x10000);
+    context.SetReg(HLE::CpuRegister::R8, ownerName);
+    context.SetReg(HLE::CpuRegister::R9, 1);
+    Require(invoke("W5z4eZrjEas") == 0, "sceAgcDriverRegisterResource failed");
+    Require(readU32(resourceOut) == 1, "first fake AGC resource handle was not 1");
+
+    // sceAgcCreateShader returns the header pointer as a fake handle.
+    const uint64_t shaderOut = scratch + 0x220;
+    const uint64_t header = scratch + 0x1000;
+    const uint64_t shaderCode = scratch + 0x2000;
+    context.SetReg(HLE::CpuRegister::Rdi, shaderOut);
+    context.SetReg(HLE::CpuRegister::Rsi, header);
+    context.SetReg(HLE::CpuRegister::Rdx, shaderCode);
+    Require(invoke("f3dg2CSgRKY") == 0, "sceAgcCreateShader failed");
+    Require(readU64(shaderOut) == header,
+        "sceAgcCreateShader did not write the header pointer as the fake handle");
+    context.SetReg(HLE::CpuRegister::Rsi, 0);
+    Require(invoke("f3dg2CSgRKY") == errorValue(invalidArgument),
+        "sceAgcCreateShader accepted a null header");
+
+    // Query shapes write guest outputs.
+    const uint64_t trinityOut = scratch + 0x230;
+    writeByte(trinityOut, 0x7F);
+    context.SetReg(HLE::CpuRegister::Rdi, trinityOut);
+    Require(invoke("BfBDZGbti7A") == 0, "sceAgcGetIsTrinityMode failed");
+    Require(readByte(trinityOut) == 0, "sceAgcGetIsTrinityMode did not write 0 for base PS5");
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    Require(invoke("BfBDZGbti7A") == errorValue(memoryFault),
+        "sceAgcGetIsTrinityMode accepted a null output pointer");
+
+    context.SetReg(HLE::CpuRegister::Rdi, 12);
+    const uint64_t publicDefaults = invoke("2JtWUUiYBXs");
+    Require(publicDefaults != 0, "sceAgcGetRegisterDefaults2 returned null for version 12");
+    uint8_t probe[8]{};
+    Require(memory->TryRead(publicDefaults, probe, sizeof(probe)),
+        "sceAgcGetRegisterDefaults2 returned an unreadable pointer");
+    context.SetReg(HLE::CpuRegister::Rdi, 13);
+    const uint64_t internalDefaults = invoke("wRbq6ZjNop4");
+    Require(internalDefaults != 0 && internalDefaults != publicDefaults,
+        "sceAgcGetRegisterDefaults2Internal did not return a separate placeholder chunk");
+    context.SetReg(HLE::CpuRegister::Rdi, 3);
+    Require(invoke("2JtWUUiYBXs") == 0,
+        "sceAgcGetRegisterDefaults2 accepted an unsupported version");
+
+    const uint64_t front = scratch + 0x3000;
+    const uint64_t back = scratch + 0x3100;
+    const uint64_t sizeOut = scratch + 0x240;
+    writeByte(front + 0x5A, 4); // GS front half
+    writeByte(back + 0x5A, 6);  // GS back half
+    writeByte(back + 0x5C, 8);  // register count
+    context.SetReg(HLE::CpuRegister::Rdi, sizeOut);
+    context.SetReg(HLE::CpuRegister::Rsi, front);
+    context.SetReg(HLE::CpuRegister::Rdx, back);
+    Require(invoke("dolOmWH+huQ") == 0, "sceAgcGetFusedShaderSize failed");
+    Require(readU64(sizeOut) == 64, "fused shader image size was not registerCount*8");
+    Require(readU64(sizeOut + 8) == 4, "fused shader image alignment was not 4");
+    writeByte(back + 0x5A, 2);
+    Require(invoke("dolOmWH+huQ") == errorValue(invalidArgument),
+        "sceAgcGetFusedShaderSize accepted a non-fused shader pair");
+
+    // Create shapes write their fixed outputs without GPU work.
+    const uint64_t interpolantOut = scratch + 0x4000;
+    context.SetReg(HLE::CpuRegister::Rdi, interpolantOut);
+    context.SetReg(HLE::CpuRegister::Rsi, 0);
+    context.SetReg(HLE::CpuRegister::Rdx, 0);
+    Require(invoke("dbOlWdppb4o") == 0, "sceAgcCreateInterpolantMapping2 failed");
+    Require(readU32(interpolantOut) == 0x191 && readU32(interpolantOut + 4) == 0 &&
+            readU32(interpolantOut + 8) == 0x192,
+        "sceAgcCreateInterpolantMapping2 did not write the identity table");
+    context.SetReg(HLE::CpuRegister::Rdi, scratch + 0x5000);
+    context.SetReg(HLE::CpuRegister::Rsi, scratch + 0x5100);
+    context.SetReg(HLE::CpuRegister::Rdx, 0);
+    context.SetReg(HLE::CpuRegister::Rcx, scratch + 0x5200);
+    context.SetReg(HLE::CpuRegister::R8, 2);
+    Require(invoke("D9sr1xGUriE") == 0, "sceAgcCreatePrimState failed with a geometry shader");
+    context.SetReg(HLE::CpuRegister::Rcx, 0);
+    Require(invoke("D9sr1xGUriE") == errorValue(invalidArgument),
+        "sceAgcCreatePrimState accepted a null geometry shader");
+
+    // Submission shapes are counted no-ops returning 0.
+    const uint64_t packet = scratch + 0x6000;
+    writeU64(packet, scratch + 0x7000);
+    writeU32(packet + 8, 12);
+    writeByte(packet + 0x0C, 1);
+    context.SetReg(HLE::CpuRegister::Rdi, packet);
+    Require(invoke("UglJIZjGssM") == 0, "sceAgcDriverSubmitDcb failed");
+    context.SetReg(HLE::CpuRegister::Rdi, packet);
+    Require(invoke("AhGvpITrf4M") == 0, "sceAgcDriverAgrSubmitDcb failed");
+    context.SetReg(HLE::CpuRegister::Rdi, 2);
+    context.SetReg(HLE::CpuRegister::Rsi, packet);
+    Require(invoke("gSRnr79F8tQ") == 0, "sceAgcDriverSubmitAcb failed");
+    auto stats = Libs::Agc::AgcExports::GetStats();
+    Require(stats.submissions == 3, "submit shapes were not counted");
+
+    const uint64_t commandBuffer = scratch + 0x7000;
+    context.SetReg(HLE::CpuRegister::Rdi, commandBuffer);
+    context.SetReg(HLE::CpuRegister::Rsi, 3);
+    context.SetReg(HLE::CpuRegister::Rdx, 0);
+    Require(invoke("Yw0jKSqop+E") == 0, "sceAgcDcbDrawIndexAuto failed");
+    context.SetReg(HLE::CpuRegister::Rdi, commandBuffer);
+    context.SetReg(HLE::CpuRegister::Rsi, 0);
+    context.SetReg(HLE::CpuRegister::Rdx, 3);
+    context.SetReg(HLE::CpuRegister::Rcx, 0);
+    Require(invoke("B+aG9DUnTKA") == 0, "sceAgcDcbDrawIndexOffset failed");
+    context.SetReg(HLE::CpuRegister::Rdi, commandBuffer);
+    context.SetReg(HLE::CpuRegister::Rsi, 16);
+    context.SetReg(HLE::CpuRegister::Rdx, 0);
+    Require(invoke("1q1titRBL6o") == 0, "sceAgcDcbDrawIndirect failed");
+    context.SetReg(HLE::CpuRegister::Rdi, commandBuffer);
+    context.SetReg(HLE::CpuRegister::Rsi, 16);
+    context.SetReg(HLE::CpuRegister::Rdx, 0);
+    Require(invoke("t1vNu082-jM") == 0, "sceAgcDcbDrawIndexIndirect failed");
+
+    context.SetReg(HLE::CpuRegister::Rdi, commandBuffer);
+    context.SetReg(HLE::CpuRegister::Rsi, 1);
+    context.SetReg(HLE::CpuRegister::Rdx, 2);
+    context.SetReg(HLE::CpuRegister::Rcx, 3);
+    context.SetReg(HLE::CpuRegister::R8, 0);
+    Require(invoke("k3GhuSNmBLU") == 0, "sceAgcCbDispatch failed");
+    context.SetReg(HLE::CpuRegister::Rdi, commandBuffer);
+    context.SetReg(HLE::CpuRegister::Rsi, 0);
+    context.SetReg(HLE::CpuRegister::Rdx, 0);
+    Require(invoke("CtB+A9-VxO0") == 0, "sceAgcDcbDispatchIndirect failed");
+    context.SetReg(HLE::CpuRegister::Rdi, commandBuffer);
+    context.SetReg(HLE::CpuRegister::Rsi, scratch + 0x7100);
+    context.SetReg(HLE::CpuRegister::Rdx, 0);
+    Require(invoke("j3EtxFkSIhQ") == 0, "sceAgcAcbDispatchIndirect failed");
+
+    context.SetReg(HLE::CpuRegister::Rdi, commandBuffer);
+    context.SetReg(HLE::CpuRegister::Rsi, 0x100);
+    context.SetReg(HLE::CpuRegister::Rdx, 0);
+    context.SetReg(HLE::CpuRegister::Rcx, 0);
+    context.SetReg(HLE::CpuRegister::R8, 0xABCD);
+    Require(invoke("YUeqkyT7mEQ") == 0, "sceAgcDcbSetFlip failed");
+    context.SetReg(HLE::CpuRegister::Rdi, commandBuffer);
+    context.SetReg(HLE::CpuRegister::Rsi, 0);
+    Require(invoke("h9z6+0hEydk") == 0, "sceAgcSuspendPoint failed");
+    stats = Libs::Agc::AgcExports::GetStats();
+    Require(stats.draws == 4 && stats.dispatches == 3 && stats.flips == 1 &&
+            stats.suspendPoints == 1,
+        "draw/dispatch/flip/suspend shapes were not counted");
+
+    // Fence shape: sceAgcCbReleaseMem completes an explicit label immediately.
+    const uint64_t label = scratch + 0x7200;
+    const uint64_t stack = scratch + 0x8000;
+    writeU64(label, 0);
+    writeU64(stack + 8, 2);  // data_sel: 64-bit data write
+    writeU64(stack + 16, 0x123456789ABCDEF0ULL);
+    context.SetReg(HLE::CpuRegister::Rsp, stack);
+    context.SetReg(HLE::CpuRegister::Rdi, commandBuffer);
+    context.SetReg(HLE::CpuRegister::Rsi, 1);
+    context.SetReg(HLE::CpuRegister::Rdx, 0);
+    context.SetReg(HLE::CpuRegister::Rcx, 0);
+    context.SetReg(HLE::CpuRegister::R8, 0);
+    context.SetReg(HLE::CpuRegister::R9, label);
+    Require(invoke("wr23dPKyWc0") == 0, "sceAgcCbReleaseMem failed");
+    Require(readU64(label) == 0x123456789ABCDEF0ULL,
+        "sceAgcCbReleaseMem did not complete the label immediately");
+    stats = Libs::Agc::AgcExports::GetStats();
+    Require(stats.releaseMemCalls == 1 && stats.labelsCompleted == 1,
+        "release label completion was not counted");
+    Libs::Agc::AgcExports::ResetState();
 }
 
 void TestPthreadRwlock() {
@@ -4162,6 +4421,7 @@ int main(int argc, char** argv) {
         if (selected == "all" || selected == "abi") TestAbiAndGuestMemory();
         if (selected == "all" || selected == "exports") TestRegisteredExports();
         if (selected == "all" || selected == "exports") TestInitClusterHandlers();
+        if (selected == "all" || selected == "exports") TestAgcExports();
         if (selected == "all" || selected == "exports" || selected == "rwlock") TestPthreadRwlock();
         if (selected == "all" || selected == "exports") TestPthreadMutexRecursion();
         if (selected == "all" || selected == "exports") TestKernelFileExports();

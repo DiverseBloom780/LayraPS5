@@ -1300,6 +1300,67 @@ void TestGuestLibcPrxLoading() {
     std::filesystem::remove_all(faultRoot, ignored);
 }
 
+void TestFakelibGpuModulePolicy() {
+    using Runtime::ExecutionOutcome;
+    using Loader::GuestModuleState;
+    const auto root = std::filesystem::current_path() / "layra_fakelib_gpu_policy";
+    std::error_code ignored;
+    std::filesystem::remove_all(root, ignored);
+    std::filesystem::create_directories(root / "fakelib");
+    try {
+        // GPU libraries in fakelib/ must never load as guest modules, even
+        // when the eboot lists them as needed modules.
+        WriteMultiModuleFixture(root / "fakelib" / "libSceAgc.sprx",
+            MakeGuestModuleElf({{}, "agc_export", {}, false, 1}));
+        WriteMultiModuleFixture(root / "fakelib" / "libSceAgcDriver.prx",
+            MakeGuestModuleElf({{}, "agc_driver_export", {}, false, 2}));
+        WriteMultiModuleFixture(root / "fakelib" / "libSceGnmDriver.prx",
+            MakeGuestModuleElf({{}, "gnm_driver_export", {}, false, 3}));
+        WriteMultiModuleFixture(root / "fakelib" / "libSceAgcHelper.sprx",
+            MakeGuestModuleElf({{}, "agc_helper_export", {}, false, 4}));
+        // Non-GPU fakelib modules keep loading: libSceRtc stands in for
+        // "other" libraries and AkAudio.prx for the Ak*.prx audio modules.
+        WriteMultiModuleFixture(root / "fakelib" / "libSceRtc.prx",
+            MakeGuestModuleElf({{}, "rtc_export", {}, false, 5}));
+        WriteMultiModuleFixture(root / "fakelib" / "AkAudio.prx",
+            MakeGuestModuleElf({{}, "ak_export", {}, false, 6}));
+        const auto mainPath = root / "eboot.bin";
+        WriteMultiModuleFixture(mainPath, MakeGuestModuleElf(
+            {{"libSceAgc.sprx", "libSceAgcDriver.prx", "libSceGnmDriver.prx",
+              "libSceAgcHelper.sprx", "libSceRtc.prx", "AkAudio.prx"},
+             {}, {"WB66evu8bsU", "WB66evu8bsU"}, true, 0}));
+
+        auto runtime = Runtime::LayraRuntime::CreateDefault();
+        runtime->SetModuleSearchPaths({root.string()});
+        const auto result = runtime->RunDetailed(mainPath.string());
+        Require(result.outcome == ExecutionOutcome::GuestReturned,
+            "fakelib policy title layout did not complete: " + result.diagnostic);
+        const auto modules = runtime->GuestModules();
+        const auto findModule = [&](const std::string& name) {
+            return std::find_if(modules.begin(), modules.end(),
+                [&](const auto& module) { return module.name == name; });
+        };
+        for (const char* skipped : {"libSceAgc.sprx", "libSceAgcDriver.prx",
+                                    "libSceGnmDriver.prx", "libSceAgcHelper.sprx"}) {
+            Require(findModule(skipped) == modules.end(),
+                std::string("fakelib GPU module was loaded: ") + skipped);
+        }
+        for (const char* loaded : {"libSceRtc.prx", "AkAudio.prx"}) {
+            const auto module = findModule(loaded);
+            Require(module != modules.end() && module->state == GuestModuleState::Initialized,
+                std::string("non-GPU fakelib module was not loaded: ") + loaded);
+            Require(module->sourcePath.parent_path().filename().string() == "fakelib",
+                std::string("loaded module did not come from fakelib/: ") + loaded);
+        }
+        runtime.reset();
+        RequireGuestImageReleased();
+    } catch (...) {
+        std::filesystem::remove_all(root, ignored);
+        throw;
+    }
+    std::filesystem::remove_all(root, ignored);
+}
+
 constexpr uint64_t kProcParamTestMainBase = 0x0000000800000000ULL;
 constexpr uint64_t kProcParamTestBlockOffset = 0x900;
 constexpr uint64_t kProcParamTestMarkerOffset = 0xE00;
@@ -3645,6 +3706,11 @@ int main(int argc, char** argv) {
         if (argc > 1 && std::string(argv[1]) == "--guest-libc") {
             TestGuestLibcPrxLoading();
             std::cout << "LayraPS5 guest libc.prx loading test passed.\n";
+            return 0;
+        }
+        if (argc > 1 && std::string(argv[1]) == "--fakelib-policy") {
+            TestFakelibGpuModulePolicy();
+            std::cout << "LayraPS5 fakelib GPU module policy test passed.\n";
             return 0;
         }
         if (argc > 1 && std::string(argv[1]) == "--kernel-proc-param") {

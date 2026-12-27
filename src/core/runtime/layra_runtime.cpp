@@ -14,6 +14,7 @@
 #include "../../libs/libc_internal/libc_internal_exports.h"
 #include "../../libs/stubs/game_service_stubs.h"
 #include "../../libs/video_out/video_out_exports.h"
+#include "../../libs/agc/agc_exports.h"
 #include "../../libs/audio/audio_out_exports.h"
 #include "../../libs/pad/pad_exports.h"
 #include "../audio/audio_out_service.h"
@@ -122,6 +123,9 @@ std::shared_ptr<LayraRuntime> LayraRuntime::CreateDefault(RuntimeOptions options
     // service paths are covered by focused tests; GNM and stdio remain
     // withheld.
     Libs::VideoOut::VideoOutExports::RegisterExports(*mm);
+    // AGC HLE stubs: init/query/create shapes return fake handles and
+    // submission shapes are counted no-ops. No GPU work is executed.
+    Libs::Agc::AgcExports::RegisterExports(*mm);
     Libs::Audio::AudioOutExports::RegisterExports(*mm, audioOut);
     Libs::Pad::PadExports::RegisterExports(*mm, pad);
     if (graphics && options.enableTestGraphicsExports) {
@@ -510,6 +514,23 @@ LayraRuntime::LoadedProcess LayraRuntime::LoadImage(const std::string& ebootPath
         return stem.rfind("libsce", 0) == 0 || stem == "libkernel" || stem == "libc" ||
             stem == "libpthread" || stem == "libm" || stem == "libstdc++";
     };
+    auto isFakelibPath = [](const std::filesystem::path& candidate) {
+        for (const auto& part : candidate) {
+            std::string component = part.string();
+            std::transform(component.begin(), component.end(), component.begin(),
+                [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (component == "fakelib") return true;
+        }
+        return false;
+    };
+    // GPU libraries stay HLE-only. Any fakelib module whose name carries
+    // Agc or Gnm (libSceAgc, libSceAgcDriver, libSceGnmDriver, ...) is not
+    // loaded as a guest module. libc.prx and Ak*.prx audio modules keep their
+    // existing load path.
+    auto isFakelibGpuModuleName = [&](const std::string& name) {
+        const std::string stem = moduleStem(name);
+        return stem.find("agc") != std::string::npos || stem.find("gnm") != std::string::npos;
+    };
     auto dependencyComponent = [](const std::string& name, std::filesystem::path& component) {
         component = std::filesystem::path(name);
         return !name.empty() && !component.is_absolute() && !component.has_parent_path() &&
@@ -633,6 +654,23 @@ LayraRuntime::LoadedProcess LayraRuntime::LoadImage(const std::string& ebootPath
         };
         for (const auto& dependency : needed) {
             const bool guestLibcDependency = guestLibcLoaded && moduleStem(dependency) == "libc";
+            // Loader policy: skip fakelib GPU modules by name. This runs before
+            // the HLE/system branches so each skipped module is logged by name
+            // with the fakelib file that was rejected.
+            if (!guestLibcDependency && isFakelibGpuModuleName(dependency)) {
+                const auto located = findDependencyFile(dependency);
+                if (located && isFakelibPath(*located)) {
+                    LOG_INFO("MODULE", "Skipping fakelib GPU module '" + dependency +
+                        "' ('" + located->string() + "') required by '" + moduleName +
+                        "'; GPU libraries are HLE-only.");
+                    EmitDiagnostic("loader", "module", "fakelib GPU module skipped", {
+                        {"module", moduleName},
+                        {"dependency", dependency},
+                        {"path", located->string()},
+                    });
+                    continue;
+                }
+            }
             if (isHleLibrary(dependency) && !guestLibcDependency) {
                 LOG_INFO("MODULE", "Dependency '" + dependency + "' of '" + moduleName + "' provided by HLE.");
                 continue;
@@ -711,6 +749,16 @@ LayraRuntime::LoadedProcess LayraRuntime::LoadImage(const std::string& ebootPath
             const std::string loadedPathKey = normalizedPath(pending.path);
             const std::string loadedModuleName = module.name;
             const bool systemModule = isSystemModule(pending.path.filename().string());
+            if (isFakelibPath(pending.path)) {
+                // Non-GPU fakelib modules keep loading as before; log each one
+                // so per-library decisions can be made later.
+                LOG_INFO("MODULE", "Loaded fakelib module '" + pending.path.filename().string() +
+                    "' from '" + pending.path.string() + "'.");
+                EmitDiagnostic("loader", "module", "fakelib module loaded", {
+                    {"module", pending.path.filename().string()},
+                    {"path", pending.path.string()},
+                });
+            }
             guestModules_.Add(std::move(module));
             Loader::ModuleRegistry::Instance().RegisterModule(
                 pending.path.string(), image, false, systemModule);
