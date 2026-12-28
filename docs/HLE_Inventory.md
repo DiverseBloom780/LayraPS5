@@ -343,7 +343,7 @@ The following handlers are now registered in `src/libs/kernel/kernel_exports.cpp
 | `EI-5-jlq2dE` | `scePthreadGetthreadid` | libKernel | Returns the calling guest thread id |
 | `3eqs37G74-s` | `pthread_getthreadid_np` | libKernel | Same as `scePthreadGetthreadid` |
 | `a2P9wYGeZvc` | `pthread_setprio` | libKernel | Records the priority per thread handle; handle 0 returns `EINVAL` (22); the scheduler does not use priorities yet |
-| `geDaqgH9lTg` | `scePthreadKeyCreate` | libKernel | Allocates a 1-based key (max 512) and stores the destructor address; returns SCE errors |
+| `geDaqgH9lTg` | `scePthreadKeyCreate` | libKernel | Allocates a 0-based key (max 512, first key 0) and stores the destructor address; returns SCE errors |
 | `mqULNdimTn0` | `pthread_key_create` | libKernel | Same core; returns POSIX errno values |
 | `PrdHuuDekhY` | `scePthreadKeyDelete` | libKernel | Frees the key and erases values stored under it; returns SCE errors |
 | `6BpEZuDT7YI` | `pthread_key_delete` | libKernel | Same core; returns POSIX errno values |
@@ -497,9 +497,18 @@ libSceAjm exports added in `src/libs/kernel/runtime_compat_exports.h` (Gen5, def
 
 Differences from shadPS4/SharpEmu kept for reference: shadPS4 rejects codecs above `0x16` and reserved != 0, tracks registered codecs (`0x80930009` ALREADY_REGISTERED, `0x8093000A` NOT_REGISTERED) and returns errors from unregister/finalize; SharpEmu tracks per-context codec sets with `0x80930009` and validates the context in finalize/unregister. Kyty is the PS5 reference and its simpler shape is used. The 60 s PPSA03130 hang after these traps was cancelled by the user; this fix only removes the unresolved traps and has not been rerun against the title.
 
-Other log runs have no new code-fixable blocker: PPSA05366, PPSA29344, PPSA23226 and PPSA16527 guest null/global faults; PPSA10635 and PPSA03016 `SELF header signature is not recognized`; PPSA14240 missing guest dependency `libRenoirCore.PS5`. These remain deferred.
+Other log runs: PPSA29344 and PPSA16527 fault dumps are analyzed in Cycle 19; PPSA05366 and PPSA23226 guest null/global faults; PPSA10635 and PPSA03016 `SELF header signature is not recognized`; PPSA14240 missing guest dependency `libRenoirCore.PS5`. These remain deferred.
 
 Tests: `LayraPS5RecompilerTests.exe vex_gaps` covers the three reached encodings (metadata and execution); `LayraPS5HleTests.exe exports` covers register/unregister/finalize success and error paths plus reset clearing. Release build and focused tests pass. No retail software was run.
+
+## Cycle 19 additions (pthread key numbering from PPSA16527 trace; fault-dump review)
+
+Fault-dump review of the two remaining runs in `LayraPS5.log`:
+
+- PPSA16527 SpongeBob SquarePants: The Cosmic Shake (guest fault at RIP `0x801d3d0d2`, block `0x801d3d0bf`, `mov rax, [r15]` with `r15=0`, read at address 0, registers `r12=0x4000dffdd0`, `rbx=0x4380dff800`). Its 256-entry HLE trace (entries `#8321`-`#8576`) is mostly `scePthreadSelf`/`scePthreadMutexLock`/`scePthreadMutexUnlock` traffic, with two `_write` calls (lengths `0x2f` and `0x7c`, both returning the length), two `sceKernelBatchMap` calls returning 0, and `scePthreadGetspecific(0)` returning 0 followed by `scePthreadSetspecific(0, 0x4000dffdd0)` returning `0xffffffff80020003` (INVALID_ARGUMENT). The failure is key 0: Layra's thread-specific keys were 1-based (first key 1) and rejected key 0, while shadPS4 (`pthread_spec.cpp`), KytyPS5 (`pthread.cpp`) and SharpEmu (`KernelPthreadExtendedCompatExports.cs`) all hand out 0 as the first key. `scePthreadKeyCreate`/`pthread_key_create` now allocate 0-based keys 0..511, and delete/get/set use the same 0-based range; out-of-range or unallocated keys still return `INVALID_ARGUMENT`/`EINVAL` and get returns 0. The key-0 create/get/set/delete/reuse test in `TestPthreadKeysAndTimedwait` now expects key 0. Whether this removes the guest fault is unverified; the next run is needed.
+- PPSA29344 Beast of Reincarnation (guest fault at RIP `0x80012668c`, block `0x800126667`, `mov [rdi+0x10], rbx` with `rdi=0` loaded from `[0x80933F900]`). This run started after the PPSA03390 crash, so it also exercises the per-run state reset (including direct memory). The log shows fakelib `libSceAgcDriver`/`libSceAgc` skipped, `libc.prx`, `libSceRtc.sprx` and `libSceNpCppWebApi.prx` loaded and their `DT_INIT` initializers run, then the guest fault in main. The 256-entry trace (`#5182`-`#5437`) has mutex/self traffic, 15 mutex attr/init sequences, three `sceKernelCreateEventFlag` calls returning 0, two `sceKernelBatchMap` calls returning 0, and two `_write` calls returning their lengths; no HLE call in that window returns an error. Four earlier hits of unresolved NID `ZVw46bsasAk` (the same common unresolved import also seen in other title runs) appear in the run but are not in the final trace window. No direct-memory error or reset failure appears in the log. The null global `[0x80933F900]` is guest state; no small code fix is proven, so this fault stays deferred.
+
+Tests: `LayraPS5HleTests.exe exports` includes the updated 0-based key cases. Build and focused tests pass; no retail software was run.
 
 ## Licensing
 

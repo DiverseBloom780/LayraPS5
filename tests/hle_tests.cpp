@@ -3909,8 +3909,8 @@ void TestPthreadKeysAndTimedwait() {
     context.SetReg(HLE::CpuRegister::Rsi, 0x1234);
     Require(invoke("geDaqgH9lTg") == 0, "scePthreadKeyCreate failed");
     uint32_t key = 0;
-    Require(memory->TryRead(keySlot, reinterpret_cast<uint8_t*>(&key), sizeof(key)) && key == 1,
-        "scePthreadKeyCreate did not write key 1");
+    Require(memory->TryRead(keySlot, reinterpret_cast<uint8_t*>(&key), sizeof(key)) && key == 0,
+        "scePthreadKeyCreate did not write key 0");
     context.SetReg(HLE::CpuRegister::Rdi, key);
     Require(invoke("eoht7mQOCmo") == 0, "scePthreadGetspecific did not start null");
     context.SetReg(HLE::CpuRegister::Rdi, key);
@@ -3922,7 +3922,7 @@ void TestPthreadKeysAndTimedwait() {
     context.SetReg(HLE::CpuRegister::Rsi, 0x55);
     Require(invoke("WrOLvHU0yQM") == 0, "pthread_setspecific failed");
     Require(invoke("eoht7mQOCmo") == 0x55, "pthread_setspecific did not store the value");
-    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    context.SetReg(HLE::CpuRegister::Rdi, 999);
     context.SetReg(HLE::CpuRegister::Rsi, 0x55);
     Require(invoke("WrOLvHU0yQM") == 22, "pthread_setspecific did not return EINVAL");
     context.SetReg(HLE::CpuRegister::Rdi, 999);
@@ -3936,11 +3936,15 @@ void TestPthreadKeysAndTimedwait() {
     context.SetReg(HLE::CpuRegister::Rdi, key);
     Require(invoke("PrdHuuDekhY") == invalidArgument,
         "scePthreadKeyDelete accepted an unknown key");
+    context.SetReg(HLE::CpuRegister::Rdi, key);
+    context.SetReg(HLE::CpuRegister::Rsi, 0x55);
+    Require(invoke("+BzXYkqYeLE") == invalidArgument,
+        "scePthreadSetspecific accepted the deleted key 0");
     context.SetReg(HLE::CpuRegister::Rdi, keySlot);
     Require(invoke("mqULNdimTn0") == 0, "pthread_key_create failed");
     uint32_t recreated = 0;
     Require(memory->TryRead(keySlot, reinterpret_cast<uint8_t*>(&recreated), sizeof(recreated)) &&
-            recreated == 1, "pthread_key_create did not reuse key slot 1");
+            recreated == 0, "pthread_key_create did not reuse key slot 0");
     context.SetReg(HLE::CpuRegister::Rdi, recreated);
     Require(invoke("0-KXaS70xy4") == 0,
         "a recreated key exposed a value from the deleted key generation");

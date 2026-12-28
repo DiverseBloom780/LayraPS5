@@ -137,7 +137,8 @@ constexpr int kPosixEagain = 35;
 constexpr int kPosixEtimedout = 60;
 
 // POSIX thread-specific data (pthread_key_create and pthread_*specific).
-// A key is a 1-based slot number written to guest memory as a 32-bit int.
+// A key is a 0-based slot number written to guest memory as a 32-bit int
+// (shadPS4, KytyPS5 and SharpEmu all hand out 0 as the first key).
 // Each created key carries a sequence number, so values stored under a
 // deleted key generation are ignored. Destructor callbacks are recorded but
 // not run yet: worker teardown has no guest-code re-entry hook.
@@ -2069,23 +2070,25 @@ int KernelExports::PthreadKeyCreateCore(HLE::CpuContext& ctx, bool posixStyle) {
     const uint64_t destructor = ctx[HLE::CpuRegister::Rsi];
     if (keyAddress == 0)
         return fail(HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_INVALID_ARGUMENT, kPosixEinval);
+    bool allocated = false;
     uint32_t createdKey = 0;
     {
         std::lock_guard<std::mutex> lock(g_pthreadKeyMutex);
         for (uint32_t index = 0; index < kMaxPthreadKeys; ++index) {
             if (g_pthreadKeys[index].sequence != 0) continue;
-            createdKey = index + 1;
+            createdKey = index;
             g_pthreadKeys[index].destructor = destructor;
             g_pthreadKeys[index].sequence = ++g_pthreadKeySequence;
+            allocated = true;
             break;
         }
     }
-    if (createdKey == 0)
+    if (!allocated)
         return fail(HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_TRY_AGAIN, kPosixEagain);
     if (!ctx.Memory().TryWrite(keyAddress,
             reinterpret_cast<const uint8_t*>(&createdKey), sizeof(createdKey))) {
         std::lock_guard<std::mutex> lock(g_pthreadKeyMutex);
-        g_pthreadKeys[createdKey - 1] = {};
+        g_pthreadKeys[createdKey] = {};
         return fail(HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT, kPosixEfault);
     }
     return ReturnOk(ctx);
@@ -2105,13 +2108,13 @@ int KernelExports::PthreadKeyDeleteCore(HLE::CpuContext& ctx, bool posixStyle) {
         return ReturnError(ctx, result);
     };
     const uint32_t key = static_cast<uint32_t>(ctx[HLE::CpuRegister::Rdi]);
-    if (key == 0 || key > kMaxPthreadKeys)
+    if (key >= kMaxPthreadKeys)
         return fail(HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_INVALID_ARGUMENT, kPosixEinval);
     {
         std::lock_guard<std::mutex> lock(g_pthreadKeyMutex);
-        if (g_pthreadKeys[key - 1].sequence == 0)
+        if (g_pthreadKeys[key].sequence == 0)
             return fail(HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_INVALID_ARGUMENT, kPosixEinval);
-        g_pthreadKeys[key - 1] = {};
+        g_pthreadKeys[key] = {};
         for (auto& thread : g_pthreadSpecific) thread.second.erase(key);
     }
     return ReturnOk(ctx);
@@ -2128,9 +2131,9 @@ int KernelExports::PosixPthreadKeyDelete(HLE::CpuContext& ctx) {
 int KernelExports::PthreadGetspecific(HLE::CpuContext& ctx) {
     const uint32_t key = static_cast<uint32_t>(ctx[HLE::CpuRegister::Rdi]);
     uint64_t value = 0;
-    if (key != 0 && key <= kMaxPthreadKeys) {
+    if (key < kMaxPthreadKeys) {
         std::lock_guard<std::mutex> lock(g_pthreadKeyMutex);
-        const uint64_t sequence = g_pthreadKeys[key - 1].sequence;
+        const uint64_t sequence = g_pthreadKeys[key].sequence;
         if (sequence != 0) {
             const auto thread = g_pthreadSpecific.find(CurrentGuestThread());
             if (thread != g_pthreadSpecific.end()) {
@@ -2151,11 +2154,11 @@ int KernelExports::PthreadSetspecificCore(HLE::CpuContext& ctx, bool posixStyle)
     };
     const uint32_t key = static_cast<uint32_t>(ctx[HLE::CpuRegister::Rdi]);
     const uint64_t value = ctx[HLE::CpuRegister::Rsi];
-    if (key == 0 || key > kMaxPthreadKeys)
+    if (key >= kMaxPthreadKeys)
         return fail(HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_INVALID_ARGUMENT, kPosixEinval);
     {
         std::lock_guard<std::mutex> lock(g_pthreadKeyMutex);
-        const uint64_t sequence = g_pthreadKeys[key - 1].sequence;
+        const uint64_t sequence = g_pthreadKeys[key].sequence;
         if (sequence == 0)
             return fail(HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_INVALID_ARGUMENT, kPosixEinval);
         g_pthreadSpecific[CurrentGuestThread()][key] = PthreadSpecificValue{sequence, value};
