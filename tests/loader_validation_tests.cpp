@@ -4055,8 +4055,8 @@ void TestPthreadOnceRuntime() {
             "could not read the pthread_once module counter/control state");
         Require(counter == 1,
             "scePthreadOnce ran the initializer " + std::to_string(counter) + " times instead of once");
-        Require(controlState == 2,
-            "scePthreadOnce did not leave the control block in the done state");
+        Require(controlState == 1,
+            "scePthreadOnce did not leave the control block in Done (1)");
         memory.reset();
         runtime.reset();
     } catch (...) {

@@ -37,6 +37,8 @@
 #include <stdexcept>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <thread>
 
 namespace {
@@ -923,6 +925,40 @@ void TestPsNidAndDynamicStubs() {
     Require(stubs.Size() == 0, "dynamic stub registry size did not reset");
 }
 
+class PthreadOnceTestScheduler final : public HLE::IGuestThreadScheduler {
+public:
+    std::mutex gate;
+    std::condition_variable cv;
+    bool started = false;
+    bool release = false;
+    std::atomic<int> initCalls{0};
+
+    void RegisterGuestThreadContext(uint64_t, HLE::CpuContext*) override {}
+    uint64_t AllocateThreadHandle() override { return 0; }
+    uint64_t RegisterMainThread(HLE::CpuContext*) override { return 0; }
+    bool TryStartThread(HLE::CpuContext&, const HLE::GuestThreadStartRequest&, std::string&) override {
+        return false;
+    }
+    bool TryJoinThread(HLE::CpuContext&, uint64_t, uint64_t&, std::string&) override { return false; }
+    bool TryRaiseGuestException(HLE::CpuContext&, uint64_t, uint64_t, int, std::string&) override {
+        return false;
+    }
+    bool TryCallGuestFunction(HLE::CpuContext&, uint64_t, uint64_t, std::string&) override {
+        ++initCalls;
+        {
+            std::lock_guard<std::mutex> lock(gate);
+            started = true;
+        }
+        cv.notify_all();
+        std::unique_lock<std::mutex> lock(gate);
+        cv.wait(lock, [&] { return release; });
+        return true;
+    }
+    void Pump(HLE::CpuContext&, const std::string&) override {}
+    int WakeBlockedThreads(const std::string&, int) override { return 0; }
+    std::vector<HLE::GuestThreadSnapshot> SnapshotThreads() override { return {}; }
+};
+
 class PthreadAttrTestScheduler final : public HLE::IGuestThreadScheduler {
 public:
     std::map<uint64_t, std::pair<uint64_t, uint64_t>> stackBounds;
@@ -1054,47 +1090,174 @@ void TestInitClusterHandlers() {
         "known sysmodule export stubs were not registered");
     Require(invoke("ts6GlZOKRrE") == 0, "known sysmodule export stub did not return 0");
 
-    // sceSysmoduleUnloadModule (eR2bZFAAU0Q): SharpEmu returns success.
+    // sceSysmoduleUnloadModule (eR2bZFAAU0Q): shadPS4 returns 0x805A1000 for
+    // id 0 and unknown ids, 0 and clears the table entry for a loaded module,
+    // and 0x805A1001 (UNLOADED) for a known module that is not loaded.
+    const int32_t sysmoduleUnloaded = static_cast<int32_t>(0x805A1001u);
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    Require(invoke("eR2bZFAAU0Q") == errorValue(sysmoduleInvalidValue),
+        "sceSysmoduleUnloadModule accepted id 0");
+    context.SetReg(HLE::CpuRegister::Rdi, 0x1234);
+    Require(invoke("eR2bZFAAU0Q") == errorValue(sysmoduleInvalidValue),
+        "sceSysmoduleUnloadModule did not return INVALID_VALUE for an unknown id");
+    Require(Core::Loader::ModuleRegistry::Instance().IsSysmoduleLoaded(0x83),
+        "sceSysmoduleLoadModule did not mark module 0x83 loaded");
     context.SetReg(HLE::CpuRegister::Rdi, 0x83);
     Require(invoke("eR2bZFAAU0Q") == 0,
-        "sceSysmoduleUnloadModule did not return 0");
+        "sceSysmoduleUnloadModule did not return 0 for a loaded module");
+    Require(!Core::Loader::ModuleRegistry::Instance().IsSysmoduleLoaded(0x83),
+        "sceSysmoduleUnloadModule did not clear the loaded module entry");
+    Require(invoke("eR2bZFAAU0Q") == errorValue(sysmoduleUnloaded),
+        "sceSysmoduleUnloadModule did not return UNLOADED for a known unloaded module");
 
-    // scePthreadCondattrInit / Destroy: sync handle holder like rwlockattr.
+    // scePthreadCondattrInit / Destroy: shadPS4 stores a pointer to an 8-byte
+    // struct {int c_pshared; u32 c_clockid}; default is pshared 0 and clock 0
+    // (Realtime). Destroy returns POSIX_EINVAL (22) for a null pointer or a
+    // null stored pointer and clears *attr on success.
+    const uint64_t posixEinval = 22;
     context.SetReg(HLE::CpuRegister::Rdi, 0);
     Require(invoke("m5-2bsNfv7s") == errorValue(invalidArgument),
         "scePthreadCondattrInit accepted a null pointer");
     const uint64_t condAttrAddress = scratch + 0x180;
     writeU64(condAttrAddress, 0);
     context.SetReg(HLE::CpuRegister::Rdi, condAttrAddress);
-    Require(invoke("m5-2bsNfv7s") == 0 && readU64(condAttrAddress) != 0,
-        "scePthreadCondattrInit did not write a sync handle");
+    Require(invoke("m5-2bsNfv7s") == 0, "scePthreadCondattrInit failed");
+    const uint64_t condAttrPointer = readU64(condAttrAddress);
+    Require(condAttrPointer != 0 && condAttrPointer != 1,
+        "scePthreadCondattrInit did not write a struct pointer");
+    Require(readU64(condAttrPointer) == 0,
+        "scePthreadCondattrInit did not write pshared 0 / clock Realtime 0");
     context.SetReg(HLE::CpuRegister::Rdi, 0);
-    Require(invoke("waPcxYiR3WA") == errorValue(invalidArgument),
-        "scePthreadCondattrDestroy accepted a null pointer");
+    Require(invoke("waPcxYiR3WA") == posixEinval,
+        "scePthreadCondattrDestroy did not return EINVAL for a null pointer");
+    const uint64_t emptyCondAttr = scratch + 0x188;
+    writeU64(emptyCondAttr, 0);
+    context.SetReg(HLE::CpuRegister::Rdi, emptyCondAttr);
+    Require(invoke("waPcxYiR3WA") == posixEinval && readU64(emptyCondAttr) == 0,
+        "scePthreadCondattrDestroy did not return EINVAL for a null stored pointer");
     context.SetReg(HLE::CpuRegister::Rdi, condAttrAddress);
     Require(invoke("waPcxYiR3WA") == 0 && readU64(condAttrAddress) == 0,
-        "scePthreadCondattrDestroy did not clear the handle");
+        "scePthreadCondattrDestroy did not clear the stored pointer");
+    Require(invoke("waPcxYiR3WA") == posixEinval,
+        "scePthreadCondattrDestroy accepted an already cleared pointer");
 
-    // scePthreadOnce: null arguments are invalid; a new control block whose
-    // init routine cannot run fails with TRY_AGAIN and leaves state at 0.
+    // scePthreadOnce: control states follow shadPS4/KytyPS5
+    // (0 NeverDone, 1 Done, 2 InProgress, 3 Wait) in a 16-byte block with the
+    // state at +0 and the mutex pointer at +8. Null arguments are invalid; a
+    // new block whose init routine cannot run fails with TRY_AGAIN and leaves
+    // state at 0.
     context.SetReg(HLE::CpuRegister::Rdi, 0);
     context.SetReg(HLE::CpuRegister::Rsi, scratch + 0x1000);
     context.SetReg(HLE::CpuRegister::Rdx, 0);
     Require(invoke("14bOACANTBo") == errorValue(invalidArgument),
         "scePthreadOnce accepted a null control block");
     const uint64_t onceControl = scratch + 0x1C0;
-    writeI32(onceControl, 1);
+    writeI32(onceControl, 0);
+    writeI32(onceControl + 4, 0x5A5A5A5A);
+    const uint64_t onceMutexSentinel = 0x1122334455667788ULL;
+    writeU64(onceControl + 8, onceMutexSentinel);
     context.SetReg(HLE::CpuRegister::Rdi, onceControl);
     context.SetReg(HLE::CpuRegister::Rsi, 0);
     Require(invoke("14bOACANTBo") == errorValue(invalidArgument),
         "scePthreadOnce accepted a null init routine");
-    writeI32(onceControl, 0);
     context.SetReg(HLE::CpuRegister::Rdi, onceControl);
     context.SetReg(HLE::CpuRegister::Rsi, 0x1000);
     Require(invoke("14bOACANTBo") == errorValue(static_cast<int32_t>(0x80020023u)),
         "scePthreadOnce without a runnable init routine did not return TRY_AGAIN");
-    Require(readU32(onceControl) == 0,
-        "failed scePthreadOnce left the control block in progress");
+    Require(readU32(onceControl) == 0 && readU32(onceControl + 4) == 0x5A5A5A5A &&
+            readU64(onceControl + 8) == onceMutexSentinel,
+        "failed scePthreadOnce changed the control block or mutex pointer");
+    // A state outside 0..3 returns POSIX_EINVAL (22), as in shadPS4 and KytyPS5.
+    writeI32(onceControl, 4);
+    context.SetReg(HLE::CpuRegister::Rdi, onceControl);
+    context.SetReg(HLE::CpuRegister::Rsi, 0x1000);
+    Require(invoke("14bOACANTBo") == posixEinval,
+        "scePthreadOnce did not return EINVAL for an invalid control state");
+    // A Done block returns 0 on a second call without running the initializer
+    // (no scheduler is installed here, so running 0x1000 would fail).
+    writeI32(onceControl, 1);
+    context.SetReg(HLE::CpuRegister::Rdi, onceControl);
+    context.SetReg(HLE::CpuRegister::Rsi, 0x1000);
+    Require(invoke("14bOACANTBo") == 0 && readU32(onceControl) == 1,
+        "scePthreadOnce did not return 0 for a Done control block");
+    // Concurrent caller: the owner publishes InProgress (2), a waiter publishes
+    // Wait (3), and both return 0 after the owner stores Done (1).
+    {
+        auto scheduler = std::make_shared<PthreadOnceTestScheduler>();
+        const auto previousScheduler = HLE::GuestThreadExecution::GetScheduler();
+        struct SchedulerRestore {
+            std::shared_ptr<HLE::IGuestThreadScheduler> previous;
+            ~SchedulerRestore() { HLE::GuestThreadExecution::SetScheduler(previous); }
+        } restore{previousScheduler};
+        HLE::GuestThreadExecution::SetScheduler(scheduler);
+        const uint64_t waitControl = scratch + 0x1E0;
+        writeI32(waitControl, 0);
+        writeI32(waitControl + 4, 0x5A5A5A5A);
+        writeU64(waitControl + 8, onceMutexSentinel);
+        HLE::ExportedFunction onceFunction;
+        Require(manager.TryGetExport("14bOACANTBo", HLE::Generation::Gen5, onceFunction),
+            "missing export 14bOACANTBo");
+        HLE::CpuContext ownerContext(*memory, HLE::Generation::Gen5);
+        HLE::CpuContext waiterContext(*memory, HLE::Generation::Gen5);
+        uint64_t ownerResult = 0xFFFFFFFFFFFFFFFFULL;
+        bool ownerThrew = true;
+        std::thread ownerThread([&] {
+            ownerContext.SetReg(HLE::CpuRegister::Rdi, waitControl);
+            ownerContext.SetReg(HLE::CpuRegister::Rsi, 0x2000);
+            ownerContext.SetReg(HLE::CpuRegister::Rdx, 0);
+            const auto result = HLE::InvokeHleHandler(onceFunction, ownerContext);
+            ownerThrew = result.threw;
+            ownerResult = result.guestRax;
+        });
+        {
+            std::unique_lock<std::mutex> lock(scheduler->gate);
+            scheduler->cv.wait_for(lock, std::chrono::seconds(5),
+                [&] { return scheduler->started; });
+        }
+        Require(scheduler->started && readU32(waitControl) == 2,
+            "scePthreadOnce owner did not publish InProgress (2)");
+        std::atomic<bool> sawWait{false};
+        std::thread releaser([&] {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (std::chrono::steady_clock::now() < deadline) {
+                uint32_t state = 0;
+                if (memory->TryRead(waitControl, reinterpret_cast<uint8_t*>(&state),
+                        sizeof(state)) && state == 3) {
+                    sawWait = true;
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            {
+                std::lock_guard<std::mutex> lock(scheduler->gate);
+                scheduler->release = true;
+            }
+            scheduler->cv.notify_all();
+        });
+        waiterContext.SetReg(HLE::CpuRegister::Rdi, waitControl);
+        waiterContext.SetReg(HLE::CpuRegister::Rsi, 0x2000);
+        waiterContext.SetReg(HLE::CpuRegister::Rdx, 0);
+        const auto waiterResult = HLE::InvokeHleHandler(onceFunction, waiterContext);
+        releaser.join();
+        ownerThread.join();
+        Require(!ownerThrew && !waiterResult.threw,
+            "concurrent scePthreadOnce handlers threw");
+        Require(sawWait.load(),
+            "concurrent scePthreadOnce caller did not publish Wait (3)");
+        Require(ownerResult == 0 && waiterResult.guestRax == 0,
+            "concurrent scePthreadOnce calls did not both return 0");
+        Require(readU32(waitControl) == 1 && readU32(waitControl + 4) == 0x5A5A5A5A &&
+                readU64(waitControl + 8) == onceMutexSentinel,
+            "scePthreadOnce did not finish in Done (1) or touched the mutex pointer");
+        Require(scheduler->initCalls.load() == 1,
+            "scePthreadOnce ran the initializer more than once");
+        context.SetReg(HLE::CpuRegister::Rdi, waitControl);
+        context.SetReg(HLE::CpuRegister::Rsi, 0x2000);
+        context.SetReg(HLE::CpuRegister::Rdx, 0);
+        Require(invoke("14bOACANTBo") == 0 && scheduler->initCalls.load() == 1 &&
+                readU32(waitControl) == 1,
+            "scePthreadOnce reran the initializer for a Done control block");
+    }
 
     // sceNpGetState: state pointer required; offline profile reports state 1.
     context.SetReg(HLE::CpuRegister::Rdi, 1);
@@ -1180,25 +1343,57 @@ void TestInitClusterHandlers() {
     Require(invoke("N-FSPA4S3nI") == errorValue(static_cast<int32_t>(0x80020010u)),
         "sceAmprCommandBufferSetBuffer did not return EBUSY for a second buffer");
 
-    // sceKernelLoadStartModule: existing module returns its handle; missing or
-    // invalid requests fail; flags and options are not implemented.
+    // sceKernelLoadStartModule: shadPS4 error shapes. Null path EFAULT
+    // (0x8002000E); flags, options or empty path EINVAL (0x80020016); path
+    // length >= 0x400 ENAMETOOLONG (0x8002003F). Existing modules return their
+    // handle and pRes is untouched because no initializer runs. Dynamic loading
+    // stays deferred, so a missing module is NOT_FOUND and pRes is untouched.
+    const int32_t kernelEfault = static_cast<int32_t>(0x8002000Eu);
+    const int32_t kernelEinval = static_cast<int32_t>(0x80020016u);
+    const int32_t kernelEnameTooLong = static_cast<int32_t>(0x8002003Fu);
     context.SetReg(HLE::CpuRegister::Rdi, 0);
     context.SetReg(HLE::CpuRegister::Rcx, 0);
     context.SetReg(HLE::CpuRegister::R8, 0);
     context.SetReg(HLE::CpuRegister::R9, 0);
-    Require(invoke("wzvqT4UqKX8") == errorValue(invalidArgument),
-        "sceKernelLoadStartModule accepted a null path");
+    Require(invoke("wzvqT4UqKX8") == errorValue(kernelEfault),
+        "sceKernelLoadStartModule did not return EFAULT for a null path");
     const uint64_t modulePath = scratch + 0x320;
     const char missingPath[] = "libmissing.so";
     Require(memory->TryWrite(modulePath, reinterpret_cast<const uint8_t*>(missingPath),
                 sizeof(missingPath)), "could not write the module path fixture");
+    context.SetReg(HLE::CpuRegister::Rdi, modulePath);
+    context.SetReg(HLE::CpuRegister::R9, 0);
+    context.SetReg(HLE::CpuRegister::Rcx, 1);
+    Require(invoke("wzvqT4UqKX8") == errorValue(kernelEinval),
+        "sceKernelLoadStartModule did not return EINVAL for nonzero flags");
+    context.SetReg(HLE::CpuRegister::Rcx, 0);
+    context.SetReg(HLE::CpuRegister::R8, scratch + 0x700);
+    Require(invoke("wzvqT4UqKX8") == errorValue(kernelEinval),
+        "sceKernelLoadStartModule did not return EINVAL for non-null options");
+    context.SetReg(HLE::CpuRegister::R8, 0);
+    const uint64_t emptyPath = scratch + 0x360;
+    Require(memory->TryWrite(emptyPath, reinterpret_cast<const uint8_t*>(""), 1),
+        "could not write the empty path fixture");
+    context.SetReg(HLE::CpuRegister::Rdi, emptyPath);
+    Require(invoke("wzvqT4UqKX8") == errorValue(kernelEinval),
+        "sceKernelLoadStartModule did not return EINVAL for an empty path");
+    const uint64_t longPath = scratch + 0x3000;
+    {
+        std::array<uint8_t, 0x401> longName{};
+        longName.fill(static_cast<uint8_t>('A'));
+        Require(memory->TryWrite(longPath, longName.data(), longName.size()),
+            "could not write the long path fixture");
+    }
+    context.SetReg(HLE::CpuRegister::Rdi, longPath);
+    Require(invoke("wzvqT4UqKX8") == errorValue(kernelEnameTooLong),
+        "sceKernelLoadStartModule did not return ENAMETOOLONG for a 0x400 path");
     writeI32(scratch + 0x3F0, -1);
     context.SetReg(HLE::CpuRegister::Rdi, modulePath);
     context.SetReg(HLE::CpuRegister::R9, scratch + 0x3F0);
     Require(invoke("wzvqT4UqKX8") == errorValue(notFound),
         "sceKernelLoadStartModule did not return NOT_FOUND for a missing module");
-    Require(readU32(scratch + 0x3F0) == 0,
-        "sceKernelLoadStartModule did not clear the result word");
+    Require(readU32(scratch + 0x3F0) == 0xFFFFFFFFu,
+        "sceKernelLoadStartModule wrote pRes without running an initializer");
     const int32_t fakeHandle = Core::Loader::ModuleRegistry::Instance().RegisterModule(
         "libfake.so", nullptr, false);
     Require(fakeHandle > 0, "could not seed the module registry fixture");
@@ -1206,15 +1401,13 @@ void TestInitClusterHandlers() {
     const char fakeName[] = "libfake.so";
     Require(memory->TryWrite(fakePath, reinterpret_cast<const uint8_t*>(fakeName), sizeof(fakeName)),
         "could not write the loaded module path fixture");
+    writeI32(scratch + 0x3F0, 0x12345678);
     context.SetReg(HLE::CpuRegister::Rdi, fakePath);
-    context.SetReg(HLE::CpuRegister::R9, 0);
+    context.SetReg(HLE::CpuRegister::R9, scratch + 0x3F0);
     Require(invoke("wzvqT4UqKX8") == static_cast<uint64_t>(static_cast<int64_t>(fakeHandle)),
         "sceKernelLoadStartModule did not return the loaded module handle");
-    context.SetReg(HLE::CpuRegister::Rdi, fakePath);
-    context.SetReg(HLE::CpuRegister::Rcx, 1);
-    Require(invoke("wzvqT4UqKX8") == errorValue(static_cast<int32_t>(
-                HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_IMPLEMENTED)),
-        "sceKernelLoadStartModule did not reject flags");
+    Require(readU32(scratch + 0x3F0) == 0x12345678u,
+        "sceKernelLoadStartModule wrote pRes for an already-started module");
     Core::Loader::ModuleRegistry::Instance().Reset();
 
     // SaveDataInitialize3 / UserServiceInitialize / NpGameIntentInitialize:
@@ -4944,17 +5137,31 @@ void TestProcessStateReset() {
     Libs::Kernel::KernelExports::ResetProcessState();
     Libs::Kernel::RuntimeCompat::ResetProcessState();
 
-    // KernelExports::ResetProcessState restarts sync handles at 1 and clears
-    // the condattr table, so a condattr init gets handle 1.
+    // KernelExports::ResetProcessState restarts sync handles at 1 (tested with
+    // rwlockattr init) and clears condattr tracking. Condattr init now stores a
+    // pointer to an 8-byte {pshared, clock id} struct, which is zeroed.
     const uint64_t attrAddress = scratch + 0x100;
-    uint64_t marker = 0xDEADBEEFULL;
-    Require(memory->TryWrite(attrAddress, reinterpret_cast<const uint8_t*>(&marker), sizeof(marker)),
+    const uint64_t zero = 0;
+    Require(memory->TryWrite(attrAddress, reinterpret_cast<const uint8_t*>(&zero), sizeof(zero)),
         "could not seed condattr storage");
     context.SetReg(HLE::CpuRegister::Rdi, attrAddress);
     Require(invoke("m5-2bsNfv7s") == 0, "scePthreadCondattrInit failed after reset");
-    uint64_t attrHandle = 0;
-    Require(memory->TryRead(attrAddress, reinterpret_cast<uint8_t*>(&attrHandle), sizeof(attrHandle)) &&
-            attrHandle == 1, "KernelExports reset did not restart the sync handle sequence");
+    uint64_t attrPointer = 0;
+    uint64_t attrStruct = ~0ULL;
+    Require(memory->TryRead(attrAddress, reinterpret_cast<uint8_t*>(&attrPointer), sizeof(attrPointer)) &&
+            attrPointer != 0,
+        "scePthreadCondattrInit did not write a struct pointer after reset");
+    Require(memory->TryRead(attrPointer, reinterpret_cast<uint8_t*>(&attrStruct), sizeof(attrStruct)) &&
+            attrStruct == 0,
+        "scePthreadCondattrInit did not zero the condattr struct");
+    const uint64_t rwattrAddress = scratch + 0x108;
+    Require(memory->TryWrite(rwattrAddress, reinterpret_cast<const uint8_t*>(&zero), sizeof(zero)),
+        "could not seed rwlockattr storage");
+    context.SetReg(HLE::CpuRegister::Rdi, rwattrAddress);
+    Require(invoke("yOfGg-I1ZII") == 0, "scePthreadRwlockattrInit failed after reset");
+    uint64_t rwattrHandle = 0;
+    Require(memory->TryRead(rwattrAddress, reinterpret_cast<uint8_t*>(&rwattrHandle), sizeof(rwattrHandle)) &&
+            rwattrHandle == 1, "KernelExports reset did not restart the sync handle sequence");
 
     // RuntimeCompat::ResetProcessState restarts the AJM context id at 1.
     const uint64_t contextAddress = scratch + 0x110;

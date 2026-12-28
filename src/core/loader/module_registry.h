@@ -46,6 +46,7 @@ public:
     std::vector<LoadedModule> GetAllModules() const;
 
     bool MarkSysmoduleLoaded(int32_t moduleId);
+    bool MarkSysmoduleUnloaded(int32_t moduleId);
     bool IsSysmoduleLoaded(int32_t moduleId) const;
 
 private:

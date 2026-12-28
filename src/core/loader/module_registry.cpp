@@ -94,6 +94,11 @@ bool ModuleRegistry::MarkSysmoduleLoaded(int32_t moduleId) {
     return loadedSysmodules_.insert(moduleId).second;
 }
 
+bool ModuleRegistry::MarkSysmoduleUnloaded(int32_t moduleId) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return loadedSysmodules_.erase(moduleId) != 0;
+}
+
 bool ModuleRegistry::IsSysmoduleLoaded(int32_t moduleId) const {
     std::lock_guard<std::mutex> lock(mutex_);
     return loadedSysmodules_.find(moduleId) != loadedSysmodules_.end();

@@ -5609,7 +5609,9 @@ inline int NpGetState(CpuContext& ctx) {
 
 inline int NpGetAccountCountryA(CpuContext& ctx) {
     // Kyty offline profile: zero the 4-byte country code and report signed out.
-    // SharpEmu instead returns "US" and 0; the signed-out shape is used here.
+    // SharpEmu instead returns "US" and 0. shadPS4 returns SIGNED_OUT without
+    // touching the country bytes; zeroing is safer for guest buffers and Kyty
+    // is the PS5 reference, so the Kyty shape is kept.
     const int32_t userId = static_cast<int32_t>(ctx[CpuRegister::Rdi]);
     const uint64_t countryAddress = ctx[CpuRegister::Rsi];
     if (userId == -1 || countryAddress == 0) return ctx.SetReturn(kNpErrorInvalidArgument);
