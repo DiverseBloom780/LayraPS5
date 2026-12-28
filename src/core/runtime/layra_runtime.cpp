@@ -23,6 +23,7 @@
 #include "../gpu/gpu_service.h"
 #include "../../hle/hle_diagnostics.h"
 #include "../../hle/hle_trace_ring.h"
+#include "../../hle/guest_exception_handlers.h"
 #include "../../hle/generic_tls_resolver.h"
 #include "../../hle/ps_nid.h"
 #include "../../hle/dynamic_hle_stubs.h"
@@ -343,21 +344,14 @@ bool LayraRuntime::Shutdown() {
     }
     HLE::GuestThreadExecution::SetScheduler(nullptr);
     HLE::GuestThreadExecution::SetCurrentGuestThreadHandle(0);
+    HLE::GuestThreadExecution::SetCurrentFiberAddress(0);
     if (HLE::HleDataSymbols::Active() == &hleDataSymbols_) {
         HLE::HleDataSymbols::SetActive(nullptr);
     }
     hleDataSymbols_.Shutdown();
-    Libs::Kernel::KernelExports::ResetProcessState();
-    dynamicHleStubByNid_.clear();
-    dynamicHleStubPages_.clear();
-    nextDynamicHleSlot_ = 0;
-    HLE::DynamicHleStubs::Instance().Reset();
-    HLE::HleTraceRing::Instance().Reset();
+    ResetPerRunState();
     if (graphicsService_) graphicsService_->Shutdown();
-    if (audioOutService_) audioOutService_->Reset();
-    if (padService_) padService_->Reset();
     if (guestFileSystem_) guestFileSystem_->Reset();
-    Libs::VideoOut::VideoOutService::Instance().Reset();
     guestModules_.Clear();
     Loader::ModuleRegistry::Instance().Reset();
     if (virtualMemory_) virtualMemory_->Clear();
@@ -946,16 +940,28 @@ std::shared_ptr<std::atomic_bool> LayraRuntime::BeginRun() {
     }
     // The frontend reads VideoOut outside the runtime lock. A new run must not
     // retain the previous title's frame; a failed submission/flip during this
-    // run still preserves the frame that this run published.
-    Libs::VideoOut::VideoOutService::Instance().Reset();
-    Libs::Kernel::KernelExports::ResetProcessState();
+    // run still preserves the frame that this run published. Every other
+    // process-wide pool and handle table is reset by the same helper.
+    ResetPerRunState();
+    if (graphicsService_) graphicsService_->OnRunStart();
+    return token;
+}
+
+void LayraRuntime::ResetPerRunState() {
+    HLE::HleTraceRing::Instance().Reset();
+    HLE::DynamicHleStubs::Instance().Reset();
     dynamicHleStubByNid_.clear();
     dynamicHleStubPages_.clear();
     nextDynamicHleSlot_ = 0;
-    HLE::DynamicHleStubs::Instance().Reset();
-    HLE::HleTraceRing::Instance().Reset();
-    if (graphicsService_) graphicsService_->OnRunStart();
-    return token;
+    Libs::Kernel::KernelExports::ResetProcessState();
+    Libs::Kernel::RuntimeCompat::ResetProcessState();
+    Libs::Agc::AgcExports::ResetState();
+    HLE::GuestExceptionHandlers::ClearAll();
+    Libs::VideoOut::VideoOutService::Instance().Reset();
+    if (audioOutService_) audioOutService_->Reset();
+    if (padService_) padService_->Reset();
+    if (guestFileSystem_) guestFileSystem_->ResetRunState();
+    Loader::ModuleRegistry::Instance().Reset();
 }
 
 bool LayraRuntime::Transition(RuntimeState state) {
@@ -971,6 +977,9 @@ void LayraRuntime::Complete(const RuntimeExecutionResult& result) {
         result.outcome == ExecutionOutcome::GuestRequestedExit) {
         HLE::HleTraceRing::Instance().DumpLast("normal close summary",
             HLE::HleTraceRing::kDumpCount);
+    } else if (result.outcome == ExecutionOutcome::CooperativelyCancelled) {
+        HLE::HleTraceRing::Instance().DumpLast("cooperative cancel summary",
+            HLE::HleTraceRing::kCapacity);
     }
     // Guest execution has stopped at every call site that reaches Complete, so
     // no guest instruction can still reference an open descriptor.
@@ -1334,6 +1343,7 @@ RuntimeExecutionResult LayraRuntime::ExecuteReserved(
                 {{"detached_workers", std::to_string(detachedWorkers)}});
             threadScheduler.reset();
             HLE::GuestThreadExecution::SetCurrentGuestThreadHandle(0);
+            HLE::GuestThreadExecution::SetCurrentFiberAddress(0);
             dispatcher.SetGuestTlsContext(nullptr);
             primaryTlsContext.reset();
             if (detachedWorkers == 0) {
@@ -1471,6 +1481,7 @@ RuntimeExecutionResult LayraRuntime::ExecuteReserved(
         }
         threadScheduler.reset();
         HLE::GuestThreadExecution::SetCurrentGuestThreadHandle(0);
+        HLE::GuestThreadExecution::SetCurrentFiberAddress(0);
         dispatcher.SetGuestTlsContext(nullptr);
         primaryTlsContext.reset();
         const auto finalExitReason = exitReason->load(std::memory_order_acquire);
@@ -1743,8 +1754,11 @@ bool LayraRuntime::SetGuestTitleMounts(const std::string& contentRoot,
 void LayraRuntime::SetBeforeProcessEntryHookForTesting(
     std::function<void(Cpu::CpuDispatcher&, Loader::GuestTlsManager&)> hook) {
     std::lock_guard<std::mutex> lock(stateMutex_);
-    if (state_ != RuntimeState::Idle) {
-        throw std::logic_error("The process-entry test hook can only be set while runtime is idle.");
+    // Allow the same inactive states as BeginRun so a test can install the hook
+    // again for a second sequential launch on one runtime object.
+    if (state_ != RuntimeState::Idle && state_ != RuntimeState::Stopped &&
+        state_ != RuntimeState::Failed) {
+        throw std::logic_error("The process-entry test hook can only be set while runtime is idle or stopped.");
     }
     beforeProcessEntryHookForTesting_ = std::move(hook);
 }

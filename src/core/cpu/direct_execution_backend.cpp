@@ -483,7 +483,7 @@ LONG DirectExecutionBackend::HandleException(PEXCEPTION_POINTERS exceptionInfo) 
                              " RSP=0x" + Hex(registers->Rsp));
         SyncContextFromHost(exceptionInfo->ContextRecord, *currentContext_);
         HLE::HleTraceRing::Instance().DumpLast(
-            "guest fault at RIP 0x" + Hex(rip), HLE::HleTraceRing::kDumpCount);
+            "guest fault at RIP 0x" + Hex(rip), HLE::HleTraceRing::kCapacity);
         return complete(
             HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT,
             CpuExitReason::GuestException);
@@ -492,7 +492,7 @@ LONG DirectExecutionBackend::HandleException(PEXCEPTION_POINTERS exceptionInfo) 
     // Unhandled exception, let it crash or exit thread
     LOG_ERROR("BACKEND", "Unhandled exception " + std::to_string(code) + " at RIP 0x" + std::to_string(rip));
     HLE::HleTraceRing::Instance().DumpLast(
-        "unsupported exception at RIP 0x" + Hex(rip), HLE::HleTraceRing::kDumpCount);
+        "unsupported exception at RIP 0x" + Hex(rip), HLE::HleTraceRing::kCapacity);
     return complete(HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_CPU_TRAP,
         CpuExitReason::GuestException);
 }

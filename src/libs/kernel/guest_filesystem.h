@@ -102,6 +102,8 @@ public:
 
     /// Closes every open guest handle and forgets the mount table.
     void Reset();
+    /// Per-run reset: closes guest handles and clears I/O counters, keeps mounts.
+    void ResetRunState();
 
     /// Closes every open guest handle but keeps the configured mount table,
     /// so a terminated run cannot leak descriptors into a later run.

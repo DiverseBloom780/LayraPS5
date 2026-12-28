@@ -65,6 +65,14 @@ inline std::vector<CxaDestructor>& CxaDestructors() {
     static std::vector<CxaDestructor> value;
     return value;
 }
+inline std::mutex& GuestRangeMutex() {
+    static std::mutex value;
+    return value;
+}
+inline uint64_t& GuestRangeNext() {
+    static uint64_t value = 0;
+    return value;
+}
 
 inline int Invalid(CpuContext& ctx) {
     ctx.SetReg(CpuRegister::Rax, 0);
@@ -3736,9 +3744,8 @@ inline uint64_t AllocateGuestRange(CpuContext& ctx, uint64_t length, uint64_t al
     if (length == 0) return 0;
     if (alignment == 0) alignment = 0x4000;
     if (alignment < 0x1000) alignment = 0x1000;
-    static std::mutex mutex;
-    static uint64_t next = 0;
-    std::lock_guard<std::mutex> lock(mutex);
+    std::lock_guard<std::mutex> lock(Detail::GuestRangeMutex());
+    uint64_t& next = Detail::GuestRangeNext();
     if (next == 0) next = base;
     uint64_t selected = (next + alignment - 1) & ~(alignment - 1);
     if (selected < base || selected > limit || length > limit - selected) return 0;
@@ -5491,6 +5498,228 @@ inline int GetMainSocId(CpuContext& ctx) {
     return 0;
 }
 
+constexpr int32_t kAmprErrorBusy = static_cast<int32_t>(0x80020010u);
+constexpr int32_t kAjmErrorInvalidArgument = static_cast<int32_t>(0x806A0001u);
+
+inline int AudioOut2Initialize(CpuContext& ctx) {
+    // SharpEmu AudioOut2Exports.cs and Kyty libAudio2.cpp both return 0 for any
+    // argument; libSceAudioOut2 initialize has no output writes.
+    (void)ctx[CpuRegister::Rdi];
+    ctx.SetReg(CpuRegister::Rax, 0);
+    return 0;
+}
+
+inline std::atomic<uint32_t>& AjmNextContextId() {
+    static std::atomic<uint32_t> value{1};
+    return value;
+}
+
+inline int AjmInitialize(CpuContext& ctx) {
+    // Gen5 allows a nonzero reserved/options slot (SharpEmu AjmExports.cs).
+    // Kyty returns 1 as the first context id; SharpEmu counts from 1 too.
+    (void)ctx[CpuRegister::Rdi];
+    const uint64_t contextAddress = ctx[CpuRegister::Rsi];
+    if (contextAddress == 0) return ctx.SetReturn(kAjmErrorInvalidArgument);
+    const uint32_t contextId = AjmNextContextId().fetch_add(1, std::memory_order_relaxed);
+    if (!Detail::Write(ctx, contextAddress, &contextId, sizeof(contextId)))
+        return ctx.SetReturn(kAjmErrorInvalidArgument);
+    ctx.SetReg(CpuRegister::Rax, 0);
+    return 0;
+}
+
+inline int AmprCommandBufferConstructor(CpuContext& ctx) {
+    // SharpEmu AmprExports.cs: clear the 0x18-byte command buffer header.
+    const uint64_t commandBuffer = ctx[CpuRegister::Rdi];
+    if (commandBuffer == 0) {
+        ctx.SetReg(CpuRegister::Rax, 0);
+        return 0;
+    }
+    uint8_t header[0x18]{};
+    if (!Detail::Write(ctx, commandBuffer, header, sizeof(header)))
+        return ctx.SetReturn(OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    HleDiagnostics::WriteInfo(HleDiagnostic::ImportResolution,
+        "sceAmprCommandBufferConstructor command_buffer=0x" + HexText(commandBuffer) + " -> 0");
+    ctx.SetReg(CpuRegister::Rax, 0);
+    return 0;
+}
+
+inline int AmprAprCommandBufferConstructor(CpuContext& ctx) {
+    // SharpEmu AmprExports.cs: zero the two reserved-state u64 slots (or the
+    // caller-supplied addresses) and return the command buffer in RAX.
+    const uint64_t commandBuffer = ctx[CpuRegister::Rdi];
+    const uint64_t aux0 = ctx[CpuRegister::Rsi];
+    const uint64_t aux1 = ctx[CpuRegister::Rdx];
+    if (commandBuffer == 0) {
+        ctx.SetReg(CpuRegister::Rax, 0);
+        return 0;
+    }
+    const uint64_t reserved0 = aux0 != 0 ? aux0 : commandBuffer + 0x18;
+    const uint64_t reserved1 = aux1 != 0 ? aux1 : commandBuffer + 0x20;
+    const uint64_t zero = 0;
+    if (!Detail::Write(ctx, reserved0, &zero, sizeof(zero)) ||
+        (reserved1 != reserved0 && !Detail::Write(ctx, reserved1, &zero, sizeof(zero)))) {
+        return ctx.SetReturn(OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    }
+    HleDiagnostics::WriteInfo(HleDiagnostic::ImportResolution,
+        "sceAmprAprCommandBufferConstructor command_buffer=0x" + HexText(commandBuffer) +
+        " aux0=0x" + HexText(aux0) + " aux1=0x" + HexText(aux1) + " -> 0");
+    ctx.SetReg(CpuRegister::Rax, commandBuffer);
+    return 0;
+}
+
+inline int AmprCommandBufferSetBuffer(CpuContext& ctx) {
+    // SharpEmu AmprExports.cs: attach a buffer to an empty command buffer.
+    // A nonzero data pointer means a buffer is already attached -> EBUSY.
+    const uint64_t commandBuffer = ctx[CpuRegister::Rdi];
+    const uint64_t buffer = ctx[CpuRegister::Rsi];
+    const uint64_t size = ctx[CpuRegister::Rdx];
+    if (commandBuffer == 0)
+        return ctx.SetReturn(OrbisGen2Result::ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+    uint64_t attached = 0;
+    if (!Detail::Read(ctx, commandBuffer + 0x10, &attached, sizeof(attached)))
+        return ctx.SetReturn(OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    if (attached != 0) return ctx.SetReturn(kAmprErrorBusy);
+    if (size > 0xFFFFFFFFull)
+        return ctx.SetReturn(OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    const uint32_t size32 = static_cast<uint32_t>(size);
+    const uint32_t zero = 0;
+    if (!Detail::Write(ctx, commandBuffer + 0x0C, &size32, sizeof(size32)) ||
+        !Detail::Write(ctx, commandBuffer + 0x10, &buffer, sizeof(buffer)) ||
+        !Detail::Write(ctx, commandBuffer + 0x04, &zero, sizeof(zero)) ||
+        !Detail::Write(ctx, commandBuffer + 0x08, &zero, sizeof(zero))) {
+        return ctx.SetReturn(OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    }
+    HleDiagnostics::WriteInfo(HleDiagnostic::ImportResolution,
+        "sceAmprCommandBufferSetBuffer command_buffer=0x" + HexText(commandBuffer) +
+        " buffer=0x" + HexText(buffer) + " size=0x" + HexText(size) + " -> 0");
+    ctx.SetReg(CpuRegister::Rax, 0);
+    return 0;
+}
+
+inline int NpGetState(CpuContext& ctx) {
+    // SharpEmu NpManagerExports.cs: offline profile reports state 1 (online).
+    const uint64_t stateAddress = ctx[CpuRegister::Rsi];
+    if (stateAddress == 0) return ctx.SetReturn(kNpErrorInvalidArgument);
+    const uint32_t state = 1;
+    if (!Detail::Write(ctx, stateAddress, &state, sizeof(state)))
+        return ctx.SetReturn(OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    ctx.SetReg(CpuRegister::Rax, 0);
+    return 0;
+}
+
+inline int NpGetAccountCountryA(CpuContext& ctx) {
+    // Kyty offline profile: zero the 4-byte country code and report signed out.
+    // SharpEmu instead returns "US" and 0; the signed-out shape is used here.
+    const int32_t userId = static_cast<int32_t>(ctx[CpuRegister::Rdi]);
+    const uint64_t countryAddress = ctx[CpuRegister::Rsi];
+    if (userId == -1 || countryAddress == 0) return ctx.SetReturn(kNpErrorInvalidArgument);
+    const uint32_t country = 0;
+    if (!Detail::Write(ctx, countryAddress, &country, sizeof(country)))
+        return ctx.SetReturn(OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    return ctx.SetReturn(kNpErrorSignedOut);
+}
+
+/// Clears every process-wide per-run pool, handle table and service state owned
+/// by the runtime-compat exports. Called at run start and shutdown, with no
+/// guest thread running.
+inline void ResetProcessState() {
+    {
+        std::lock_guard<std::mutex> lock(Detail::CxaMutex());
+        Detail::CxaDestructors().clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(GuardOwnerMutex());
+        GuardOwners().clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(NetCtlCallbackMutex());
+        NetCtlCallbackRecord* callbacks = NetCtlCallbacks();
+        for (int index = 0; index < kNetCtlCallbackMax; ++index) callbacks[index] = {};
+    }
+    {
+        std::lock_guard<std::mutex> lock(Detail::Heap().mutex);
+        Detail::Heap().memory = nullptr;
+        Detail::Heap().mapped = 0;
+        Detail::Heap().highWater = 0;
+        Detail::Heap().freeBlocks.clear();
+        Detail::Heap().allocations.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(Detail::MtxTableMutex());
+        Detail::MtxTable().clear();
+        Detail::NextMtxId() = 1;
+    }
+    {
+        std::lock_guard<std::mutex> lock(Detail::CndTableMutex());
+        Detail::CndTable().clear();
+        Detail::NextCndId() = 1;
+    }
+    {
+        std::lock_guard<std::mutex> lock(NpRequestResultMutex());
+        NpRequestResults().clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(NetPoolMutex());
+        NetPools().clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(SslContextMutex());
+        SslContexts().clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(Http2ContextMutex());
+        Http2Contexts().clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(NpWebApi2ContextMutex());
+        NpWebApi2Contexts().clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(HttpContextMutex());
+        HttpContexts().clear();
+        HttpTemplates().clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(JsonInitializerMutex());
+        JsonInitializerStates().clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(NpWebApi2PushHandleMutex());
+        NpWebApi2PushHandles().clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(VoiceQoSStateMutex());
+        VoiceQoSStateValue() = {};
+    }
+    {
+        std::lock_guard<std::mutex> lock(ShareStateMutex());
+        ShareStateValue() = {};
+    }
+    {
+        std::lock_guard<std::mutex> lock(NetResolverMutex());
+        NetResolvers().clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(PthreadAttrStateMutex());
+        PthreadAttrStateTable().clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(Detail::DirectMutex());
+        Detail::DirectAllocations().clear();
+        Detail::DirectNextPhysical() = 0;
+    }
+    {
+        std::lock_guard<std::mutex> lock(Detail::GuestRangeMutex());
+        Detail::GuestRangeNext() = 0;
+    }
+    {
+        std::lock_guard<std::mutex> lock(DirectV2::PoolMutex());
+        DirectV2::PoolState() = DirectV2::Pool();
+        DirectV2::NextVirtual() = DirectV2::kVirtualBase;
+    }
+    AjmNextContextId().store(1, std::memory_order_relaxed);
+}
+
 inline void Register(ModuleManager& manager) {
     const auto gen = Generation::Gen4 | Generation::Gen5;
     manager.RegisterExport({HleDataSymbols::kStackGuardNid, "__stack_chk_guard",
@@ -5689,6 +5918,17 @@ inline void Register(ModuleManager& manager) {
     manager.RegisterExport({"nBDD66kiFW8", "sceShareInitialize", "libSceShareUtility", gen, ShareInitialize});
     manager.RegisterExport({"C4UgDHHPvdw", "sceNetResolverCreate", "libSceNet", gen, NetResolverCreate});
     manager.RegisterExport({"fZo48un7LK4", "sceSystemServiceParamGetInt", "libSceSystemService", gen, SystemServiceParamGetInt});
+
+    // Reached PS5-only exports from the last rerun log. Shapes come from
+    // SharpEmu and KytyPS5 only.
+    manager.RegisterExport({"g2tViFIohHE", "sceAudioOut2Initialize", "libSceAudioOut2", Generation::Gen5, AudioOut2Initialize});
+    manager.RegisterExport({"dl+4eHSzUu4", "sceAjmInitialize", "libSceAjm", Generation::Gen5, AjmInitialize});
+    manager.RegisterExport({"8aI7R7WaOlc", "sceAmprCommandBufferConstructor", "libSceAmpr", Generation::Gen5, AmprCommandBufferConstructor});
+    manager.RegisterExport({"a8uLzYY--tM", "sceAmprAprCommandBufferConstructor", "libSceAmpr", Generation::Gen5, AmprAprCommandBufferConstructor});
+    manager.RegisterExport({"N-FSPA4S3nI", "sceAmprCommandBufferSetBuffer", "libSceAmpr", Generation::Gen5, AmprCommandBufferSetBuffer});
+    // NP signed-out/offline shapes.
+    manager.RegisterExport({"eQH7nWPcAgc", "sceNpGetState", "libSceNpManager", gen, NpGetState});
+    manager.RegisterExport({"JT+t00a3TxA", "sceNpGetAccountCountryA", "libSceNpManager", gen, NpGetAccountCountryA});
 }
 
 } // namespace Layra::Libs::Kernel::RuntimeCompat

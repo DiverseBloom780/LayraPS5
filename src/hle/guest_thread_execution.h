@@ -63,6 +63,17 @@ public:
     virtual bool TryRaiseGuestException(CpuContext& callerContext, uint64_t targetHandle,
                                         uint64_t handler, int signum,
                                         std::string& outError) = 0;
+    /// Runs a guest function synchronously on the calling guest thread and
+    /// returns when it reaches the internal return stub. Used by HLE handlers
+    /// that must call guest code (for example a scePthreadOnce initializer).
+    virtual bool TryCallGuestFunction(CpuContext& callerContext, uint64_t functionAddress,
+                                      uint64_t argument, std::string& outError) {
+        (void)callerContext;
+        (void)functionAddress;
+        (void)argument;
+        outError = "nested guest calls are not supported by this scheduler";
+        return false;
+    }
     virtual void Pump(CpuContext& callerContext, const std::string& reason) = 0;
     virtual int WakeBlockedThreads(const std::string& wakeKey, int maxCount = 0x7FFFFFFF) = 0;
     virtual std::vector<GuestThreadSnapshot> SnapshotThreads() = 0;
@@ -99,6 +110,8 @@ public:
     bool TryRaiseGuestException(CpuContext& callerContext, uint64_t targetHandle,
                                 uint64_t handler, int signum,
                                 std::string& outError) override;
+    bool TryCallGuestFunction(CpuContext& callerContext, uint64_t functionAddress,
+                              uint64_t argument, std::string& outError) override;
     void Pump(CpuContext& callerContext, const std::string& reason) override;
     int WakeBlockedThreads(const std::string& wakeKey, int maxCount = 0x7FFFFFFF) override;
     std::vector<GuestThreadSnapshot> SnapshotThreads() override;
@@ -154,6 +167,7 @@ private:
         bool detached = false;
         bool isMain = false;
         bool deliveringException = false;
+        bool callingGuestFunction = false;
         bool pendingException = false;
         uint64_t pendingExceptionHandler = 0;
         int pendingExceptionSignal = 0;

@@ -212,6 +212,11 @@ bool IsSupportedForm(const DecodedInstruction& ins, std::string& why) {
         why = "MOVBE takes one 16/32/64-bit register and one same-width memory operand";
         return false;
     }
+    case GuestOpcode::Bswap:
+        if (ins.operandCount == 1 && IsRegister(ins.operands[0]) &&
+            (ins.operands[0].width == 32 || ins.operands[0].width == 64)) return true;
+        why = "BSWAP takes a 32/64-bit GPR destination only";
+        return false;
     case GuestOpcode::Imul: {
         if (ins.operandCount != 2 && ins.operandCount != 3) break;
         const auto& dst = ins.operands[0];
@@ -666,6 +671,11 @@ bool IsSupportedForm(const DecodedInstruction& ins, std::string& why) {
             if (ins.operandCount == 2 && IsRegister(dst) && dst.width == 32 &&
                 (IsXmm(src1) || (ins.vex && IsYmm(src1)))) return true;
             why = "PMOVMSKB/VPMOVMSKB take a 32-bit GPR destination and an XMM source, or a YMM source with VEX";
+            return false;
+        case VectorMiscOp::Movmskpd:
+            if (ins.operandCount == 2 && IsRegister(dst) && dst.width == 32 &&
+                (IsXmm(src1) || (ins.vex && IsYmm(src1)))) return true;
+            why = "VMOVMSKPD/MOVMSKPD take a 32-bit GPR destination and an XMM source, or a YMM source with VEX";
             return false;
         case VectorMiscOp::Pcmpestri:
         case VectorMiscOp::Pcmpistrm:

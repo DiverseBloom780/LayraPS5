@@ -80,6 +80,8 @@ private:
     static int Getpid(HLE::CpuContext& ctx);
     static int SysmoduleLoadModule(HLE::CpuContext& ctx);
     static int SysmoduleLoadModuleInternal(HLE::CpuContext& ctx);
+    static int SysmoduleUnloadModule(HLE::CpuContext& ctx);
+    static int LoadStartModule(HLE::CpuContext& ctx);
 
     // Guest threading and synchronization. These are registered under the
     // verified libKernel/libScePosix NIDs listed in RegisterExports.
@@ -114,6 +116,9 @@ private:
     static int PthreadRwlockattrInit(HLE::CpuContext& ctx);
     static int PthreadRwlockattrDestroy(HLE::CpuContext& ctx);
     static int PthreadRwlockattrSettype(HLE::CpuContext& ctx);
+    static int PthreadCondattrInit(HLE::CpuContext& ctx);
+    static int PthreadCondattrDestroy(HLE::CpuContext& ctx);
+    static int PthreadOnce(HLE::CpuContext& ctx);
     static int PthreadCondInit(HLE::CpuContext& ctx);
     static int PthreadCondDestroy(HLE::CpuContext& ctx);
     static int PthreadCondWait(HLE::CpuContext& ctx);

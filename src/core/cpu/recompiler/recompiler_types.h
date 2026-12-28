@@ -16,6 +16,7 @@ enum class GuestOpcode : uint8_t {
     Movzx,
     Movsx,
     Movbe,
+    Bswap,
     Add,
     Adc,
     Sub,
@@ -291,6 +292,7 @@ enum class VectorMiscOp : uint8_t {
     VextractI128,
     Vperm2I128,
     Pmovmskb,
+    Movmskpd,
 };
 
 struct GuestOperand {

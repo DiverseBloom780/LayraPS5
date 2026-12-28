@@ -1054,6 +1054,169 @@ void TestInitClusterHandlers() {
         "known sysmodule export stubs were not registered");
     Require(invoke("ts6GlZOKRrE") == 0, "known sysmodule export stub did not return 0");
 
+    // sceSysmoduleUnloadModule (eR2bZFAAU0Q): SharpEmu returns success.
+    context.SetReg(HLE::CpuRegister::Rdi, 0x83);
+    Require(invoke("eR2bZFAAU0Q") == 0,
+        "sceSysmoduleUnloadModule did not return 0");
+
+    // scePthreadCondattrInit / Destroy: sync handle holder like rwlockattr.
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    Require(invoke("m5-2bsNfv7s") == errorValue(invalidArgument),
+        "scePthreadCondattrInit accepted a null pointer");
+    const uint64_t condAttrAddress = scratch + 0x180;
+    writeU64(condAttrAddress, 0);
+    context.SetReg(HLE::CpuRegister::Rdi, condAttrAddress);
+    Require(invoke("m5-2bsNfv7s") == 0 && readU64(condAttrAddress) != 0,
+        "scePthreadCondattrInit did not write a sync handle");
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    Require(invoke("waPcxYiR3WA") == errorValue(invalidArgument),
+        "scePthreadCondattrDestroy accepted a null pointer");
+    context.SetReg(HLE::CpuRegister::Rdi, condAttrAddress);
+    Require(invoke("waPcxYiR3WA") == 0 && readU64(condAttrAddress) == 0,
+        "scePthreadCondattrDestroy did not clear the handle");
+
+    // scePthreadOnce: null arguments are invalid; a new control block whose
+    // init routine cannot run fails with TRY_AGAIN and leaves state at 0.
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    context.SetReg(HLE::CpuRegister::Rsi, scratch + 0x1000);
+    context.SetReg(HLE::CpuRegister::Rdx, 0);
+    Require(invoke("14bOACANTBo") == errorValue(invalidArgument),
+        "scePthreadOnce accepted a null control block");
+    const uint64_t onceControl = scratch + 0x1C0;
+    writeI32(onceControl, 1);
+    context.SetReg(HLE::CpuRegister::Rdi, onceControl);
+    context.SetReg(HLE::CpuRegister::Rsi, 0);
+    Require(invoke("14bOACANTBo") == errorValue(invalidArgument),
+        "scePthreadOnce accepted a null init routine");
+    writeI32(onceControl, 0);
+    context.SetReg(HLE::CpuRegister::Rdi, onceControl);
+    context.SetReg(HLE::CpuRegister::Rsi, 0x1000);
+    Require(invoke("14bOACANTBo") == errorValue(static_cast<int32_t>(0x80020023u)),
+        "scePthreadOnce without a runnable init routine did not return TRY_AGAIN");
+    Require(readU32(onceControl) == 0,
+        "failed scePthreadOnce left the control block in progress");
+
+    // sceNpGetState: state pointer required; offline profile reports state 1.
+    context.SetReg(HLE::CpuRegister::Rdi, 1);
+    context.SetReg(HLE::CpuRegister::Rsi, 0);
+    Require(invoke("eQH7nWPcAgc") == errorValue(static_cast<int32_t>(0x80550003u)),
+        "sceNpGetState accepted a null state pointer");
+    context.SetReg(HLE::CpuRegister::Rsi, scratch + 0x200);
+    Require(invoke("eQH7nWPcAgc") == 0 && readU32(scratch + 0x200) == 1,
+        "sceNpGetState did not write state 1");
+
+    // sceNpGetAccountCountryA: signed-out offline shape zeros the country code.
+    writeU64(scratch + 0x204, 0xFFFFFFFFFFFFFFFFULL);
+    context.SetReg(HLE::CpuRegister::Rdi, 1);
+    context.SetReg(HLE::CpuRegister::Rsi, 0);
+    Require(invoke("JT+t00a3TxA") == errorValue(static_cast<int32_t>(0x80550003u)),
+        "sceNpGetAccountCountryA accepted a null country pointer");
+    context.SetReg(HLE::CpuRegister::Rsi, scratch + 0x204);
+    Require(invoke("JT+t00a3TxA") == errorValue(static_cast<int32_t>(0x80550006u)),
+        "sceNpGetAccountCountryA did not return SIGNED_OUT");
+    Require(readU32(scratch + 0x204) == 0,
+        "sceNpGetAccountCountryA did not zero the country code");
+
+    // sceAudioOut2Initialize: accepts any argument and returns 0.
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    Require(invoke("g2tViFIohHE") == 0, "sceAudioOut2Initialize(null) failed");
+    context.SetReg(HLE::CpuRegister::Rdi, scratch + 0x100);
+    Require(invoke("g2tViFIohHE") == 0, "sceAudioOut2Initialize(non-null) failed");
+
+    // sceAjmInitialize (Gen5): nonzero reserved value is allowed; context ids
+    // increase; a null output pointer returns 0x806A0001.
+    const int32_t ajmError = static_cast<int32_t>(0x806A0001u);
+    context.SetReg(HLE::CpuRegister::Rdi, 0x0000000300000000ULL);
+    context.SetReg(HLE::CpuRegister::Rsi, 0);
+    Require(invoke("dl+4eHSzUu4") == errorValue(ajmError),
+        "sceAjmInitialize accepted a null output pointer");
+    context.SetReg(HLE::CpuRegister::Rsi, scratch + 0x208);
+    writeI32(scratch + 0x208, 0x7FFFFFFF);
+    Require(invoke("dl+4eHSzUu4") == 0,
+        "sceAjmInitialize failed for Gen5 nonzero reserved");
+    const uint32_t firstAjmId = readU32(scratch + 0x208);
+    Require(invoke("dl+4eHSzUu4") == 0 && readU32(scratch + 0x208) == firstAjmId + 1,
+        "sceAjmInitialize did not hand out increasing context ids");
+
+    // Ampr command buffer constructors and SetBuffer (SharpEmu shapes).
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    Require(invoke("8aI7R7WaOlc") == 0,
+        "sceAmprCommandBufferConstructor(null) failed");
+    const uint64_t amprBuffer = scratch + 0x240;
+    writeU64(amprBuffer, 0xAAAAAAAAAAAAAAAAULL);
+    writeU64(amprBuffer + 0x10, 0xBBBBBBBBBBBBBBBBULL);
+    context.SetReg(HLE::CpuRegister::Rdi, amprBuffer);
+    Require(invoke("8aI7R7WaOlc") == 0, "sceAmprCommandBufferConstructor failed");
+    Require(readU64(amprBuffer) == 0 && readU64(amprBuffer + 0x10) == 0,
+        "sceAmprCommandBufferConstructor did not clear the 24-byte header");
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    Require(invoke("a8uLzYY--tM") == 0,
+        "sceAmprAprCommandBufferConstructor(null) failed");
+    const uint64_t aprBuffer = scratch + 0x280;
+    writeU64(aprBuffer + 0x18, 0x1111111111111111ULL);
+    writeU64(aprBuffer + 0x20, 0x2222222222222222ULL);
+    context.SetReg(HLE::CpuRegister::Rdi, aprBuffer);
+    context.SetReg(HLE::CpuRegister::Rsi, 0);
+    context.SetReg(HLE::CpuRegister::Rdx, 0);
+    Require(invoke("a8uLzYY--tM") == aprBuffer,
+        "sceAmprAprCommandBufferConstructor did not return the command buffer in RAX");
+    Require(readU64(aprBuffer + 0x18) == 0 && readU64(aprBuffer + 0x20) == 0,
+        "sceAmprAprCommandBufferConstructor did not zero the reserved slots");
+    const uint64_t amprSet = scratch + 0x300;
+    const uint64_t amprData = scratch + 0x800;
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    context.SetReg(HLE::CpuRegister::Rsi, amprData);
+    context.SetReg(HLE::CpuRegister::Rdx, 0x1000);
+    Require(invoke("N-FSPA4S3nI") == errorValue(invalidArgument),
+        "sceAmprCommandBufferSetBuffer accepted a null command buffer");
+    writeU64(amprSet + 0x10, 0);
+    context.SetReg(HLE::CpuRegister::Rdi, amprSet);
+    context.SetReg(HLE::CpuRegister::Rsi, amprData);
+    context.SetReg(HLE::CpuRegister::Rdx, 0x1000);
+    Require(invoke("N-FSPA4S3nI") == 0, "sceAmprCommandBufferSetBuffer failed");
+    Require(readU32(amprSet + 0x0C) == 0x1000 && readU64(amprSet + 0x10) == amprData &&
+            readU32(amprSet + 0x04) == 0 && readU32(amprSet + 0x08) == 0,
+        "sceAmprCommandBufferSetBuffer wrote the wrong command buffer fields");
+    Require(invoke("N-FSPA4S3nI") == errorValue(static_cast<int32_t>(0x80020010u)),
+        "sceAmprCommandBufferSetBuffer did not return EBUSY for a second buffer");
+
+    // sceKernelLoadStartModule: existing module returns its handle; missing or
+    // invalid requests fail; flags and options are not implemented.
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    context.SetReg(HLE::CpuRegister::Rcx, 0);
+    context.SetReg(HLE::CpuRegister::R8, 0);
+    context.SetReg(HLE::CpuRegister::R9, 0);
+    Require(invoke("wzvqT4UqKX8") == errorValue(invalidArgument),
+        "sceKernelLoadStartModule accepted a null path");
+    const uint64_t modulePath = scratch + 0x320;
+    const char missingPath[] = "libmissing.so";
+    Require(memory->TryWrite(modulePath, reinterpret_cast<const uint8_t*>(missingPath),
+                sizeof(missingPath)), "could not write the module path fixture");
+    writeI32(scratch + 0x3F0, -1);
+    context.SetReg(HLE::CpuRegister::Rdi, modulePath);
+    context.SetReg(HLE::CpuRegister::R9, scratch + 0x3F0);
+    Require(invoke("wzvqT4UqKX8") == errorValue(notFound),
+        "sceKernelLoadStartModule did not return NOT_FOUND for a missing module");
+    Require(readU32(scratch + 0x3F0) == 0,
+        "sceKernelLoadStartModule did not clear the result word");
+    const int32_t fakeHandle = Core::Loader::ModuleRegistry::Instance().RegisterModule(
+        "libfake.so", nullptr, false);
+    Require(fakeHandle > 0, "could not seed the module registry fixture");
+    const uint64_t fakePath = scratch + 0x340;
+    const char fakeName[] = "libfake.so";
+    Require(memory->TryWrite(fakePath, reinterpret_cast<const uint8_t*>(fakeName), sizeof(fakeName)),
+        "could not write the loaded module path fixture");
+    context.SetReg(HLE::CpuRegister::Rdi, fakePath);
+    context.SetReg(HLE::CpuRegister::R9, 0);
+    Require(invoke("wzvqT4UqKX8") == static_cast<uint64_t>(static_cast<int64_t>(fakeHandle)),
+        "sceKernelLoadStartModule did not return the loaded module handle");
+    context.SetReg(HLE::CpuRegister::Rdi, fakePath);
+    context.SetReg(HLE::CpuRegister::Rcx, 1);
+    Require(invoke("wzvqT4UqKX8") == errorValue(static_cast<int32_t>(
+                HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_IMPLEMENTED)),
+        "sceKernelLoadStartModule did not reject flags");
+    Core::Loader::ModuleRegistry::Instance().Reset();
+
     // SaveDataInitialize3 / UserServiceInitialize / NpGameIntentInitialize:
     // references accept null or non-null parameters and return 0.
     context.SetReg(HLE::CpuRegister::Rdi, 0);
@@ -4757,6 +4920,70 @@ void TestCooperativeHleCancellation() {
         "cooperative HLE cancellation exit reason was not preserved");
 }
 
+void TestProcessStateReset() {
+    auto memory = std::make_shared<Core::Memory::NativeVirtualMemory>();
+    HLE::ModuleManager manager;
+    Libs::Kernel::KernelExports::RegisterExports(manager);
+    Libs::Kernel::RuntimeCompat::Register(manager);
+    HLE::CpuContext context(*memory, HLE::Generation::Gen5);
+    constexpr uint64_t scratch = 0x21000000;
+    const auto flags = Core::Loader::ProgramHeaderFlags::Read |
+        Core::Loader::ProgramHeaderFlags::Write;
+    memory->Map(scratch, 0x4000, 0, nullptr, 0, flags);
+    const auto invoke = [&](const char* nid) {
+        HLE::ExportedFunction function;
+        Require(manager.TryGetExport(nid, HLE::Generation::Gen5, function),
+            std::string("missing export ") + nid);
+        const auto result = HLE::InvokeHleHandler(function, context);
+        Require(!result.threw, std::string("export threw: ") + nid);
+        return result.guestRax;
+    };
+    const auto errorValue = [](int32_t code) {
+        return static_cast<uint64_t>(static_cast<int64_t>(code));
+    };
+    Libs::Kernel::KernelExports::ResetProcessState();
+    Libs::Kernel::RuntimeCompat::ResetProcessState();
+
+    // KernelExports::ResetProcessState restarts sync handles at 1 and clears
+    // the condattr table, so a condattr init gets handle 1.
+    const uint64_t attrAddress = scratch + 0x100;
+    uint64_t marker = 0xDEADBEEFULL;
+    Require(memory->TryWrite(attrAddress, reinterpret_cast<const uint8_t*>(&marker), sizeof(marker)),
+        "could not seed condattr storage");
+    context.SetReg(HLE::CpuRegister::Rdi, attrAddress);
+    Require(invoke("m5-2bsNfv7s") == 0, "scePthreadCondattrInit failed after reset");
+    uint64_t attrHandle = 0;
+    Require(memory->TryRead(attrAddress, reinterpret_cast<uint8_t*>(&attrHandle), sizeof(attrHandle)) &&
+            attrHandle == 1, "KernelExports reset did not restart the sync handle sequence");
+
+    // RuntimeCompat::ResetProcessState restarts the AJM context id at 1.
+    const uint64_t contextAddress = scratch + 0x110;
+    context.SetReg(HLE::CpuRegister::Rdi, 0x0000000300000000ULL);
+    context.SetReg(HLE::CpuRegister::Rsi, contextAddress);
+    Require(invoke("dl+4eHSzUu4") == 0, "sceAjmInitialize failed after reset");
+    uint32_t ajmId = 0;
+    Require(memory->TryRead(contextAddress, reinterpret_cast<uint8_t*>(&ajmId), sizeof(ajmId)) &&
+            ajmId == 1, "RuntimeCompat reset did not restart the AJM context id at 1");
+
+    // Net pool records are cleared: a pool id created before a reset is gone.
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    context.SetReg(HLE::CpuRegister::Rsi, 0x1000);
+    context.SetReg(HLE::CpuRegister::Rdx, 0);
+    const uint64_t createdIdRaw = invoke("dgJBaeJnGpo");
+    Require(createdIdRaw != 0, "sceNetPoolCreate returned no pool id before reset");
+    Libs::Kernel::RuntimeCompat::ResetProcessState();
+    context.SetReg(HLE::CpuRegister::Rdi, createdIdRaw);
+    Require(invoke("K7RlrTkI-mw") == errorValue(static_cast<int32_t>(0x80410109u)),
+        "RuntimeCompat reset did not clear the net pool table");
+    const uint64_t contextAfterReset = scratch + 0x118;
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    context.SetReg(HLE::CpuRegister::Rsi, contextAfterReset);
+    Require(invoke("dl+4eHSzUu4") == 0, "sceAjmInitialize failed after second reset");
+    ajmId = 0;
+    Require(memory->TryRead(contextAfterReset, reinterpret_cast<uint8_t*>(&ajmId), sizeof(ajmId)) &&
+            ajmId == 1, "second RuntimeCompat reset did not restart the AJM context id at 1");
+}
+
 void TestHleTraceRing() {
     constexpr uint64_t kCode = 0x170000000ULL;
     constexpr uint64_t kImports = 0x171000000ULL;
@@ -4939,6 +5166,40 @@ void TestHleTraceRing() {
         "ring did not retain the newest 256 entries");
     Require(ring.MarkUnresolvedDumpOnce("dupNid") && !ring.MarkUnresolvedDumpOnce("dupNid"),
         "unresolved dump dedup failed");
+
+    // Fatal fault dump prints the full ring capacity, not the 50-entry close sample.
+    ring.Reset();
+    for (int index = 0; index < 300; ++index) {
+        ring.RecordResolved(7, "libTrace", "Fatal", "fatalNid", zeroArgs,
+            static_cast<uint64_t>(index));
+    }
+    log.Clear();
+    const std::vector<uint8_t> fatalCode{0x31, 0xC0, 0x48, 0x8B, 0x00, 0xC3}; // xor eax,eax; mov rax,[rax]; ret
+    Require(memory->TryWrite(kCode, fatalCode.data(), fatalCode.size()),
+        "could not write fatal trace-ring program");
+    const std::unordered_map<uint64_t, std::string> noImports;
+    const auto fatalResult = dispatcher.DispatchFunction(kCode, HLE::Generation::Gen5, noImports, {}, options);
+    Require(fatalResult == HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT,
+        "fatal trace-ring guest did not fault");
+    const auto fatalLog = log.Snapshot();
+    size_t fatalHeader = fatalLog.size();
+    for (size_t index = 0; index < fatalLog.size(); ++index) {
+        if (fatalLog[index].category == "HLE_TRACE" &&
+            fatalLog[index].message.find("HLE trace dump (guest fault at RIP") != std::string::npos) {
+            fatalHeader = index;
+            break;
+        }
+    }
+    Require(fatalHeader < fatalLog.size(), "fatal fault dump was not logged");
+    size_t fatalEntryLines = 0;
+    for (size_t index = fatalHeader + 1; index < fatalLog.size(); ++index) {
+        if (fatalLog[index].category != "HLE_TRACE") break;
+        if (fatalLog[index].message.find("HLE trace dump (") != std::string::npos) break;
+        if (!fatalLog[index].message.empty() && fatalLog[index].message[0] == '#') ++fatalEntryLines;
+    }
+    Require(fatalEntryLines == HLE::HleTraceRing::kCapacity,
+        "fatal fault dump did not print all 256 ring entries, got " +
+            std::to_string(fatalEntryLines));
     ring.Reset();
 }
 #endif
@@ -4961,6 +5222,7 @@ int main(int argc, char** argv) {
         if (selected == "all" || selected == "abi") TestAbiAndGuestMemory();
         if (selected == "all" || selected == "exports") TestRegisteredExports();
         if (selected == "all" || selected == "exports") TestInitClusterHandlers();
+        if (selected == "all" || selected == "exports") TestProcessStateReset();
         if (selected == "all" || selected == "exports") TestAgcExports();
         if (selected == "all" || selected == "exports" || selected == "rwlock") TestPthreadRwlock();
         if (selected == "all" || selected == "exports") TestPthreadMutexRecursion();

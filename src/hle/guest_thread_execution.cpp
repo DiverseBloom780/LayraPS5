@@ -376,6 +376,70 @@ bool GuestThreadScheduler::TryRunGuestExceptionHandler(
     return success;
 }
 
+bool GuestThreadScheduler::TryCallGuestFunction(CpuContext& context, uint64_t functionAddress,
+                                                uint64_t argument, std::string& outError) {
+    if (functionAddress < 0x10000) {
+        outError = "nested guest call address is invalid";
+        return false;
+    }
+    std::shared_ptr<ThreadState> state = FindThread(GuestThreadExecution::CurrentGuestThreadHandle());
+    if (!state && context.guestThreadId != 0) state = FindThread(context.guestThreadId);
+    if (!state) {
+        outError = "nested guest call has no guest thread state";
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(state->gate);
+        if (state->callingGuestFunction) {
+            outError = "guest thread is already in a nested guest call";
+            return false;
+        }
+        state->callingGuestFunction = true;
+    }
+    struct NestedCallGuard {
+        ThreadState* state;
+        ~NestedCallGuard() {
+            std::lock_guard<std::mutex> lock(state->gate);
+            state->callingGuestFunction = false;
+        }
+    } guard{state.get()};
+
+    if (!TryMapExceptionStack(*state, outError)) return false;
+    const GuestExceptionContextSnapshot saved = CaptureContext(context);
+    const uint64_t alignedTop = (state->exceptionStackBase + state->exceptionStackSize) & ~0xFULL;
+    const uint64_t stackPointer = alignedTop - sizeof(uint64_t);
+    if (!context.TryWriteUInt64(stackPointer, kThreadReturnStub)) {
+        outError = "could not write the nested guest call return address";
+        RestoreContext(context, saved);
+        return false;
+    }
+
+    context.rip = functionAddress;
+    context.SetReg(CpuRegister::Rsp, stackPointer);
+    context.SetReg(CpuRegister::Rdi, argument);
+    context.SetReg(CpuRegister::Rsi, 0);
+    context.SetReg(CpuRegister::Rdx, 0);
+
+    // The nested dispatch keeps the outer call's heartbeat record: the thread
+    // is already registered as live by the dispatcher that invoked the HLE.
+    auto backend = std::make_shared<Core::Cpu::Recompiler::RecompilerBackend>();
+    backend->SetTrackLiveThread(false);
+    backend->SetModuleManager(moduleManager_);
+    Core::Cpu::CpuExecutionOptions options;
+    options.cancellationToken = cancellationToken_;
+    OrbisGen2Result result = OrbisGen2Result::ORBIS_GEN2_ERROR_CPU_TRAP;
+    const bool executed = backend->TryExecute(context, functionAddress, generation_, importStubs_,
+        runtimeSymbols_, options, result);
+    const bool success = executed && result == OrbisGen2Result::ORBIS_GEN2_OK;
+    if (!success) {
+        outError = executed
+            ? "nested guest call returned result " + std::to_string(static_cast<int>(result))
+            : "nested guest call failed: " + backend->LastError();
+    }
+    RestoreContext(context, saved);
+    return success;
+}
+
 bool GuestThreadScheduler::TryDeliverPendingException(ThreadState& state, CpuContext& context,
                                                        std::string& outError) {
     uint64_t handler = 0;

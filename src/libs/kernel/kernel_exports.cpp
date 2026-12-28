@@ -6,8 +6,10 @@
 #include "../../hle/hle_data_symbols.h"
 #include "../../hle/guest_exception_handlers.h"
 #include "../../hle/hle_diagnostics.h"
+#include "../../core/loader/module_registry.h"
 #include "../../logging/log.h"
 #include <algorithm>
+#include <filesystem>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -18,6 +20,7 @@
 #include <sstream>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #ifdef _MSC_VER
 #include <intrin.h>
 #else
@@ -106,6 +109,15 @@ std::atomic<uint64_t> g_nextSyncHandle{1};
 // POSIX sem_t values are keyed by their guest address. They are separate from
 // kernel semaphore handles because POSIX sem_* returns 0/-1 plus errno.
 std::unordered_map<uint64_t, std::shared_ptr<HostSema>> g_posixSemaphores;
+std::unordered_set<uint64_t> g_condAttrs;
+// scePthreadOnce control gates keyed by guest control-block address.
+struct HostOnceGate {
+    std::mutex gate;
+    std::condition_variable condition;
+    int32_t state = 0; // 0 = uninitialized, 1 = in progress, 2 = done.
+};
+std::mutex g_onceGatesMutex;
+std::unordered_map<uint64_t, std::shared_ptr<HostOnceGate>> g_onceGates;
 
 constexpr int kPosixEintr = 4;
 constexpr int kPosixEinval = 22;
@@ -150,6 +162,18 @@ uint64_t AllocateSyncHandle() {
     return handle;
 }
 
+/// Clears every kernel synchronization table. Caller holds g_syncMutex.
+void ClearSyncObjectTablesLocked() {
+    g_mutexes.clear();
+    g_conditions.clear();
+    g_rwlocks.clear();
+    g_rwlockAttrs.clear();
+    g_condAttrs.clear();
+    g_semaphores.clear();
+    g_eventFlags.clear();
+    g_posixSemaphores.clear();
+}
+
 bool AllocateSyncObject(HLE::CpuContext& ctx, uint64_t& objectAddress) {
     uint64_t offset = 0;
     {
@@ -166,10 +190,7 @@ bool AllocateSyncObject(HLE::CpuContext& ctx, uint64_t& objectAddress) {
             g_syncObjectArenaMemory = &memory;
             g_syncObjectArenaNextOffset = 0;
             g_syncObjectArenaMappedBytes = 0;
-            g_mutexes.clear();
-            g_conditions.clear();
-            g_rwlocks.clear();
-            g_rwlockAttrs.clear();
+            ClearSyncObjectTablesLocked();
         }
         offset = (g_syncObjectArenaNextOffset + kSyncObjectAlignment - 1) &
             ~(kSyncObjectAlignment - 1);
@@ -625,8 +646,37 @@ KernelExports::ProcessState KernelExports::GetProcessState() {
 }
 
 void KernelExports::ResetProcessState() {
-    std::lock_guard<std::mutex> lock(g_processStateMutex);
-    g_processState = {};
+    {
+        std::lock_guard<std::mutex> lock(g_processStateMutex);
+        g_processState = {};
+    }
+    {
+        std::lock_guard<std::mutex> lock(coredumpGate);
+        coredumpHandler = 0;
+        coredumpHandlerContext = 0;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_dynamicSymbolMutex);
+        g_threadPriorities.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_syncMutex);
+        ClearSyncObjectTablesLocked();
+        g_nextSyncHandle.store(1, std::memory_order_relaxed);
+        g_syncObjectArenaMemory = nullptr;
+        g_syncObjectArenaNextOffset = 0;
+        g_syncObjectArenaMappedBytes = 0;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_onceGatesMutex);
+        g_onceGates.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_pthreadKeyMutex);
+        g_pthreadKeys.fill({});
+        g_pthreadKeySequence = 0;
+        g_pthreadSpecific.clear();
+    }
 }
 
 void KernelExports::RegisterExports(HLE::ModuleManager& manager) {
@@ -651,6 +701,7 @@ void KernelExports::RegisterExports(HLE::ModuleManager& manager) {
     manager.RegisterExport({"bzQExy189ZI", "_init_env", "libc", Generation::Gen4 | Generation::Gen5, InitEnv});
     manager.RegisterExport({"g8cM39EUZ6o", "sceSysmoduleLoadModule", "libSceSysmodule", Generation::Gen4 | Generation::Gen5, SysmoduleLoadModule});
     manager.RegisterExport({"39iV5E1HoCk", "sceSysmoduleLoadModuleInternal", "libSceSysmodule", Generation::Gen4 | Generation::Gen5, SysmoduleLoadModuleInternal});
+    manager.RegisterExport({"eR2bZFAAU0Q", "sceSysmoduleUnloadModule", "libSceSysmodule", Generation::Gen4 | Generation::Gen5, SysmoduleUnloadModule});
 
     // Verified pthread/synchronization NIDs from the pinned SharpEmu reference.
     manager.RegisterExport({"OxhIB8LB-PQ", "pthread_create", "libKernel", Generation::Gen4 | Generation::Gen5, PthreadCreate});
@@ -658,6 +709,7 @@ void KernelExports::RegisterExports(HLE::ModuleManager& manager) {
     manager.RegisterExport({"Jmi+9w9u0E4", "pthread_create_name_np", "libKernel", Generation::Gen4 | Generation::Gen5, PthreadCreateNameNp});
     manager.RegisterExport({"W0Hpm2X0uPE", "scePthreadSetprio", "libKernel", Generation::Gen4 | Generation::Gen5, PthreadSetprio});
     manager.RegisterExport({"LwG8g3niqwA", "sceKernelDlsym", "libKernel", Generation::Gen4 | Generation::Gen5, Dlsym});
+    manager.RegisterExport({"wzvqT4UqKX8", "sceKernelLoadStartModule", "libKernel", Generation::Gen4 | Generation::Gen5, LoadStartModule});
     manager.RegisterExport({"3kg7rT0NQIs", "scePthreadExit", "libKernel", Generation::Gen4 | Generation::Gen5, PthreadExit});
     manager.RegisterExport({"FJrT5LuUBAU", "pthread_exit", "libScePosix", Generation::Gen4 | Generation::Gen5, PosixPthreadExit});
     manager.RegisterExport({"onNY9Byn-W8", "scePthreadJoin", "libKernel", Generation::Gen4 | Generation::Gen5, PthreadJoin});
@@ -705,6 +757,13 @@ void KernelExports::RegisterExports(HLE::ModuleManager& manager) {
     manager.RegisterExport({"i2ifZ3fS2fo", "scePthreadRwlockattrDestroy", "libKernel", Generation::Gen4 | Generation::Gen5, PthreadRwlockattrDestroy});
     manager.RegisterExport({"qsdmgXjqSgk", "pthread_rwlockattr_destroy", "libKernel", Generation::Gen4 | Generation::Gen5, PthreadRwlockattrDestroy});
     manager.RegisterExport({"h-OifiouBd8", "scePthreadRwlockattrSettype", "libKernel", Generation::Gen4 | Generation::Gen5, PthreadRwlockattrSettype});
+    // Verified condattr NIDs from SharpEmu and KytyPS5 (condattr is a sync handle
+    // holder, the same shape as the rwlockattr handlers above).
+    manager.RegisterExport({"m5-2bsNfv7s", "scePthreadCondattrInit", "libKernel", Generation::Gen4 | Generation::Gen5, PthreadCondattrInit});
+    manager.RegisterExport({"waPcxYiR3WA", "scePthreadCondattrDestroy", "libKernel", Generation::Gen4 | Generation::Gen5, PthreadCondattrDestroy});
+    // Verified pthread once NIDs (SharpEmu KernelPthreadCompatExports).
+    manager.RegisterExport({"14bOACANTBo", "scePthreadOnce", "libKernel", Generation::Gen4 | Generation::Gen5, PthreadOnce});
+    manager.RegisterExport({"Z4QosVuAsA0", "pthread_once", "libKernel", Generation::Gen4 | Generation::Gen5, PthreadOnce});
 
     manager.RegisterExport({"2Tb92quprl0", "scePthreadCondInit", "libKernel", Generation::Gen4 | Generation::Gen5, PthreadCondInit});
     manager.RegisterExport({"0TyVk4MSLt0", "pthread_cond_init", "libKernel", Generation::Gen4 | Generation::Gen5, PthreadCondInit});
@@ -999,6 +1058,58 @@ int KernelExports::SysmoduleLoadModuleInternal(HLE::CpuContext& ctx) {
     HLE::HleDiagnostics::WriteInfo(HLE::HleDiagnostic::ImportResolution, message.str());
     ctx.SetReg(HLE::CpuRegister::Rax, static_cast<uint64_t>(static_cast<int64_t>(result)));
     return result;
+}
+
+int KernelExports::SysmoduleUnloadModule(HLE::CpuContext& ctx) {
+    const uint32_t moduleId = static_cast<uint32_t>(ctx[HLE::CpuRegister::Rdi]);
+    uint64_t caller = 0;
+    (void)ctx.TryReadUInt64(ctx[HLE::CpuRegister::Rsp], caller);
+    // SharpEmu treats module unload as a no-op success; modules stay loaded
+    // for the run. Kyty rejects unknown IDs, which is not needed by any hit.
+    std::ostringstream message;
+    message << "sceSysmoduleUnloadModule hit (NID eR2bZFAAU0Q): module_id=0x"
+            << std::hex << (moduleId & 0xFFFF) << " caller=0x" << caller;
+    HLE::HleDiagnostics::WriteInfo(HLE::HleDiagnostic::ImportResolution, message.str());
+    return ReturnOk(ctx);
+}
+
+int KernelExports::LoadStartModule(HLE::CpuContext& ctx) {
+    const uint64_t pathAddress = ctx[HLE::CpuRegister::Rdi];
+    const uint64_t flags = ctx[HLE::CpuRegister::Rcx];
+    const uint64_t optionAddress = ctx[HLE::CpuRegister::R8];
+    const uint64_t resultAddress = ctx[HLE::CpuRegister::R9];
+    if (resultAddress != 0 && !ctx.TryWriteUInt32(resultAddress, 0)) {
+        return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    }
+    std::string path;
+    if (pathAddress == 0 || !ctx.TryReadNullTerminatedUtf8(pathAddress, 512, path) ||
+        path.empty()) {
+        HLE::HleDiagnostics::Write(HLE::HleDiagnostic::InvalidGuestPointer,
+            "sceKernelLoadStartModule received an unreadable or empty path.", true);
+        return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+    }
+    HLE::HleDiagnostics::WriteInfo(HLE::HleDiagnostic::ImportResolution,
+        "sceKernelLoadStartModule hit (NID wzvqT4UqKX8): path=" + path);
+    if (flags != 0 || optionAddress != 0) {
+        // Dynamic module loading with flags/options is not implemented yet.
+        return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_IMPLEMENTED);
+    }
+    // Dynamic loading is deferred. A module that is already loaded (a dependency
+    // or a previously loaded image) returns its existing handle and does not
+    // run its initializer again, matching a load of an already-loaded module.
+    Core::Loader::LoadedModule module;
+    if (Core::Loader::ModuleRegistry::Instance().TryGetModuleByName(path, module)) {
+        ctx.SetReg(HLE::CpuRegister::Rax, static_cast<uint64_t>(module.handle));
+        return 0;
+    }
+    const std::string filename = std::filesystem::path(path).filename().string();
+    if (!filename.empty() && filename != path &&
+        Core::Loader::ModuleRegistry::Instance().TryGetModuleByName(filename, module)) {
+        ctx.SetReg(HLE::CpuRegister::Rax, static_cast<uint64_t>(module.handle));
+        return 0;
+    }
+    LOG_INFO("KERNEL", "sceKernelLoadStartModule: module is not loaded: " + path);
+    return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_FOUND);
 }
 
 int KernelExports::PthreadCreate(HLE::CpuContext& ctx) {
@@ -1486,6 +1597,122 @@ int KernelExports::PthreadRwlockUnlock(HLE::CpuContext& ctx) {
     if (--reader->second == 0) rwlock->readers.erase(reader);
     if (rwlock->readerCount == 0 || rwlock->waitingWriters > 0) {
         rwlock->condition.notify_all();
+    }
+    return ReturnOk(ctx);
+}
+
+int KernelExports::PthreadCondattrInit(HLE::CpuContext& ctx) {
+    const uint64_t attrAddress = ctx[HLE::CpuRegister::Rdi];
+    if (attrAddress == 0) {
+        return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+    }
+    const uint64_t attrHandle = AllocateSyncHandle();
+    {
+        std::lock_guard<std::mutex> lock(g_syncMutex);
+        g_condAttrs.insert(attrHandle);
+    }
+    if (!ctx.TryWriteUInt64(attrAddress, attrHandle)) {
+        std::lock_guard<std::mutex> lock(g_syncMutex);
+        g_condAttrs.erase(attrHandle);
+        return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    }
+    return ReturnOk(ctx);
+}
+
+int KernelExports::PthreadCondattrDestroy(HLE::CpuContext& ctx) {
+    const uint64_t attrAddress = ctx[HLE::CpuRegister::Rdi];
+    if (attrAddress == 0) {
+        return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+    }
+    uint64_t attrHandle = 0;
+    if (!ctx.TryReadUInt64(attrAddress, attrHandle)) {
+        return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    }
+    if (attrHandle != 0) {
+        std::lock_guard<std::mutex> lock(g_syncMutex);
+        g_condAttrs.erase(attrHandle);
+    }
+    if (!ctx.TryWriteUInt64(attrAddress, 0)) {
+        return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    }
+    return ReturnOk(ctx);
+}
+
+int KernelExports::PthreadOnce(HLE::CpuContext& ctx) {
+    const uint64_t controlAddress = ctx[HLE::CpuRegister::Rdi];
+    const uint64_t initRoutine = ctx[HLE::CpuRegister::Rsi];
+    const uint64_t initArgument = ctx[HLE::CpuRegister::Rdx];
+    if (controlAddress == 0 || initRoutine == 0) {
+        return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+    }
+    uint32_t controlState = 0;
+    if (!ctx.TryReadUInt32(controlAddress, controlState)) {
+        return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    }
+    if (controlState == 2) return ReturnOk(ctx);
+    std::shared_ptr<HostOnceGate> once;
+    {
+        std::lock_guard<std::mutex> lock(g_onceGatesMutex);
+        auto& entry = g_onceGates[controlAddress];
+        if (!entry) entry = std::make_shared<HostOnceGate>();
+        once = entry;
+    }
+    {
+        std::unique_lock<std::mutex> lock(once->gate);
+        for (;;) {
+            uint32_t observed = 0;
+            if (!ctx.TryReadUInt32(controlAddress, observed)) {
+                return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+            }
+            if (observed == 2 || once->state == 2) {
+                once->state = 2;
+                return ReturnOk(ctx);
+            }
+            if (ctx.IsCancellationRequested()) {
+                return ReturnError(ctx, static_cast<HLE::OrbisGen2Result>(0x80020023));
+            }
+            if (once->state == 1 || observed == 1) {
+                if (!WaitCancellable(ctx, once->condition, lock,
+                        [&] { return once->state != 1; })) {
+                    return ReturnError(ctx, static_cast<HLE::OrbisGen2Result>(0x80020023));
+                }
+                continue;
+            }
+            // 0 -> 1: this thread owns initialization. Publish 1 to guest
+            // storage before running the routine so other threads wait.
+            if (!ctx.TryWriteUInt32(controlAddress, 1)) {
+                return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+            }
+            once->state = 1;
+            break;
+        }
+    }
+    // Release the gate before the guest call. Waiters poll with a short timeout
+    // and can observe cancellation while the initializer runs.
+    auto scheduler = HLE::GuestThreadExecution::GetScheduler();
+    bool completed = false;
+    std::string error;
+    if (scheduler) completed = scheduler->TryCallGuestFunction(
+        ctx, initRoutine, initArgument, error);
+    else error = "no guest thread scheduler is installed";
+    {
+        std::lock_guard<std::mutex> lock(once->gate);
+        if (!completed) {
+            once->state = 0;
+            (void)ctx.TryWriteUInt32(controlAddress, 0);
+            once->condition.notify_all();
+        } else {
+            once->state = 2;
+            (void)ctx.TryWriteUInt32(controlAddress, 2);
+            once->condition.notify_all();
+        }
+    }
+    if (!completed) {
+        HLE::HleDiagnostics::Write(HLE::HleDiagnostic::HandlerFailure,
+            "scePthreadOnce init routine failed: " + error);
+        // SCE_KERNEL_ERROR_TRY_AGAIN: the routine did not complete; a later
+        // call can try again.
+        return ReturnError(ctx, static_cast<HLE::OrbisGen2Result>(0x80020023));
     }
     return ReturnOk(ctx);
 }

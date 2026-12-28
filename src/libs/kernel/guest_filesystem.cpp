@@ -440,7 +440,15 @@ void GuestFileSystem::Reset() {
     std::lock_guard<std::mutex> lock(mutex_);
     CloseAllLocked();
     nextHandle_ = 100;
+    ioCounters_ = {};
     mounts_.clear();
+}
+
+void GuestFileSystem::ResetRunState() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    CloseAllLocked();
+    nextHandle_ = 100;
+    ioCounters_ = {};
 }
 
 void GuestFileSystem::CloseHandles() {

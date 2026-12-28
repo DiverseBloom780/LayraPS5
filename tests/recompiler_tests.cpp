@@ -1171,6 +1171,59 @@ void TestMovbe() {
     }
 }
 
+void TestBswap() {
+    {
+        Fixture f;
+        f.context.SetReg(CpuRegister::Rax, 0xFFFFFFFF11223344ULL);
+        const uint64_t flags = 0x202 | kFlagCF | kFlagZF | kFlagSF | kFlagOF;
+        f.context.rflags = flags;
+        f.WriteCode({0x0F, 0xC8, 0xC3}); // bswap eax; ret
+        f.Run();
+        Require(f.context.GetReg(CpuRegister::Rax) == 0x0000000044332211ULL,
+            "32-bit BSWAP did not byte-swap or zero-extend");
+        Require(f.context.rflags == flags, "BSWAP changed the flags");
+        InstructionDecoder decoder;
+        DecodedInstruction ins;
+        std::string error;
+        Require(decoder.DecodeOne(*f.memory, kCode, ins, error) &&
+                ins.opcode == GuestOpcode::Bswap && ins.operandCount == 1 &&
+                ins.operands[0].kind == OperandKind::Register && ins.operands[0].width == 32,
+            "BSWAP did not decode as a 32-bit register operation: " + error);
+    }
+    {
+        Fixture f;
+        f.context.SetReg(CpuRegister::Rdi, 0x1122334455667788ULL);
+        f.WriteCode({0x48, 0x0F, 0xCF, 0xC3}); // bswap rdi; ret
+        f.Run();
+        Require(f.context.GetReg(CpuRegister::Rdi) == 0x8877665544332211ULL,
+            "64-bit BSWAP did not byte-swap");
+        InstructionDecoder decoder;
+        DecodedInstruction ins;
+        std::string error;
+        Require(decoder.DecodeOne(*f.memory, kCode, ins, error) &&
+                ins.opcode == GuestOpcode::Bswap && ins.operandCount == 1 &&
+                ins.operands[0].kind == OperandKind::Register &&
+                ins.operands[0].reg == 7 && ins.operands[0].width == 64,
+            "BSWAP rdi did not decode as a 64-bit register operation: " + error);
+    }
+    {
+        Fixture f;
+        f.context.SetReg(CpuRegister::R8, 0x0102030405060708ULL);
+        f.WriteCode({0x49, 0x0F, 0xC8, 0xC3}); // bswap r8; ret
+        f.Run();
+        Require(f.context.GetReg(CpuRegister::R8) == 0x0807060504030201ULL,
+            "BSWAP r8 did not byte-swap");
+    }
+    {
+        Fixture f;
+        f.context.SetReg(CpuRegister::Rcx, 0x1122334455667788ULL);
+        f.WriteCode({0x0F, 0xC9, 0xC3}); // bswap ecx; ret
+        f.Run();
+        Require(f.context.GetReg(CpuRegister::Rcx) == 0x0000000088776655ULL,
+            "32-bit BSWAP ecx did not clear the upper half");
+    }
+}
+
 void WriteF32(CpuContext& c, uint64_t address, float value) {
     uint32_t bits = 0;
     std::memcpy(&bits, &value, sizeof(bits));
@@ -4369,6 +4422,29 @@ void TestVexGaps() {
                 ins.operandCount == 3 && ins.operands[0].reg == 6 &&
                 ins.operands[1].reg == 4 && ins.operands[2].reg == 1,
                 "vpminud decoded wrong metadata");
+        f.WriteCode({0xC5, 0xF9, 0x50, 0xC9, 0xC3}); // vmovmskpd ecx,xmm1; ret
+        Require(decoder.DecodeOne(*f.memory, kCode, ins, error),
+                "vmovmskpd decode failed: " + error);
+        Require(ins.opcode == GuestOpcode::VectorMisc && ins.vex &&
+                ins.vectorMisc == VectorMiscOp::Movmskpd && ins.operandCount == 2 &&
+                ins.operands[0].kind == OperandKind::Register &&
+                ins.operands[0].reg == 1 && ins.operands[0].width == 32 &&
+                ins.operands[1].kind == OperandKind::Xmm && ins.operands[1].reg == 1,
+                "vmovmskpd decoded wrong metadata");
+        f.WriteCode({0xC4, 0xE1, 0x7D, 0x50, 0xC9, 0xC3}); // vmovmskpd ecx,ymm1; ret
+        Require(decoder.DecodeOne(*f.memory, kCode, ins, error),
+                "vmovmskpd ymm decode failed: " + error);
+        Require(ins.opcode == GuestOpcode::VectorMisc && ins.vex &&
+                ins.vectorMisc == VectorMiscOp::Movmskpd && ins.operandCount == 2 &&
+                ins.operands[1].kind == OperandKind::Ymm && ins.operands[1].reg == 1,
+                "vmovmskpd ymm decoded wrong metadata");
+        f.WriteCode({0x66, 0x0F, 0x50, 0xC9, 0xC3}); // movmskpd ecx,xmm1; ret
+        Require(decoder.DecodeOne(*f.memory, kCode, ins, error),
+                "movmskpd decode failed: " + error);
+        Require(ins.opcode == GuestOpcode::VectorMisc && !ins.vex &&
+                ins.vectorMisc == VectorMiscOp::Movmskpd && ins.operandCount == 2 &&
+                ins.operands[1].kind == OperandKind::Xmm,
+                "movmskpd decoded wrong metadata");
     }
     // vpmovmskb 128-bit source: sign bits and 32-bit zero-extension.
     {
@@ -4380,17 +4456,74 @@ void TestVexGaps() {
         Require(f.context.GetReg(CpuRegister::Rdx) == 0x86A5ULL,
                 "VPMOVMSKB 128-bit mask or 32-bit zero extension was wrong");
     }
-    // vpmovmskb 256-bit source.
+        // vpmovmskb 256-bit source.
     {
         Fixture f;
         f.context.SetXmmRegister(1, 0, 0);
         f.context.SetYmmUpper(1, 0x0000000000000080ULL, 0x8000000000000000ULL);
         f.context.SetReg(CpuRegister::Rcx, 0xFFFFFFFFFFFFFFFFULL);
-        f.WriteCode({0xC4,0xE1,0x7D,0xD7,0xC9, 0xC3}); // vpmovmskb ecx,ymm1; ret
+        f.WriteCode({0xC4, 0xE1, 0x7D, 0xD7, 0xC9, 0xC3}); // vpmovmskb ecx,ymm1; ret
         f.Run();
         Require(f.context.GetReg(CpuRegister::Rcx) == 0x80010000ULL,
                 "VPMOVMSKB 256-bit mask was wrong");
     }
+    // vmovmskpd 128-bit source: sign bits of two doubles.
+    {
+        Fixture f;
+        f.context.SetXmmRegister(1, 0xBFF8000000000000ULL, 0x4000000000000000ULL); // -1.5, +2.0
+        f.context.SetReg(CpuRegister::Rcx, 0xFFFFFFFFFFFFFFFFULL);
+        const uint64_t flags = f.context.rflags;
+        f.WriteCode({0xC5, 0xF9, 0x50, 0xC9, 0xC3}); // vmovmskpd ecx,xmm1; ret
+        f.Run();
+        Require(f.context.GetReg(CpuRegister::Rcx) == 1ULL,
+                "VMOVMSKPD 128-bit mask was wrong");
+        Require(f.context.rflags == flags, "VMOVMSKPD changed the flags");
+    }
+    // vmovmskpd 128-bit source: negative zero and negative qNaN set bits.
+    {
+        Fixture f;
+        f.context.SetXmmRegister(2, 0x8000000000000000ULL, 0xFFF8000000000000ULL);
+        f.context.SetReg(CpuRegister::Rcx, 0);
+        f.WriteCode({0xC5, 0xF9, 0x50, 0xCA, 0xC3}); // vmovmskpd ecx,xmm2; ret
+        f.Run();
+        Require(f.context.GetReg(CpuRegister::Rcx) == 3ULL,
+                "VMOVMSKPD did not collect negative zero/NaN sign bits");
+    }
+    // vmovmskpd 256-bit source: sign bits of four doubles.
+    {
+        Fixture f;
+        f.context.SetXmmRegister(1, 0xBFF0000000000000ULL, 0x3FF0000000000000ULL); // -1.0, +1.0
+        f.context.SetYmmUpper(1, 0xC010000000000000ULL, 0x7FF8000000000000ULL); // -4.0, +qNaN
+        f.context.SetReg(CpuRegister::Rcx, 0xFFFFFFFFFFFFFFFFULL);
+        const uint64_t flags = f.context.rflags;
+        f.WriteCode({0xC4, 0xE1, 0x7D, 0x50, 0xC9, 0xC3}); // vmovmskpd ecx,ymm1; ret
+        f.Run();
+        Require(f.context.GetReg(CpuRegister::Rcx) == 5ULL,
+                "VMOVMSKPD 256-bit mask was wrong");
+        Require(f.context.rflags == flags, "VMOVMSKPD 256-bit changed the flags");
+    }
+    // vmovmskpd 256-bit source: positive zero, negative double, positive and negative NaN.
+    {
+        Fixture f;
+        f.context.SetXmmRegister(3, 0x0000000000000000ULL, 0xC000000000000000ULL); // +0.0, -2.0
+        f.context.SetYmmUpper(3, 0x7FF8000000000000ULL, 0xFFF8000000000000ULL); // +qNaN, -qNaN
+        f.context.SetReg(CpuRegister::Rcx, 0xFFFFFFFFFFFFFFFFULL);
+        f.WriteCode({0xC4, 0xE1, 0x7D, 0x50, 0xCB, 0xC3}); // vmovmskpd ecx,ymm3; ret
+        f.Run();
+        Require(f.context.GetReg(CpuRegister::Rcx) == 0xAULL,
+                "VMOVMSKPD 256-bit sign-bit order was wrong");
+    }
+    // Legacy movmskpd 128-bit form.
+    {
+        Fixture f;
+        f.context.SetXmmRegister(1, 0x8000000000000000ULL, 0x0000000000000000ULL);
+        f.context.SetReg(CpuRegister::Rcx, 0);
+        f.WriteCode({0x66, 0x0F, 0x50, 0xC9, 0xC3}); // movmskpd ecx,xmm1; ret
+        f.Run();
+        Require(f.context.GetReg(CpuRegister::Rcx) == 1ULL,
+                "MOVMSKPD 128-bit mask was wrong");
+    }
+
     // vcvtpd2ps VEX.128 register form (exact PPSA03390 encoding).
     {
         Fixture f;
@@ -6146,6 +6279,7 @@ int main(int argc, char** argv) {
         else if (test == "vmovntdqa") TestVmovntdqa();
         else if (test == "cwde") TestCwde();
         else if (test == "movbe") TestMovbe();
+        else if (test == "bswap") TestBswap();
         else if (test == "simd") { TestSimd(); TestSimdExtensions(); }
         else if (test == "vptest") TestVptest();
         else if (test == "vpcmpistrm") TestVpcmpistrm();

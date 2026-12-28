@@ -996,6 +996,19 @@ bool ExecuteVectorMisc(ExecutionState* state, const DecodedInstruction* ins) {
         }
         return WriteScalarValue(state, ins, ins->operands[0], 32, mask);
     }
+    case VectorMiscOp::Movmskpd: {
+        // MOVMSKPD/VMOVMSKPD collect the sign bit of each 64-bit lane into
+        // bits 0..1 (XMM) or 0..3 (YMM). The 32-bit GPR write zero-extends.
+        const GuestOperand& source = ins->operands[1];
+        const size_t bytes = source.kind == OperandKind::Ymm ? 32u : 16u;
+        VectorBytes value{};
+        if (!readSource(source, bytes, value)) return false;
+        uint64_t mask = 0;
+        for (size_t lane = 0; lane < bytes / 8; ++lane) {
+            if ((value[lane * 8 + 7] & 0x80u) != 0) mask |= uint64_t{1} << lane;
+        }
+        return WriteScalarValue(state, ins, ins->operands[0], 32, mask);
+    }
     case VectorMiscOp::None:
         return false;
     }

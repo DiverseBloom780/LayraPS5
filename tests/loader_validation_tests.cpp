@@ -8,7 +8,9 @@
 #include "core/memory/virtual_memory.h"
 #include "core/runtime/layra_runtime.h"
 #include "hle/module_manager.h"
+#include "hle/hle_dispatch.h"
 #include "hle/hle_data_symbols.h"
+#include "core/loader/module_registry.h"
 #include "hle/dynamic_hle_stubs.h"
 #include "hle/generic_tls_resolver.h"
 #include "core/cpu/cpu_backend.h"
@@ -1938,6 +1940,14 @@ void TestCooperativeCancellationDuringModuleInitialization() {
         Require(task->WaitFor(std::chrono::seconds(5)), "module initializer did not stop cooperatively");
         Require(task->Result().outcome == Runtime::ExecutionOutcome::CooperativelyCancelled,
             "module initializer cancellation was not reported as cooperative");
+        bool sawCancelSummary = false;
+        for (const auto& entry : Layra::Logging::Log::Instance().Snapshot()) {
+            if (entry.category == "HLE_TRACE" &&
+                entry.message.find("HLE trace dump (cooperative cancel summary)") != std::string::npos) {
+                sawCancelSummary = true;
+            }
+        }
+        Require(sawCancelSummary, "cooperative cancellation did not dump the trace ring");
         Require(runtime->GetVirtualMemory()->SnapshotRegions().empty(),
             "cancelled module initialization retained partially initialized mappings");
     } catch (...) {
@@ -3909,6 +3919,152 @@ void TestRuntimeHeartbeat() {
     }
     std::filesystem::remove_all(root, ignored);
 }
+
+void TestDirectMemoryResetBetweenRuns() {
+    using Runtime::ExecutionOutcome;
+    const auto root = std::filesystem::current_path() / "layra_direct_reset_runs";
+    std::error_code ignored;
+    std::filesystem::remove_all(root, ignored);
+    std::filesystem::create_directories(root);
+    const auto path = root / "eboot.bin";
+    WriteFixture(path, MakeRunnableSyntheticElf());
+    struct Results {
+        int calls = 0;
+        uint64_t run1First = 1;
+        uint64_t run1Second = 1;
+        uint64_t run2First = 1;
+        bool threw = false;
+    } results;
+    auto runtime = Runtime::LayraRuntime::CreateDefault();
+    runtime->SetModuleSearchPaths({root.string()});
+    auto memory = runtime->GetVirtualMemory();
+    auto modules = runtime->GetModuleManager();
+    Layra::HLE::ExportedFunction allocateMain;
+    Require(modules->TryGetExport("B+vc2AO2Zrc", Layra::HLE::Generation::Gen5, allocateMain),
+        "sceKernelAllocateMainDirectMemory export was not registered");
+    const auto installHook = [&](bool firstRun) {
+        runtime->SetBeforeProcessEntryHookForTesting(
+            [&results, memory, modules, allocateMain, firstRun](
+                Cpu::CpuDispatcher&, Loader::GuestTlsManager&) {
+                Layra::Core::Loader::LoadedModule mainModule;
+                if (!Layra::Core::Loader::ModuleRegistry::Instance().TryGetModuleByName("eboot.bin", mainModule)) {
+                    results.threw = true;
+                    return;
+                }
+                const uint64_t outAddress = mainModule.imageBase + 0x830;
+                Layra::HLE::CpuContext context(*memory, Layra::HLE::Generation::Gen5);
+                const auto invoke = [&](uint64_t length) {
+                    context.ClearRaxWriteFlag();
+                    context.SetReg(Layra::HLE::CpuRegister::Rdi, length);
+                    context.SetReg(Layra::HLE::CpuRegister::Rsi, 0x4000);
+                    context.SetReg(Layra::HLE::CpuRegister::Rdx, 0xc);
+                    context.SetReg(Layra::HLE::CpuRegister::Rcx, outAddress);
+                    const auto result = Layra::HLE::InvokeHleHandler(allocateMain, context);
+                    if (result.threw) results.threw = true;
+                    return result.guestRax;
+                };
+                if (firstRun) {
+                    // Fill the whole 16 GiB direct pool, then confirm the next
+                    // allocation fails with no space (0x8002000C).
+                    results.run1First = invoke(0x400000000ULL);
+                    results.run1Second = invoke(0x20c000ULL);
+                    results.calls += 2;
+                } else {
+                    results.run2First = invoke(0x20c000ULL);
+                    results.calls += 1;
+                }
+            });
+    };
+    try {
+        installHook(true);
+        const auto first = runtime->RunDetailed(path.string());
+        Require(first.outcome == ExecutionOutcome::GuestReturned && !results.threw && results.calls == 2,
+            "first direct-memory run did not complete: " + first.diagnostic);
+        Require(results.run1First == 0,
+            "first-run full direct allocation failed: " + std::to_string(results.run1First));
+        Require(results.run1Second == 0x8002000CULL,
+            "first-run second allocation did not report no space: " + std::to_string(results.run1Second));
+        installHook(false);
+        const auto second = runtime->RunDetailed(path.string());
+        Require(second.outcome == ExecutionOutcome::GuestReturned && !results.threw && results.calls == 3,
+            "second direct-memory run did not complete: " + second.diagnostic);
+        Require(results.run2First == 0,
+            "direct memory pool was not reset between launches; second run returned " +
+                std::to_string(results.run2First));
+    } catch (...) {
+        std::filesystem::remove_all(root, ignored);
+        throw;
+    }
+    runtime.reset();
+    memory.reset();
+    modules.reset();
+    std::filesystem::remove_all(root, ignored);
+}
+
+void TestPthreadOnceRuntime() {
+    using Runtime::ExecutionOutcome;
+    const auto root = std::filesystem::current_path() / "layra_pthread_once_runtime";
+    std::error_code ignored;
+    std::filesystem::remove_all(root, ignored);
+    std::filesystem::create_directories(root);
+    try {
+        // libonce.so exports init_once (increments a counter at module+0x900)
+        // and imports scePthreadOnce (14bOACANTBo). Its DT_INIT calls once
+        // twice with the same control block.
+        GuestModuleFixture onceSpec;
+        onceSpec.exportName = "init_once";
+        onceSpec.imports = {"14bOACANTBo"};
+        onceSpec.customExportCode = {
+            0x83, 0x05, 0xA9, 0x06, 0x00, 0x00, 0x01, // add dword ptr [rip+0x6a9], 1
+            0xC3                                       // ret
+        };
+        onceSpec.customInitializerCode = {
+            0x48, 0x8D, 0x3D, 0x79, 0x05, 0x00, 0x00, // lea rdi, [rip+0x579] -> 0x800
+            0x48, 0x8D, 0x35, 0xC2, 0xFF, 0xFF, 0xFF, // lea rsi, [rip-0x3e] -> 0x250
+            0x31, 0xD2,                               // xor edx, edx
+            0x48, 0x8B, 0x05, 0xE9, 0x04, 0x00, 0x00, // mov rax, [rip+0x4e9] -> GOT
+            0xFF, 0xD0,                               // call rax
+            0x48, 0x8B, 0x05, 0xE0, 0x04, 0x00, 0x00, // mov rax, [rip+0x4e0] -> GOT
+            0xFF, 0xD0,                               // call rax
+            0xC3                                      // ret
+        };
+        GuestModuleFixture mainSpec;
+        mainSpec.dependencies = {"libonce.so"};
+        mainSpec.imports = {"WB66evu8bsU", "WB66evu8bsU"};
+        mainSpec.mainImage = true;
+        WriteMultiModuleFixture(root / "libonce.so", MakeGuestModuleElf(onceSpec));
+        const auto mainPath = root / "eboot.bin";
+        WriteMultiModuleFixture(mainPath, MakeGuestModuleElf(mainSpec));
+        auto runtime = Runtime::LayraRuntime::CreateDefault();
+        runtime->SetModuleSearchPaths({root.string()});
+        const auto result = runtime->RunDetailed(mainPath.string());
+        Require(result.outcome == ExecutionOutcome::GuestReturned,
+            "pthread_once runtime fixture did not complete: " + result.diagnostic);
+        const auto guestModules = runtime->GuestModules();
+        const auto onceModule = std::find_if(guestModules.begin(), guestModules.end(),
+            [](const auto& module) { return module.name == "libonce.so"; });
+        Require(onceModule != guestModules.end(),
+            "libonce.so was not loaded into the guest module list");
+        uint32_t counter = 0;
+        uint32_t controlState = 0;
+        auto memory = runtime->GetVirtualMemory();
+        Require(memory->TryRead(onceModule->loadBias + 0x900,
+                    reinterpret_cast<uint8_t*>(&counter), sizeof(counter)) &&
+                memory->TryRead(onceModule->loadBias + 0x800,
+                    reinterpret_cast<uint8_t*>(&controlState), sizeof(controlState)),
+            "could not read the pthread_once module counter/control state");
+        Require(counter == 1,
+            "scePthreadOnce ran the initializer " + std::to_string(counter) + " times instead of once");
+        Require(controlState == 2,
+            "scePthreadOnce did not leave the control block in the done state");
+        memory.reset();
+        runtime.reset();
+    } catch (...) {
+        std::filesystem::remove_all(root, ignored);
+        throw;
+    }
+    std::filesystem::remove_all(root, ignored);
+}
 #endif
 
 int main(int argc, char** argv) {
@@ -3976,6 +4132,16 @@ int main(int argc, char** argv) {
         if (argc > 1 && std::string(argv[1]) == "--module-init-cancel") {
             TestCooperativeCancellationDuringModuleInitialization();
             std::cout << "LayraPS5 module initialization cancellation test passed.\n";
+            return 0;
+        }
+        if (argc > 1 && std::string(argv[1]) == "--direct-reset") {
+            TestDirectMemoryResetBetweenRuns();
+            std::cout << "LayraPS5 direct memory reset between runs test passed.\n";
+            return 0;
+        }
+        if (argc > 1 && std::string(argv[1]) == "--pthread-once") {
+            TestPthreadOnceRuntime();
+            std::cout << "LayraPS5 pthread_once runtime test passed.\n";
             return 0;
         }
         if (argc > 1 && std::string(argv[1]) == "--module-registry") {

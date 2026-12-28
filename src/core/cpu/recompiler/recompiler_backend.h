@@ -39,10 +39,15 @@ public:
         moduleManager_ = std::move(moduleManager);
     }
 
+    /// Nested dispatches (an HLE handler that calls guest code on the same
+    /// thread) must not re-register the thread in the heartbeat table.
+    void SetTrackLiveThread(bool track) { trackLiveThread_ = track; }
+
 private:
     BlockTranslator translator_;
     CodeCache cache_;
     std::shared_ptr<HLE::ModuleManager> moduleManager_;
+    bool trackLiveThread_ = true;
     std::string lastError_;
     uint64_t lastFaultAddress_ = 0;
     std::string lastFaultClassification_;

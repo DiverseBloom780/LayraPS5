@@ -812,6 +812,22 @@ bool ExecuteMovbe(ExecutionState* state, const DecodedInstruction* ins) {
     return true;
 }
 
+/// BSWAP reverses the bytes of a 32/64-bit GPR. A 32-bit write zero-extends
+/// into the 64-bit register. Flags are unaffected.
+bool ExecuteBswap(ExecutionState* state, const DecodedInstruction* ins) {
+    const auto& dst = ins->operands[0];
+    const unsigned bits = dst.width;
+    const uint64_t mask = WidthMask(bits);
+    const uint64_t value = state->gpr[dst.reg] & mask;
+    uint64_t result = 0;
+    for (unsigned byte = 0; byte < bits / 8; ++byte) {
+        result = (result << 8) | ((value >> (byte * 8)) & 0xFFu);
+    }
+    state->gpr[dst.reg] = result & mask;
+    state->rip = ins->nextAddress;
+    return true;
+}
+
 bool ExecuteBitScan(ExecutionState* state, const DecodedInstruction* ins) {
     const auto& dst = ins->operands[0];
     const auto& src = ins->operands[1];
@@ -4011,6 +4027,9 @@ bool EmitOne(Assembler& a, const DecodedInstruction& ins, std::string& error) {
         return EmitMov(a, ins);
     case GuestOpcode::Movbe:
         EmitCheckedHelper(a, &ExecuteMovbe, ins);
+        return true;
+    case GuestOpcode::Bswap:
+        EmitCheckedHelper(a, &ExecuteBswap, ins);
         return true;
     case GuestOpcode::Movzx:
     case GuestOpcode::Movsx: {

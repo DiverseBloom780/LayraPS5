@@ -100,7 +100,7 @@ bool RecompilerBackend::TryExecute(
     SyncFromContext(context, state);
     HLE::HleTraceRing* traceRing = &HLE::HleTraceRing::Instance();
     std::unique_ptr<HLE::HleTraceRing::ThreadScope> liveThread;
-    if (state.guestThreadId != 0) {
+    if (trackLiveThread_ && state.guestThreadId != 0) {
         const std::string threadName = state.guestThreadId == 1
             ? std::string("main") : "thread-" + std::to_string(state.guestThreadId);
         liveThread = std::make_unique<HLE::HleTraceRing::ThreadScope>(
@@ -140,13 +140,13 @@ bool RecompilerBackend::TryExecute(
             lastError_ = why + dump;
             HLE::HleTraceRing::Instance().DumpLast(
                 "unsupported opcode at RIP " + RipText(state.rip),
-                HLE::HleTraceRing::kDumpCount);
+                HLE::HleTraceRing::kCapacity);
         } else {
             lastError_ = why;
             if (reason == CpuExitReason::GuestException) {
                 HLE::HleTraceRing::Instance().DumpLast(
                     "guest fault at RIP " + RipText(state.rip),
-                    HLE::HleTraceRing::kDumpCount);
+                    HLE::HleTraceRing::kCapacity);
             }
         }
         if (executionOptions.exitReason) executionOptions.exitReason->store(reason, std::memory_order_release);
@@ -166,7 +166,7 @@ bool RecompilerBackend::TryExecute(
         lastError_ = why;
         HLE::HleTraceRing::Instance().DumpLast(
             "guest fault at RIP " + RipText(state.rip),
-            HLE::HleTraceRing::kDumpCount);
+            HLE::HleTraceRing::kCapacity);
         if (executionOptions.exitReason)
             executionOptions.exitReason->store(CpuExitReason::GuestException, std::memory_order_release);
         outResult = code;

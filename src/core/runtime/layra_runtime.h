@@ -202,6 +202,9 @@ private:
     std::unordered_set<uint64_t> dynamicHleStubPages_;
     uint64_t nextDynamicHleSlot_ = 0;
 
+    /// Clears every process-wide per-run pool, handle table and service state.
+    /// Called from BeginRun and Shutdown only, when no guest thread runs.
+    void ResetPerRunState();
     std::shared_ptr<std::atomic_bool> BeginRun();
     RuntimeExecutionResult ExecuteReserved(const std::string& ebootPath,
         const std::shared_ptr<std::atomic_bool>& cancellationToken);
