@@ -77,13 +77,13 @@ bool HasNativeAccess(uint64_t address, size_t length, bool writeAccess) {
     }
     return true;
 }
+#endif
 
 std::string Hex(uint64_t value) {
     std::ostringstream stream;
     stream << std::hex << std::uppercase << value;
     return stream.str();
 }
-#endif
 }
 
 static uint32_t GetWindowsProtection(Loader::ProgramHeaderFlags flags) {
@@ -189,6 +189,7 @@ void NativeVirtualMemory::Clear() {
     }
 #endif
     regions_.clear();
+    ResetLedgerLocked();
 }
 
 const VirtualMemoryRegion* NativeVirtualMemory::FindRegionLocked(uint64_t virtualAddress,
@@ -353,6 +354,11 @@ void NativeVirtualMemory::ApplyProtectionLocked(uint64_t start, uint64_t rangeEn
 }
 
 bool NativeVirtualMemory::Reserve(uint64_t virtualAddress, uint64_t memorySize) {
+    return ReserveSourced(virtualAddress, memorySize, "Reserve");
+}
+
+bool NativeVirtualMemory::ReserveSourced(uint64_t virtualAddress, uint64_t memorySize,
+                                         const std::string& source) {
     if (memorySize == 0 || memorySize > UINT64_MAX - virtualAddress) return false;
     const uint64_t start = AlignDown(virtualAddress, kPageSize);
     const uint64_t end = AlignUp(virtualAddress + memorySize, kPageSize);
@@ -396,6 +402,7 @@ bool NativeVirtualMemory::Reserve(uint64_t virtualAddress, uint64_t memorySize) 
             regions_.insert_or_assign(merged.virtualAddress, MappedRegion{merged});
         }
     }
+    RecordMapLocked(start, end - start, 0, 0, true, source);
     return true;
 }
 
@@ -477,12 +484,23 @@ bool NativeVirtualMemory::EnsureBackingCommittedLocked(uint64_t offset, size_t l
 bool NativeVirtualMemory::MapBacked(uint64_t virtualAddress, uint64_t memorySize,
                                     uint64_t backingOffset,
                                     Loader::ProgramHeaderFlags protection) {
+    return MapBackedSourced(virtualAddress, memorySize, backingOffset, protection,
+                            static_cast<uint32_t>(protection), 0, "MapBacked");
+}
+
+bool NativeVirtualMemory::MapBackedSourced(uint64_t virtualAddress, uint64_t memorySize,
+                                           uint64_t backingOffset,
+                                           Loader::ProgramHeaderFlags protection,
+                                           uint32_t protectionValue, uint32_t memoryType,
+                                           const std::string& source) {
     if (memorySize == 0 || memorySize > UINT64_MAX - virtualAddress ||
         backingOffset > UINT64_MAX - memorySize) return false;
     std::lock_guard<std::mutex> lock(mutex_);
     if (directBacking_ == nullptr || backingOffset + memorySize > directBackingSize_) return false;
-    uint64_t start = AlignDown(virtualAddress, kPageSize);
-    uint64_t end = AlignUp(virtualAddress + memorySize, kPageSize);
+    const uint64_t requestStart = AlignDown(virtualAddress, kPageSize);
+    const uint64_t requestEnd = AlignUp(virtualAddress + memorySize, kPageSize);
+    uint64_t start = requestStart;
+    uint64_t end = requestEnd;
     uint64_t regionBacking = backingOffset - (virtualAddress - start);
     RemoveRangeLocked(start, end);
 
@@ -515,6 +533,8 @@ bool NativeVirtualMemory::MapBacked(uint64_t virtualAddress, uint64_t memorySize
     VirtualMemoryRegion region(start, end - start, 0, 0, protection, false, true,
                                regionBacking);
     regions_.insert_or_assign(start, MappedRegion{region});
+    RecordMapLocked(requestStart, requestEnd - requestStart, protectionValue,
+                    memoryType, false, source);
     return true;
 }
 
@@ -547,13 +567,20 @@ void NativeVirtualMemory::ReserveGapLocked(uint64_t start, uint64_t end) {
 #endif
 
 bool NativeVirtualMemory::Unmap(uint64_t virtualAddress, uint64_t memorySize) {
+    return UnmapSourced(virtualAddress, memorySize, "Unmap");
+}
+
+bool NativeVirtualMemory::UnmapSourced(uint64_t virtualAddress, uint64_t memorySize,
+                                       const std::string& source) {
     if (memorySize == 0 || memorySize > UINT64_MAX - virtualAddress ||
         (virtualAddress & (kPageSize - 1)) != 0 || (memorySize & (kPageSize - 1)) != 0) return false;
     std::lock_guard<std::mutex> lock(mutex_);
+    CheckUnmapCoverageLocked(virtualAddress, memorySize, source);
     const VirtualMemoryRegion* found = FindRegionLocked(virtualAddress, memorySize);
     if (found == nullptr) return false;
     if (found->reserved || found->directBacked) {
         RemoveRangeLocked(virtualAddress, virtualAddress + memorySize);
+        TrimLedgerLocked(virtualAddress, virtualAddress + memorySize);
         return true;
     }
 #ifdef _WIN32
@@ -575,6 +602,7 @@ bool NativeVirtualMemory::Unmap(uint64_t virtualAddress, uint64_t memorySize) {
     }
     if (unmappedEnd == virtualAddress) return false;
     RemoveRangeLocked(virtualAddress, unmappedEnd);
+    TrimLedgerLocked(virtualAddress, unmappedEnd);
     // Release complete reservations that no longer back any region.
     for (auto reservation = fixedGranuleReservations_.begin();
          reservation != fixedGranuleReservations_.end();) {
@@ -611,6 +639,17 @@ bool NativeVirtualMemory::Unmap(uint64_t virtualAddress, uint64_t memorySize) {
 void NativeVirtualMemory::Map(uint64_t virtualAddress, uint64_t memorySize,
                               uint64_t fileOffset, const uint8_t* fileData, size_t fileDataSize,
                               Loader::ProgramHeaderFlags protection)
+{
+    MapSourced(virtualAddress, memorySize, fileOffset, fileData, fileDataSize,
+               protection, static_cast<uint32_t>(protection), 0, "Map");
+}
+
+void NativeVirtualMemory::MapSourced(uint64_t virtualAddress, uint64_t memorySize,
+                                     uint64_t fileOffset, const uint8_t* fileData,
+                                     size_t fileDataSize,
+                                     Loader::ProgramHeaderFlags protection,
+                                     uint32_t protectionValue, uint32_t memoryType,
+                                     const std::string& source)
 {
     if (memorySize == 0) return;
 
@@ -793,6 +832,8 @@ void NativeVirtualMemory::Map(uint64_t virtualAddress, uint64_t memorySize,
     VirtualMemoryRegion region(mergedStart, mergedEnd - mergedStart,
                                fileOffset, fileDataSize, mergedProtection);
     regions_.insert_or_assign(mergedStart, MappedRegion{region});
+    RecordMapLocked(mapStart, mapEnd - mapStart, protectionValue, memoryType,
+                    false, source);
 }
 
 std::vector<VirtualMemoryRegion> NativeVirtualMemory::SnapshotRegions() const {
@@ -917,6 +958,132 @@ uint64_t NativeVirtualMemory::CommittedBackingBytes() const {
         total += size;
     }
     return total;
+}
+
+void NativeVirtualMemory::ResetAllocationLedger() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ResetLedgerLocked();
+}
+
+std::vector<AllocationLedgerEntry> NativeVirtualMemory::SnapshotAllocationLedger() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return allocationLedger_;
+}
+
+void NativeVirtualMemory::ResetLedgerLocked() {
+    allocationLedger_.clear();
+    nextLedgerSequence_ = 0;
+}
+
+void NativeVirtualMemory::TrimLedgerLocked(uint64_t start, uint64_t end) {
+    if (start >= end) return;
+    std::vector<AllocationLedgerEntry> kept;
+    kept.reserve(allocationLedger_.size() + 1);
+    for (const auto& entry : allocationLedger_) {
+        const uint64_t entryStart = entry.start;
+        const uint64_t entryEnd = entryStart > UINT64_MAX - entry.length
+            ? UINT64_MAX : entryStart + entry.length;
+        if (entryEnd <= start || entryStart >= end) {
+            kept.push_back(entry);
+            continue;
+        }
+        if (entryStart < start) {
+            AllocationLedgerEntry left = entry;
+            left.length = start - entryStart;
+            kept.push_back(std::move(left));
+        }
+        if (entryEnd > end) {
+            AllocationLedgerEntry right = entry;
+            right.start = end;
+            right.length = entryEnd - end;
+            kept.push_back(std::move(right));
+        }
+    }
+    allocationLedger_.swap(kept);
+}
+
+void NativeVirtualMemory::RecordMapLocked(uint64_t start, uint64_t length,
+                                          uint32_t protection, uint32_t memoryType,
+                                          bool reserved, const std::string& source) {
+    if (length == 0 || start > UINT64_MAX - length) return;
+    const uint64_t end = start + length;
+    const uint64_t sequence = ++nextLedgerSequence_;
+    for (const auto& live : allocationLedger_) {
+        const uint64_t liveEnd = live.start > UINT64_MAX - live.length
+            ? UINT64_MAX : live.start + live.length;
+        if (liveEnd <= start || live.start >= end) continue;
+        // Committing a reservation consumes it; it is not an overlap.
+        if (!reserved && live.reserved) continue;
+        LOG_WARNING("MEMORY",
+            "ALLOC_OVERLAP new=[start=0x" + Hex(start) +
+            " length=0x" + Hex(length) +
+            " prot=0x" + Hex(protection) +
+            " type=0x" + Hex(memoryType) +
+            " source=" + source +
+            " seq=" + std::to_string(sequence) + " live=[start=0x" +
+            Hex(live.start) + " length=0x" + Hex(live.length) +
+            " prot=0x" + Hex(live.protection) +
+            " type=0x" + Hex(live.memoryType) +
+            " source=" + live.source +
+            " seq=" + std::to_string(live.sequence) + "]]");
+    }
+    TrimLedgerLocked(start, end);
+    AllocationLedgerEntry entry;
+    entry.start = start;
+    entry.length = length;
+    entry.protection = protection;
+    entry.memoryType = memoryType;
+    entry.source = source;
+    entry.sequence = sequence;
+    entry.reserved = reserved;
+    allocationLedger_.push_back(std::move(entry));
+}
+
+void NativeVirtualMemory::CheckUnmapCoverageLocked(uint64_t start, uint64_t length,
+                                                    const std::string& source) {
+    if (length == 0 || start > UINT64_MAX - length) return;
+    const uint64_t end = start + length;
+    std::vector<std::pair<uint64_t, uint64_t>> spans;
+    std::string liveText;
+    for (const auto& entry : allocationLedger_) {
+        const uint64_t entryEnd = entry.start > UINT64_MAX - entry.length
+            ? UINT64_MAX : entry.start + entry.length;
+        if (entryEnd <= start || entry.start >= end) continue;
+        const uint64_t overlapStart = (std::max)(entry.start, start);
+        const uint64_t overlapEnd = (std::min)(entryEnd, end);
+        if (overlapEnd > overlapStart) spans.emplace_back(overlapStart, overlapEnd);
+        if (!liveText.empty()) liveText += "; ";
+        liveText += "start=0x" + Hex(entry.start) +
+            " length=0x" + Hex(entry.length) +
+            " prot=0x" + Hex(entry.protection) +
+            " type=0x" + Hex(entry.memoryType) +
+            " source=" + entry.source +
+            " seq=" + std::to_string(entry.sequence);
+    }
+    const std::string request = "start=0x" + Hex(start) +
+        " length=0x" + Hex(length) + " source=" + source;
+    if (spans.empty()) {
+        LOG_WARNING("MEMORY", "ALLOC_UNMAP_NOT_LIVE request=[" + request + "]");
+        return;
+    }
+    std::sort(spans.begin(), spans.end());
+    uint64_t covered = 0;
+    uint64_t coveredEnd = 0;
+    bool haveSpan = false;
+    for (const auto& [spanStart, spanEnd] : spans) {
+        if (!haveSpan || spanStart > coveredEnd) {
+            covered += spanEnd - spanStart;
+            coveredEnd = spanEnd;
+            haveSpan = true;
+        } else if (spanEnd > coveredEnd) {
+            covered += spanEnd - coveredEnd;
+            coveredEnd = spanEnd;
+        }
+    }
+    if (covered < length) {
+        LOG_WARNING("MEMORY", "ALLOC_UNMAP_PARTIAL request=[" + request +
+            "] live=[" + liveText + "]");
+    }
 }
 
 } // namespace Layra::Core::Memory

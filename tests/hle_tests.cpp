@@ -4170,6 +4170,79 @@ void TestReserveVirtualRangeOverwrite() {
         "rejected NO_OVERWRITE reservation changed the existing reservation");
 }
 
+void TestAllocationLedger() {
+    auto& log = Layra::Logging::Log::Instance();
+    auto memory = std::make_shared<Core::Memory::NativeVirtualMemory>();
+    const auto flags = Core::Loader::ProgramHeaderFlags::Read |
+        Core::Loader::ProgramHeaderFlags::Write;
+    const auto findMessage = [&](const std::string& needle) {
+        for (const auto& entry : log.Snapshot()) {
+            if (entry.message.find(needle) != std::string::npos) return true;
+        }
+        return false;
+    };
+
+    // Mapping over a live range without a prior unmap logs both ranges and
+    // both source calls.
+    log.Clear();
+    memory->MapSourced(0x5A000000, 0x8000, 0, nullptr, 0, flags, 0xF2, 0x0C, "MapDirect");
+    memory->MapSourced(0x5A004000, 0x4000, 0, nullptr, 0, flags, 0xF2, 0x0C,
+                       "BatchMap op=0");
+    const auto overlapEntries = log.Snapshot();
+    bool sawOverlap = false;
+    for (const auto& entry : overlapEntries) {
+        if (entry.message.find("ALLOC_OVERLAP") == std::string::npos) continue;
+        sawOverlap = true;
+        Require(entry.message.find("new=[start=0x5A004000 length=0x4000") != std::string::npos,
+            "ALLOC_OVERLAP did not report the new range");
+        Require(entry.message.find("source=BatchMap op=0") != std::string::npos,
+            "ALLOC_OVERLAP did not report the new source call");
+        Require(entry.message.find("live=[start=0x5A000000 length=0x8000") != std::string::npos,
+            "ALLOC_OVERLAP did not report the live range");
+        Require(entry.message.find("source=MapDirect") != std::string::npos,
+            "ALLOC_OVERLAP did not report the live source call");
+    }
+    Require(sawOverlap, "overlapping live map did not log ALLOC_OVERLAP");
+
+    // Unmapping a fully live range is quiet, and a later remap of the same
+    // range must not report an overlap.
+    Require(memory->UnmapSourced(0x5A000000, 0x8000, "Munmap"),
+        "ledger unmap of the live range failed");
+    Require(!findMessage("ALLOC_UNMAP"), "fully live unmap logged an unmap warning");
+    log.Clear();
+    memory->MapSourced(0x5A004000, 0x4000, 0, nullptr, 0, flags, 0xF2, 0x0C, "MapDirect");
+    Require(!findMessage("ALLOC_OVERLAP"),
+        "remap after unmap logged ALLOC_OVERLAP");
+
+    // Unmapping a range that was never live logs ALLOC_UNMAP_NOT_LIVE.
+    log.Clear();
+    Require(!memory->UnmapSourced(0x5B000000, 0x4000, "Munmap"),
+        "unmap of a non-live range succeeded");
+    Require(findMessage("ALLOC_UNMAP_NOT_LIVE"),
+        "unmap of a non-live range did not log ALLOC_UNMAP_NOT_LIVE");
+
+    // Unmapping a range that is only partly live logs ALLOC_UNMAP_PARTIAL
+    // with the live source.
+    memory->MapSourced(0x5C000000, 0x8000, 0, nullptr, 0, flags, 0xF2, 0x0C, "MapDirect");
+    log.Clear();
+    Require(!memory->UnmapSourced(0x5C004000, 0x8000, "Munmap"),
+        "unmap of a partly live range succeeded");
+    Require(findMessage("ALLOC_UNMAP_PARTIAL"),
+        "unmap of a partly live range did not log ALLOC_UNMAP_PARTIAL");
+    Require(findMessage("source=MapDirect"),
+        "ALLOC_UNMAP_PARTIAL did not report the live source call");
+
+    // ResetAllocationLedger clears the live entries and restarts sequences.
+    memory->ResetAllocationLedger();
+    Require(memory->SnapshotAllocationLedger().empty(),
+        "ResetAllocationLedger did not clear the ledger");
+    memory->MapSourced(0x5D000000, 0x4000, 0, nullptr, 0, flags, 0xF2, 0x0C, "MapDirect");
+    const auto resetEntries = memory->SnapshotAllocationLedger();
+    Require(resetEntries.size() == 1 && resetEntries[0].sequence == 1,
+        "ResetAllocationLedger did not restart the sequence number");
+    log.Clear();
+}
+
 void TestPthreadKeysAndTimedwait() {
     auto memory = std::make_shared<Core::Memory::NativeVirtualMemory>();
     HLE::ModuleManager manager;
@@ -4415,6 +4488,9 @@ void TestKernelBatchMap() {
         Core::Loader::ProgramHeaderFlags::Write;
     constexpr uint64_t scratch = 0x27000000;
     memory->Map(scratch, 0x4000, 0, nullptr, 0, flags);
+    // Start this test with a fresh per-run BatchMap call counter and log.
+    Libs::Kernel::RuntimeCompat::ResetProcessState();
+    Layra::Logging::Log::Instance().Clear();
     constexpr uint64_t directTarget = 0x1000000000ull;
     constexpr uint64_t flexibleTarget = 0x1000100000ull;
     constexpr uint64_t directTarget2 = 0x1000200000ull;
@@ -4470,6 +4546,20 @@ void TestKernelBatchMap() {
     context.SetReg(HLE::CpuRegister::Rdx, processedSlot);
     context.SetReg(HLE::CpuRegister::Rcx, 0xDEADBEEF);
     Require(invoke("2SKEx6bSq-4") == 0, "sceKernelBatchMap direct map failed");
+    bool sawFirstBatchMapLog = false;
+    for (const auto& entry : Layra::Logging::Log::Instance().Snapshot()) {
+        if (entry.category != "BATCHMAP" || entry.message.find("call=1 ") == std::string::npos) continue;
+        sawFirstBatchMapLog = true;
+        Require(entry.message.find("api=sceKernelBatchMap ") != std::string::npos,
+            "BatchMap decode log did not name sceKernelBatchMap");
+        Require(entry.message.find("entries=1 index=0 operation=0 ") != std::string::npos,
+            "BatchMap decode log did not report entry count, index and operation");
+        Require(entry.message.find("address=0x1000000000 length=0x10000 ") != std::string::npos,
+            "BatchMap decode log did not report address and length");
+        Require(entry.message.find("protection=0xf2 type=0xc offset=0x0") != std::string::npos,
+            "BatchMap decode log did not report protection, type and offset");
+    }
+    Require(sawFirstBatchMapLog, "first BatchMap call did not log decoded entry fields");
     Require(readU64(entries) == directTarget,
         "fixed batch map changed the requested start address");
     Require(readI32(processedSlot) == 1,
@@ -4544,6 +4634,18 @@ void TestKernelBatchMap() {
     context.SetReg(HLE::CpuRegister::Rdx, processedSlot);
     context.SetReg(HLE::CpuRegister::Rcx, 0x90);
     Require(invoke("kBJzF8x4SyE") == 0, "sceKernelBatchMap2 fixed map failed");
+    bool sawBatchMap2Log = false;
+    for (const auto& entry : Layra::Logging::Log::Instance().Snapshot()) {
+        if (entry.category == "BATCHMAP" &&
+            entry.message.find("api=sceKernelBatchMap2 entries=1 index=0 operation=0") !=
+                std::string::npos &&
+            entry.message.find("protection=0x33 type=0xc offset=0x10000") !=
+                std::string::npos) {
+            sawBatchMap2Log = true;
+            break;
+        }
+    }
+    Require(sawBatchMap2Log, "BatchMap2 call did not log decoded entry fields");
     Require(readI32(processedSlot) == 1,
         "sceKernelBatchMap2 reported the wrong processed count");
     Require(invoke("kBJzF8x4SyE") == 0x8002000Cull,
@@ -5830,6 +5932,8 @@ int main(int argc, char** argv) {
         if (selected == "all" || selected == "libc-internal") TestKernelCompatAdditions();
         if (selected == "all" || selected == "exports" || selected == "batch-map")
             TestKernelBatchMap();
+        if (selected == "all" || selected == "exports" || selected == "ledger")
+            TestAllocationLedger();
         if (selected == "all" || selected == "exports") TestKernelRuntimeCompatExports();
         if (selected == "all" || selected == "exports") TestReserveVirtualRangeOverwrite();
         if (selected == "all" || selected == "exports" || selected == "pthread-keys")
@@ -5865,7 +5969,7 @@ int main(int argc, char** argv) {
         #endif
         if (selected != "all" && selected != "registry" && selected != "data-symbols" &&
             selected != "libc-internal" && selected != "abi" && selected != "exports"
-            && selected != "batch-map" && selected != "time" && selected != "module-info"
+            && selected != "batch-map" && selected != "ledger" && selected != "time" && selected != "module-info"
             && selected != "kernel-module" && selected != "dlsym"
             && selected != "tls" && selected != "videoout" && selected != "rwlock"
             && selected != "logging" && selected != "pthread-keys"

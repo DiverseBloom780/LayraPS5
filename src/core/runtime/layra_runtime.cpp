@@ -967,6 +967,7 @@ std::shared_ptr<std::atomic_bool> LayraRuntime::BeginRun() {
 
 void LayraRuntime::ResetPerRunState() {
     HLE::HleTraceRing::Instance().Reset();
+    if (virtualMemory_) virtualMemory_->ResetAllocationLedger();
     HLE::DynamicHleStubs::Instance().Reset();
     dynamicHleStubByNid_.clear();
     dynamicHleStubPages_.clear();

@@ -292,6 +292,11 @@ inline bool DirectTraceEnabled() {
     return enabled;
 }
 
+inline std::atomic<uint64_t>& BatchMapCallCount() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
 inline void TraceDirectCall(CpuContext& ctx, const char* operation,
                             const std::string& args, const std::string& result) {
     if (!DirectTraceEnabled()) return;
@@ -3703,7 +3708,8 @@ inline int ReserveVirtualRange(CpuContext& ctx) {
                 const uint64_t overlapStart = (std::max)(regionStart, selected);
                 const uint64_t overlapEnd = (std::min)(regionEnd, selectedEnd);
                 if (overlapEnd > overlapStart &&
-                    !ctx.Memory().Unmap(overlapStart, overlapEnd - overlapStart)) {
+                    !ctx.Memory().UnmapSourced(overlapStart, overlapEnd - overlapStart,
+                                               "ReserveVirtualRange")) {
                     return ctx.SetReturn(static_cast<int>(static_cast<int32_t>(0x8002000C)));
                 }
             }
@@ -3718,7 +3724,7 @@ inline int ReserveVirtualRange(CpuContext& ctx) {
         // A guest reservation is address space only. Do not commit host pages
         // and never fall back to an eager Map: some titles reserve hundreds of
         // GiB that they map in small pieces later.
-        if (!ctx.Memory().Reserve(selected, length)) {
+        if (!ctx.Memory().ReserveSourced(selected, length, "ReserveVirtualRange")) {
             return ctx.SetReturn(static_cast<int>(static_cast<int32_t>(0x8002000C)));
         }
     } catch (const std::exception&) {
@@ -3771,9 +3777,10 @@ inline uint64_t AllocateGuestRange(CpuContext& ctx, uint64_t length, uint64_t al
     uint64_t selected = (next + alignment - 1) & ~(alignment - 1);
     if (selected < base || selected > limit || length > limit - selected) return 0;
     try {
-        ctx.Memory().Map(selected, length, 0, nullptr, 0,
-            Layra::Core::Loader::ProgramHeaderFlags::Read |
-            Layra::Core::Loader::ProgramHeaderFlags::Write);
+        const auto flags = Layra::Core::Loader::ProgramHeaderFlags::Read |
+            Layra::Core::Loader::ProgramHeaderFlags::Write;
+        ctx.Memory().MapSourced(selected, length, 0, nullptr, 0, flags,
+                                static_cast<uint32_t>(flags), 0, "MapDirect");
     } catch (const std::exception&) {
         return 0;
     }
@@ -3835,9 +3842,10 @@ inline int MapDirectMemory(CpuContext& ctx) {
     if (selected == 0 || length > UINT64_MAX - selected) return Detail::Invalid(ctx);
     if (!RangeMapped(ctx, selected, length)) {
         try {
-            ctx.Memory().Map(selected, length, 0, nullptr, 0,
-                Layra::Core::Loader::ProgramHeaderFlags::Read |
-                Layra::Core::Loader::ProgramHeaderFlags::Write);
+            const auto mappingFlags = Layra::Core::Loader::ProgramHeaderFlags::Read |
+                Layra::Core::Loader::ProgramHeaderFlags::Write;
+            ctx.Memory().MapSourced(selected, length, 0, nullptr, 0, mappingFlags,
+                                    static_cast<uint32_t>(mappingFlags), 0, "MapDirect");
         } catch (const std::exception&) {
             return static_cast<int>(static_cast<int32_t>(0x8002000C));
         }
@@ -4011,7 +4019,8 @@ inline int MapNamedDirectMemory(CpuContext& ctx) {
         if ((protection & 0x4) != 0) mappingFlags = mappingFlags |
             Layra::Core::Loader::ProgramHeaderFlags::Execute;
         try {
-            ctx.Memory().Map(selected, length, 0, nullptr, 0, mappingFlags);
+            ctx.Memory().MapSourced(selected, length, 0, nullptr, 0, mappingFlags,
+                                    static_cast<uint32_t>(mappingFlags), 0, "MapDirect");
         } catch (const std::exception&) {
             ctx.SetReg(CpuRegister::Rax, 0);
             return static_cast<int>(static_cast<int32_t>(0x8002000C));
@@ -4074,7 +4083,7 @@ inline int Munmap(CpuContext& ctx) {
     if (address == 0 || length == 0 || (address & 0xFFF) != 0 || (length & 0xFFF) != 0) {
         return Detail::Invalid(ctx);
     }
-    if (!ctx.Memory().Unmap(address, length)) {
+    if (!ctx.Memory().UnmapSourced(address, length, "Munmap")) {
         ctx.SetReg(CpuRegister::Rax, 0);
         return static_cast<int>(OrbisGen2Result::ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
     }
@@ -4642,7 +4651,8 @@ inline int Available(CpuContext& ctx) {
 
 inline int MapImpl(CpuContext& ctx, uint64_t outPointer, uint64_t length,
                    uint64_t protectionValue, uint64_t flags, uint64_t physical,
-                   uint64_t alignment, int32_t memoryType, bool inheritType) {
+                   uint64_t alignment, int32_t memoryType, bool inheritType,
+                   const std::string& source) {
     const uint64_t directBytes = DirectBytes();
     if (outPointer == 0 || length == 0 || (length & (kPage - 1)) != 0 ||
         (physical & (kPage - 1)) != 0 || physical > directBytes ||
@@ -4696,14 +4706,16 @@ inline int MapImpl(CpuContext& ctx, uint64_t outPointer, uint64_t length,
         }
     }
     if (!ctx.Memory().InitializeDirectBacking(BackingBytes())) return Fail(ctx, kNoSpace);
-    if (!ctx.Memory().MapBacked(selected, length, physical, protection)) return Fail(ctx, kNoSpace);
+    if (!ctx.Memory().MapBackedSourced(selected, length, physical, protection,
+            static_cast<uint32_t>(protectionValue), static_cast<uint32_t>(memoryType),
+            source)) return Fail(ctx, kNoSpace);
     {
         std::lock_guard<std::mutex> lock(PoolMutex());
         PoolState().views.push_back({selected, length, physical, memoryType});
     }
     std::memcpy(raw, &selected, sizeof(selected));
     if (!Detail::Write(ctx, outPointer, raw, sizeof(raw))) {
-        (void)ctx.Memory().Unmap(selected, length);
+        (void)ctx.Memory().UnmapSourced(selected, length, source);
         std::lock_guard<std::mutex> lock(PoolMutex());
         auto& views = PoolState().views;
         views.erase(std::remove_if(views.begin(), views.end(),
@@ -4727,7 +4739,7 @@ inline int Map(CpuContext& ctx) {
         Detail::Read(ctx, outPointer, &requested, sizeof(requested));
     // Named mapping has no type argument; inherit the allocation's type.
     const int result = MapImpl(ctx, outPointer, length, protection, flags,
-        physical, alignment, 0, true);
+        physical, alignment, 0, true, "MapDirect");
     if (Detail::DirectTraceEnabled()) {
         uint64_t selected = 0;
         const bool selectedValid = ctx[CpuRegister::Rax] == 0 && outPointer != 0 &&
@@ -4855,7 +4867,7 @@ inline int MapNamed(CpuContext& ctx) {
     const bool requestedValid = outPointer != 0 &&
         Detail::Read(ctx, outPointer, &requested, sizeof(requested));
     const int result = MapImpl(ctx, outPointer, length, protection, flags,
-        physical, alignment, 0, true);
+        physical, alignment, 0, true, "MapDirect");
     const uint64_t resultRax = ctx[CpuRegister::Rax];
     if (trace) {
         uint64_t selected = 0;
@@ -4901,7 +4913,7 @@ inline int Map2(CpuContext& ctx) {
     // MapDirectMemory2 ABI: Rdx is the pool memory type, Rcx protection,
     // R8 flags, R9 physical offset, and alignment is the seventh stack argument.
     const int result = MapImpl(ctx, outPointer, length, protection, flags, physical,
-        alignment, static_cast<int32_t>(memoryType), false);
+        alignment, static_cast<int32_t>(memoryType), false, "MapDirect2");
     if (Detail::DirectTraceEnabled()) {
         uint64_t selected = 0;
         const bool selectedValid = ctx[CpuRegister::Rax] == 0 && outPointer != 0 &&
@@ -4934,7 +4946,9 @@ inline int Map2(CpuContext& ctx) {
 // is validated but not persisted (same limitation as SetVirtualRangeName).
 inline int MapFlexibleMemoryCore(CpuContext& ctx, uint64_t outPointer, uint64_t length,
                                  uint64_t protectionValue, uint32_t flags,
-                                 uint64_t nameAddress, bool requireName) {
+                                 uint64_t nameAddress, bool requireName,
+                                 uint32_t memoryType = 0,
+                                 const std::string& source = "MapFlexible") {
     if (outPointer == 0) return Fail(ctx, kInvalidArgument);
     if (length == 0 || (length & (kPage - 1)) != 0) return Fail(ctx, kInvalidArgument);
     const uint32_t shift = (flags >> 24) & 0xFFu;
@@ -5006,7 +5020,8 @@ inline int MapFlexibleMemoryCore(CpuContext& ctx, uint64_t outPointer, uint64_t 
         rollbackBacking();
         return Fail(ctx, kNoSpace);
     }
-    if (!ctx.Memory().MapBacked(selected, length, DirectBytes() + backingOffset, protection)) {
+    if (!ctx.Memory().MapBackedSourced(selected, length, DirectBytes() + backingOffset,
+            protection, static_cast<uint32_t>(protectionValue), memoryType, source)) {
         rollbackBacking();
         return Fail(ctx, kNoSpace);
     }
@@ -5015,7 +5030,7 @@ inline int MapFlexibleMemoryCore(CpuContext& ctx, uint64_t outPointer, uint64_t 
         PoolState().flexibleRegions.push_back({selected, length, backingOffset});
     }
     if (!Detail::Write(ctx, outPointer, &selected, sizeof(selected))) {
-        (void)ctx.Memory().Unmap(selected, length);
+        (void)ctx.Memory().UnmapSourced(selected, length, source);
         std::lock_guard<std::mutex> lock(PoolMutex());
         ReleaseFlexibleLocked(selected);
         return Fail(ctx, kMemoryFault);
@@ -5098,7 +5113,8 @@ inline int Release(CpuContext& ctx, bool checked) {
     size_t aliasesUnmapped = 0;
     if (ReleaseUnmapAliasesEnabled()) {
         for (const auto& view : removed) {
-            if (ctx.Memory().Unmap(view.virtualAddress, view.length)) ++aliasesUnmapped;
+            if (ctx.Memory().UnmapSourced(view.virtualAddress, view.length,
+                                          "ReleaseDirectMemory")) ++aliasesUnmapped;
         }
     }
     if (checked && !released) {
@@ -5136,7 +5152,8 @@ inline int Release(CpuContext& ctx, bool checked) {
 inline int ReleaseUnchecked(CpuContext& ctx) { return Release(ctx, false); }
 inline int CheckedRelease(CpuContext& ctx) { return Release(ctx, true); }
 
-inline int MunmapImpl(CpuContext& ctx, uint64_t address, uint64_t length) {
+inline int MunmapImpl(CpuContext& ctx, uint64_t address, uint64_t length,
+                      const std::string& source = "Munmap") {
     if (address == 0 || length == 0 || (address & 0xFFF) != 0 || (length & 0xFFF) != 0) {
         return Fail(ctx, kInvalidArgument);
     }
@@ -5184,7 +5201,7 @@ inline int MunmapImpl(CpuContext& ctx, uint64_t address, uint64_t length) {
         text += "]";
         return text;
     };
-    if (!ctx.Memory().Unmap(address, length)) {
+    if (!ctx.Memory().UnmapSourced(address, length, source)) {
         Fail(ctx, 0x80020002ull);
         if (touchesTarget) {
             char head[240]{};
@@ -5270,12 +5287,15 @@ inline uint64_t OperationResult(CpuContext& ctx, int returned) {
 // type byte, two reserved bytes, and operation. Operations are direct map (0),
 // unmap (1), protect (2), flexible map (3), and type-protect (4). BatchMap
 // supplies the fixed flag 0x10; BatchMap2 takes flags from RCX.
-inline int BatchMapCore(CpuContext& ctx, uint32_t flags) {
+inline int BatchMapCore(CpuContext& ctx, uint32_t flags, const char* apiName) {
     constexpr uint64_t kEntrySize = 32;
     const uint64_t entriesAddress = ctx[CpuRegister::Rdi];
     const int32_t entryCount =
         static_cast<int32_t>(static_cast<uint32_t>(ctx[CpuRegister::Rsi]));
     const uint64_t processedOut = ctx[CpuRegister::Rdx];
+    const uint64_t callNumber = Detail::BatchMapCallCount().fetch_add(
+        1, std::memory_order_relaxed) + 1;
+    const bool logEntries = callNumber <= 64;
     if (entriesAddress == 0 || entryCount < 0) return Fail(ctx, kInvalidArgument);
     int32_t processed = 0;
     uint64_t result = 0;
@@ -5295,6 +5315,18 @@ inline int BatchMapCore(CpuContext& ctx, uint32_t flags) {
         const uint8_t protection = raw[24];
         const uint8_t memoryType = raw[25];
         std::memcpy(&operation, raw + 28, sizeof(operation));
+        if (logEntries) {
+            char line[320]{};
+            std::snprintf(line, sizeof(line),
+                "call=%llu api=%s entries=%d index=%d operation=%d address=0x%llx "
+                "length=0x%llx protection=0x%x type=0x%x offset=0x%llx",
+                static_cast<unsigned long long>(callNumber), apiName, entryCount, index,
+                operation, static_cast<unsigned long long>(start),
+                static_cast<unsigned long long>(length),
+                static_cast<unsigned>(protection), static_cast<unsigned>(memoryType),
+                static_cast<unsigned long long>(offset));
+            LOG_INFO("BATCHMAP", line);
+        }
         if (length == 0 || operation < 0 || operation > 4) {
             result = kInvalidArgument;
             break;
@@ -5303,10 +5335,12 @@ inline int BatchMapCore(CpuContext& ctx, uint32_t flags) {
             case 0:
                 result = OperationResult(ctx, MapImpl(ctx, entryAddress, length,
                     protection, static_cast<uint64_t>(flags), offset, 0,
-                    static_cast<int32_t>(memoryType), memoryType == 0));
+                    static_cast<int32_t>(memoryType), memoryType == 0,
+                    std::string(apiName) + " op=0"));
                 break;
             case 1:
-                result = OperationResult(ctx, MunmapImpl(ctx, start, length));
+                result = OperationResult(ctx, MunmapImpl(ctx, start, length,
+                    std::string(apiName) + " op=1"));
                 break;
             case 2:
                 result = OperationResult(ctx,
@@ -5314,7 +5348,8 @@ inline int BatchMapCore(CpuContext& ctx, uint32_t flags) {
                 break;
             case 3:
                 result = OperationResult(ctx, MapFlexibleMemoryCore(ctx, entryAddress,
-                    length, protection, flags, 0, false));
+                    length, protection, flags, 0, false, memoryType,
+                    std::string(apiName) + " op=3"));
                 break;
             case 4:
                 result = OperationResult(ctx, ProtectMappedRange(ctx, start, length,
@@ -5335,11 +5370,12 @@ inline int BatchMapCore(CpuContext& ctx, uint32_t flags) {
 }
 
 inline int BatchMap(CpuContext& ctx) {
-    return BatchMapCore(ctx, static_cast<uint32_t>(kFixed));
+    return BatchMapCore(ctx, static_cast<uint32_t>(kFixed), "sceKernelBatchMap");
 }
 
 inline int BatchMap2(CpuContext& ctx) {
-    return BatchMapCore(ctx, static_cast<uint32_t>(ctx[CpuRegister::Rcx]));
+    return BatchMapCore(ctx, static_cast<uint32_t>(ctx[CpuRegister::Rcx]),
+                        "sceKernelBatchMap2");
 }
 
 inline int AvailableFlexible(CpuContext& ctx) {
@@ -5835,6 +5871,7 @@ inline void ResetProcessState() {
         std::lock_guard<std::mutex> lock(Detail::GuestRangeMutex());
         Detail::GuestRangeNext() = 0;
     }
+    Detail::BatchMapCallCount().store(0, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lock(DirectV2::PoolMutex());
         DirectV2::PoolState() = DirectV2::Pool();

@@ -9,11 +9,25 @@
 #include <stdexcept>
 #include <span>
 #include <map>
+#include <string>
 #include <unordered_set>
 #include "virtual_memory_region.h"
 #include "../loader/program_header.h"
 
 namespace Layra::Core::Memory {
+
+/// One live allocation from the guest virtual-memory ledger. Entries keep the
+/// call that created them even when the native region tracker coalesces or
+/// splits host regions.
+struct AllocationLedgerEntry {
+    uint64_t start = 0;
+    uint64_t length = 0;
+    uint32_t protection = 0;
+    uint32_t memoryType = 0;
+    std::string source;
+    uint64_t sequence = 0;
+    bool reserved = false;
+};
 
 /// Interface for guest virtual memory operations.
 class IVirtualMemory {
@@ -27,6 +41,40 @@ public:
     virtual void Map(uint64_t virtualAddress, uint64_t memorySize,
                      uint64_t fileOffset, const uint8_t* fileData, size_t fileDataSize,
                      Loader::ProgramHeaderFlags protection) = 0;
+    /// Map with the original guest protection value, memory type and source
+    /// call recorded in the allocation ledger. Backends without a ledger
+    /// forward to Map.
+    virtual void MapSourced(uint64_t virtualAddress, uint64_t memorySize,
+                            uint64_t fileOffset, const uint8_t* fileData, size_t fileDataSize,
+                            Loader::ProgramHeaderFlags protection, uint32_t protectionValue,
+                            uint32_t memoryType, const std::string& source) {
+        (void)protectionValue; (void)memoryType; (void)source;
+        Map(virtualAddress, memorySize, fileOffset, fileData, fileDataSize, protection);
+    }
+    /// Unmap and record the source call in the allocation ledger.
+    virtual bool UnmapSourced(uint64_t virtualAddress, uint64_t memorySize,
+                              const std::string& source) {
+        (void)source;
+        return Unmap(virtualAddress, memorySize);
+    }
+    /// Reserve with the source call recorded in the allocation ledger.
+    virtual bool ReserveSourced(uint64_t virtualAddress, uint64_t memorySize,
+                                const std::string& source) {
+        (void)source;
+        return Reserve(virtualAddress, memorySize);
+    }
+    /// Map a direct-backed view with its original guest protection, memory
+    /// type and source call recorded in the allocation ledger.
+    virtual bool MapBackedSourced(uint64_t virtualAddress, uint64_t memorySize,
+                                  uint64_t backingOffset,
+                                  Loader::ProgramHeaderFlags protection,
+                                  uint32_t protectionValue, uint32_t memoryType,
+                                  const std::string& source) {
+        (void)protectionValue; (void)memoryType; (void)source;
+        return MapBacked(virtualAddress, memorySize, backingOffset, protection);
+    }
+    /// Drop the per-run allocation ledger and restart its sequence numbers.
+    virtual void ResetAllocationLedger() {}
     /// Reserve guest address space without host pages. A later Map of a
     /// subrange commits only that subrange. The default declines, so callers
     /// that need the optimization must fall back to Map.
@@ -94,6 +142,21 @@ public:
     void Map(uint64_t virtualAddress, uint64_t memorySize,
              uint64_t fileOffset, const uint8_t* fileData, size_t fileDataSize,
              Loader::ProgramHeaderFlags protection) override;
+    void MapSourced(uint64_t virtualAddress, uint64_t memorySize,
+                    uint64_t fileOffset, const uint8_t* fileData, size_t fileDataSize,
+                    Loader::ProgramHeaderFlags protection, uint32_t protectionValue,
+                    uint32_t memoryType, const std::string& source) override;
+    bool UnmapSourced(uint64_t virtualAddress, uint64_t memorySize,
+                      const std::string& source) override;
+    bool ReserveSourced(uint64_t virtualAddress, uint64_t memorySize,
+                        const std::string& source) override;
+    bool MapBackedSourced(uint64_t virtualAddress, uint64_t memorySize,
+                          uint64_t backingOffset,
+                          Loader::ProgramHeaderFlags protection,
+                          uint32_t protectionValue, uint32_t memoryType,
+                          const std::string& source) override;
+    void ResetAllocationLedger() override;
+    std::vector<AllocationLedgerEntry> SnapshotAllocationLedger() const;
 
     std::vector<VirtualMemoryRegion> SnapshotRegions() const override;
 
@@ -124,6 +187,17 @@ private:
                                Loader::ProgramHeaderFlags protection,
                                bool updateHostPages);
     bool EnsureBackingCommittedLocked(uint64_t offset, size_t length) const;
+
+    // Per-call ledger of live guest mappings. It never merges entries, so the
+    // source call and sequence number stay attached to each mapped range.
+    std::vector<AllocationLedgerEntry> allocationLedger_;
+    uint64_t nextLedgerSequence_ = 0;
+    void ResetLedgerLocked();
+    void TrimLedgerLocked(uint64_t start, uint64_t end);
+    void RecordMapLocked(uint64_t start, uint64_t length, uint32_t protection,
+                         uint32_t memoryType, bool reserved, const std::string& source);
+    void CheckUnmapCoverageLocked(uint64_t start, uint64_t length,
+                                  const std::string& source);
 
     // A pagefile-free lazily committed arena shared by every direct-memory
     // alias. Only touched 64 KiB chunks consume host commit charge.
