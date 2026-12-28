@@ -7,6 +7,7 @@
 #include "hle/hle_data_symbols.h"
 #include "hle/ps_nid.h"
 #include "hle/dynamic_hle_stubs.h"
+#include "hle/hle_trace_ring.h"
 #include "core/memory/virtual_memory.h"
 #include "core/loader/guest_tls.h"
 #include "core/loader/module_registry.h"
@@ -3958,6 +3959,33 @@ void TestVideoOutRegistry() {
         "VideoOut must not advertise Gen4 with Gen5-only status layouts");
 }
 
+void TestHeartbeatFormat() {
+    std::vector<HLE::GuestThreadHeartbeatStatus> threads;
+    for (uint64_t id = 1; id <= 20; ++id) {
+        threads.push_back({id, id == 1 ? "main" : "thread-" + std::to_string(id),
+            id == 2 ? "hle:sceKernelWaitOnSemaphore" : (id % 3 == 0 ? "exited" : "running"),
+            0x800000000ULL + id * 0x10});
+    }
+    const std::string line = HLE::FormatHeartbeatLine(
+        123456, 78, "sceKernelMapNamedDirectMemory", threads);
+    Require(line.find("instructions=123456") != std::string::npos, "heartbeat lost instruction count");
+    Require(line.find("hle_calls=78") != std::string::npos, "heartbeat lost HLE call count");
+    Require(line.find("last_hle=sceKernelMapNamedDirectMemory") != std::string::npos,
+        "heartbeat lost last HLE name");
+    Require(line.find("threads=20") != std::string::npos, "heartbeat lost thread count");
+    Require(line.find("#1 name=main state=running rip=0x800000010") != std::string::npos,
+        "heartbeat lost main thread state or RIP");
+    Require(line.find("#2 name=thread-2 state=hle:sceKernelWaitOnSemaphore rip=0x800000020") != std::string::npos,
+        "heartbeat lost parked HLE thread state");
+    Require(line.find("#16 ") != std::string::npos && line.find("#17 ") == std::string::npos,
+        "heartbeat did not limit output to 16 threads");
+    Require(line.find("+4 more") != std::string::npos, "heartbeat did not report omitted threads");
+    const std::string none = HLE::FormatHeartbeatLine(0, 0, "", {});
+    Require(none.find("last_hle=<none>") != std::string::npos &&
+            none.find("threads=0") != std::string::npos,
+        "heartbeat empty state formatting failed");
+}
+
 #ifdef _WIN32
 namespace {
 constexpr int32_t kVideoOutInvalidValue = static_cast<int32_t>(0x80290001);
@@ -4728,6 +4756,191 @@ void TestCooperativeHleCancellation() {
     Require(exitReason->load(std::memory_order_acquire) == Core::Cpu::CpuExitReason::CooperativeCancellation,
         "cooperative HLE cancellation exit reason was not preserved");
 }
+
+void TestHleTraceRing() {
+    constexpr uint64_t kCode = 0x170000000ULL;
+    constexpr uint64_t kImports = 0x171000000ULL;
+    const auto flags = Core::Loader::ProgramHeaderFlags::Read |
+        Core::Loader::ProgramHeaderFlags::Write | Core::Loader::ProgramHeaderFlags::Execute;
+    auto memory = std::make_shared<Core::Memory::NativeVirtualMemory>();
+    memory->Map(kCode, 0x2000, 0, nullptr, 0, flags);
+    const std::array<uint64_t, 3> stubs{kImports, kImports + 0x1000, kImports + 0x2000};
+    const uint8_t trap[] = {0x0F, 0x0B};
+    for (uint64_t stub : stubs) {
+        memory->Map(stub, 0x1000, 0, nullptr, 0, flags);
+        Require(memory->TryWrite(stub, trap, sizeof(trap)), "could not install trace-ring import trap");
+    }
+
+    auto modules = std::make_shared<HLE::ModuleManager>();
+    Require(modules->RegisterExport({"traceFirstNid", "TraceFirst", "libTrace", HLE::Generation::Gen5,
+        [](HLE::CpuContext& context) { return context.SetReturn(0x1111); }}),
+        "could not register TraceFirst");
+    Require(modules->RegisterExport({"traceSecondNid", "TraceSecond", "libTrace", HLE::Generation::Gen5,
+        [](HLE::CpuContext& context) { return context.SetReturn(0x2222); }}),
+        "could not register TraceSecond");
+    modules->Freeze();
+    const std::unordered_map<uint64_t, std::string> imports{
+        {stubs[0], "traceFirstNid"},
+        {stubs[1], "traceSecondNid"},
+        {stubs[2], "traceMissingNid"},
+    };
+
+    auto buildProgram = [&](bool includeUnresolved, bool faultAfter) {
+        std::vector<uint8_t> code;
+        auto emit = [&](std::initializer_list<uint8_t> bytes) {
+            code.insert(code.end(), bytes.begin(), bytes.end());
+        };
+        auto emit32 = [&](uint32_t value) {
+            const auto* bytes = reinterpret_cast<const uint8_t*>(&value);
+            code.insert(code.end(), bytes, bytes + 4);
+        };
+        auto emit64 = [&](uint64_t value) {
+            const auto* bytes = reinterpret_cast<const uint8_t*>(&value);
+            code.insert(code.end(), bytes, bytes + 8);
+        };
+        auto movEdi = [&](uint32_t value) { emit({0xBF}); emit32(value); };
+        auto movEsi = [&](uint32_t value) { emit({0xBE}); emit32(value); };
+        auto movEdx = [&](uint32_t value) { emit({0xBA}); emit32(value); };
+        auto movEcx = [&](uint32_t value) { emit({0xB9}); emit32(value); };
+        auto movR8Abs = [&](uint64_t value) { emit({0x49, 0xB8}); emit64(value); };
+        auto movR9Abs = [&](uint64_t value) { emit({0x49, 0xB9}); emit64(value); };
+        auto movRaxAbs = [&](uint64_t value) { emit({0x48, 0xB8}); emit64(value); };
+        auto alignedCallRax = [&]() {
+            emit({0x48, 0x83, 0xEC, 0x08, 0xFF, 0xD0, 0x48, 0x83, 0xC4, 0x08});
+        };
+        movEdi(0x11); movEsi(0x22); movEdx(0x33); movEcx(0x44);
+        movR8Abs(0x55); movR9Abs(0x66);
+        movRaxAbs(stubs[0]); alignedCallRax();
+        movEdi(0xAA); movEsi(0xBB);
+        movRaxAbs(stubs[1]); alignedCallRax();
+        if (includeUnresolved) {
+            movEdi(0xCC);
+            movRaxAbs(stubs[2]); alignedCallRax();
+        }
+        if (faultAfter) {
+            emit({0x31, 0xC0});             // xor eax, eax
+            emit({0x48, 0x8B, 0x00});       // mov rax, [rax]
+        }
+        emit({0xC3});
+        return code;
+    };
+
+    auto& ring = HLE::HleTraceRing::Instance();
+    auto& log = Layra::Logging::Log::Instance();
+    const uint64_t previousHandle = HLE::GuestThreadExecution::CurrentGuestThreadHandle();
+    struct HandleGuard {
+        uint64_t previous = 0;
+        ~HandleGuard() { HLE::GuestThreadExecution::SetCurrentGuestThreadHandle(previous); }
+    } handleGuard{previousHandle};
+    HLE::GuestThreadExecution::SetCurrentGuestThreadHandle(42);
+
+    Core::Cpu::CpuDispatcher dispatcher(memory, modules);
+    auto exitReason = std::make_shared<std::atomic<Core::Cpu::CpuExitReason>>(
+        Core::Cpu::CpuExitReason::None);
+    Core::Cpu::CpuExecutionOptions options;
+    options.exitReason = exitReason;
+
+    // Phase A: clean return. Entries are recorded in memory, never logged.
+    ring.Reset();
+    log.Clear();
+    const auto cleanCode = buildProgram(false, false);
+    Require(memory->TryWrite(kCode, cleanCode.data(), cleanCode.size()),
+        "could not write clean trace-ring program");
+    const auto cleanResult = dispatcher.DispatchFunction(kCode, HLE::Generation::Gen5, imports, {}, options);
+    Require(cleanResult == HLE::OrbisGen2Result::ORBIS_GEN2_OK,
+        "clean trace-ring guest failed: " + dispatcher.LastError());
+    const auto cleanEntries = ring.LastEntries(50);
+    Require(cleanEntries.size() == 2, "clean run did not record two HLE entries");
+    Require(cleanEntries[0].sequence == 1 && cleanEntries[0].threadId == 42 &&
+            cleanEntries[0].nid == "traceFirstNid" && cleanEntries[0].name == "TraceFirst" &&
+            cleanEntries[0].libraryName == "libTrace" && !cleanEntries[0].unresolved &&
+            cleanEntries[0].returnValue == 0x1111, "first trace entry fields are wrong");
+    Require(cleanEntries[0].args[0] == 0x11 && cleanEntries[0].args[1] == 0x22 &&
+            cleanEntries[0].args[2] == 0x33 && cleanEntries[0].args[3] == 0x44 &&
+            cleanEntries[0].args[4] == 0x55 && cleanEntries[0].args[5] == 0x66,
+        "first trace entry arguments are wrong");
+    Require(cleanEntries[1].sequence == 2 && cleanEntries[1].name == "TraceSecond" &&
+            cleanEntries[1].returnValue == 0x2222 && !cleanEntries[1].unresolved,
+        "second trace entry fields are wrong");
+    Require(ring.HleCallCount() == 2, "HLE call counter did not count both calls");
+    bool anyTraceLog = false;
+    for (const auto& entry : log.Snapshot()) {
+        if (entry.category == "HLE_TRACE") anyTraceLog = true;
+    }
+    Require(!anyTraceLog, "trace ring logged a per-call line during a clean run");
+
+    // Phase B: known calls, an unresolved stub hit, then a guest memory fault.
+    ring.Reset();
+    log.Clear();
+    const auto faultCode = buildProgram(true, true);
+    Require(memory->TryWrite(kCode, faultCode.data(), faultCode.size()),
+        "could not write fault trace-ring program");
+    const auto faultResult = dispatcher.DispatchFunction(kCode, HLE::Generation::Gen5, imports, {}, options);
+    Require(faultResult == HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT,
+        "trace-ring guest did not fault: " + dispatcher.LastError());
+    Require(dispatcher.LastExitReason() == Core::Cpu::CpuExitReason::GuestException,
+        "trace-ring guest fault exit reason was wrong");
+    Require(dispatcher.LastError().find("Checked guest memory access failed") != std::string::npos,
+        "trace-ring guest fault diagnostic was missing");
+    const auto faultEntries = ring.LastEntries(50);
+    Require(faultEntries.size() == 3, "fault run did not record three entries");
+    Require(faultEntries[0].sequence == 1 && faultEntries[0].name == "TraceFirst" &&
+            faultEntries[0].returnValue == 0x1111 && !faultEntries[0].unresolved,
+        "fault dump first entry is wrong");
+    Require(faultEntries[1].sequence == 2 && faultEntries[1].name == "TraceSecond" &&
+            faultEntries[1].returnValue == 0x2222 && !faultEntries[1].unresolved,
+        "fault dump second entry is wrong");
+    const uint64_t notFoundValue = static_cast<uint64_t>(
+        static_cast<int32_t>(HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_FOUND));
+    Require(faultEntries[2].sequence == 3 && faultEntries[2].unresolved &&
+            faultEntries[2].nid == "traceMissingNid" && faultEntries[2].name == "<unresolved>" &&
+            faultEntries[2].returnValue == notFoundValue,
+        "unresolved trace entry was not marked distinctly with NOT_FOUND");
+
+    const auto logEntries = log.Snapshot();
+    auto findTraceHeader = [&](const std::string& needle, size_t start) {
+        for (size_t index = start; index < logEntries.size(); ++index) {
+            if (logEntries[index].category == "HLE_TRACE" &&
+                logEntries[index].message.find(needle) != std::string::npos) return index;
+        }
+        return logEntries.size();
+    };
+    const size_t unresolvedHeader = findTraceHeader(
+        "HLE trace dump (unresolved trap NID 'traceMissingNid')", 0);
+    Require(unresolvedHeader < logEntries.size(), "unresolved trap dump was not logged");
+    const size_t faultHeader = findTraceHeader("HLE trace dump (guest fault at RIP", unresolvedHeader + 1);
+    Require(faultHeader < logEntries.size(), "guest fault dump was not logged");
+    Require(faultHeader + 3 < logEntries.size(), "guest fault dump did not include all entries");
+    const std::string& firstLine = logEntries[faultHeader + 1].message;
+    const std::string& secondLine = logEntries[faultHeader + 2].message;
+    const std::string& thirdLine = logEntries[faultHeader + 3].message;
+    Require(firstLine.find("#1 ") == 0 && firstLine.find("TraceFirst") != std::string::npos &&
+            firstLine.find("rdi=0x11") != std::string::npos && firstLine.find("ret=0x1111") != std::string::npos,
+        "fault dump first line is wrong: " + firstLine);
+    Require(secondLine.find("#2 ") == 0 && secondLine.find("TraceSecond") != std::string::npos &&
+            secondLine.find("ret=0x2222") != std::string::npos,
+        "fault dump second line is wrong: " + secondLine);
+    Require(thirdLine.find("#3 ") == 0 && thirdLine.find("UNRESOLVED") != std::string::npos &&
+            thirdLine.find("traceMissingNid") != std::string::npos &&
+            thirdLine.find("ret=0xffffffff80020002") != std::string::npos,
+        "fault dump unresolved line is wrong: " + thirdLine);
+
+    // Ring capacity and unresolved dump dedup.
+    ring.Reset();
+    const std::array<uint64_t, 6> zeroArgs{};
+    for (int index = 0; index < 300; ++index) {
+        ring.RecordResolved(7, "libTrace", "Bulk", "bulkNid", zeroArgs,
+            static_cast<uint64_t>(index));
+    }
+    const auto bounded = ring.LastEntries(300);
+    Require(bounded.size() == HLE::HleTraceRing::kCapacity,
+        "ring did not cap at 256 entries");
+    Require(bounded.front().sequence == 45 && bounded.back().sequence == 300,
+        "ring did not retain the newest 256 entries");
+    Require(ring.MarkUnresolvedDumpOnce("dupNid") && !ring.MarkUnresolvedDumpOnce("dupNid"),
+        "unresolved dump dedup failed");
+    ring.Reset();
+}
 #endif
 
 } // namespace
@@ -4757,9 +4970,11 @@ int main(int argc, char** argv) {
         if (selected == "all" || selected == "exports" || selected == "module-info") TestGetModuleInfoFromAddr();
         if (selected == "all" || selected == "exports" || selected == "kernel-module")
             TestKernelModuleInfoListMprotectDebug();
+        if (selected == "all" || selected == "heartbeat") TestHeartbeatFormat();
         if (selected == "all" || selected == "dlsym") TestPsNidAndDynamicStubs();
         #ifdef _WIN32
         if (selected == "all" || selected == "dlsym") TestDynamicHleStubGuestDispatch();
+        if (selected == "all" || selected == "trace-ring") TestHleTraceRing();
         #endif
         if (selected == "all" || selected == "exports" || selected == "tls") TestTlsGetAddr();
         if (selected == "all" || selected == "videoout") TestVideoOutRegistry();
@@ -4776,11 +4991,13 @@ int main(int argc, char** argv) {
             && selected != "kernel-module" && selected != "dlsym"
             && selected != "tls" && selected != "videoout" && selected != "rwlock"
             && selected != "logging" && selected != "pthread-keys"
+            && selected != "heartbeat"
             #ifdef _WIN32
             && selected != "e2e"
             && selected != "cancellation"
             && selected != "sync-cancel"
             && selected != "videoout-guest"
+            && selected != "trace-ring"
             #endif
             )
             throw std::runtime_error("unknown test selection");

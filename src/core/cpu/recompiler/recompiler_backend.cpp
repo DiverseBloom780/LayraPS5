@@ -4,6 +4,7 @@
 #include "recompiler_backend.h"
 #include "../../../hle/hle_dispatch.h"
 #include "../../../hle/hle_diagnostics.h"
+#include "../../../hle/hle_trace_ring.h"
 #include "../../../hle/guest_thread_execution.h"
 #include "../../../hle/dynamic_hle_stubs.h"
 
@@ -12,6 +13,7 @@
 #include <chrono>
 #include <iomanip>
 #include <limits>
+#include <memory>
 #include <sstream>
 
 namespace Layra::Core::Cpu::Recompiler {
@@ -96,6 +98,14 @@ bool RecompilerBackend::TryExecute(
     state.guestThreadId = context.guestThreadId != 0
         ? context.guestThreadId : HLE::GuestThreadExecution::CurrentGuestThreadHandle();
     SyncFromContext(context, state);
+    HLE::HleTraceRing* traceRing = &HLE::HleTraceRing::Instance();
+    std::unique_ptr<HLE::HleTraceRing::ThreadScope> liveThread;
+    if (state.guestThreadId != 0) {
+        const std::string threadName = state.guestThreadId == 1
+            ? std::string("main") : "thread-" + std::to_string(state.guestThreadId);
+        liveThread = std::make_unique<HLE::HleTraceRing::ThreadScope>(
+            state.guestThreadId, threadName, entryPoint);
+    }
     uint64_t executedInstructions = 0;
     const uint32_t generationKey = static_cast<uint32_t>(generation);
 
@@ -128,8 +138,16 @@ bool RecompilerBackend::TryExecute(
                 dump += std::string(index ? ":" : "") + names[index] + "=" + RipText(state.gpr[index]);
             }
             lastError_ = why + dump;
+            HLE::HleTraceRing::Instance().DumpLast(
+                "unsupported opcode at RIP " + RipText(state.rip),
+                HLE::HleTraceRing::kDumpCount);
         } else {
             lastError_ = why;
+            if (reason == CpuExitReason::GuestException) {
+                HLE::HleTraceRing::Instance().DumpLast(
+                    "guest fault at RIP " + RipText(state.rip),
+                    HLE::HleTraceRing::kDumpCount);
+            }
         }
         if (executionOptions.exitReason) executionOptions.exitReason->store(reason, std::memory_order_release);
         if (executionOptions.unsupportedOperationObserved && reason == CpuExitReason::NotImplemented)
@@ -146,6 +164,9 @@ bool RecompilerBackend::TryExecute(
         // Guest faults complete the dispatch with a specific result, but the
         // diagnostic stays available to the dispatcher and tests.
         lastError_ = why;
+        HLE::HleTraceRing::Instance().DumpLast(
+            "guest fault at RIP " + RipText(state.rip),
+            HLE::HleTraceRing::kDumpCount);
         if (executionOptions.exitReason)
             executionOptions.exitReason->store(CpuExitReason::GuestException, std::memory_order_release);
         outResult = code;
@@ -158,6 +179,7 @@ bool RecompilerBackend::TryExecute(
     const auto invokeExport = [&](const HLE::ExportedFunction& exportFunction) -> int {
         SyncToContext(state);
         const uint64_t callerRip = state.rip;
+        if (liveThread) liveThread->SetRip(callerRip);
         const auto hleStarted = std::chrono::steady_clock::now();
         if (state.observer) {
             state.observer->OnHleCallBegin(callerRip, exportFunction.libraryName,
@@ -282,6 +304,15 @@ bool RecompilerBackend::TryExecute(
                 // The stub has no handler for this generation: report it like
                 // an unresolved import instead of executing past UD2.
                 SyncToContext(state);
+                if (liveThread) liveThread->SetRip(state.rip);
+                const uint64_t unresolvedReturn = static_cast<uint64_t>(
+                    static_cast<int32_t>(HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_FOUND));
+                traceRing->RecordUnresolved(state.guestThreadId, dynamicNid,
+                    HLE::HleTraceArgs(context), unresolvedReturn);
+                if (traceRing->MarkUnresolvedDumpOnce(dynamicNid)) {
+                    traceRing->DumpLast("unresolved trap NID '" + dynamicNid + "'",
+                        HLE::HleTraceRing::kDumpCount);
+                }
                 context.SetReturn(HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_FOUND);
                 if (executionOptions.unsupportedOperationObserved)
                     executionOptions.unsupportedOperationObserved->store(true, std::memory_order_release);
@@ -308,9 +339,20 @@ bool RecompilerBackend::TryExecute(
             ? unresolvedImports.find(state.rip) : unresolvedImports.end();
         if (unresolvedImport != unresolvedImports.end()) {
             SyncToContext(state);
+            if (liveThread) liveThread->SetRip(state.rip);
             const bool required = executionOptions.requiredUnresolvedImports &&
                 executionOptions.requiredUnresolvedImports->contains(state.rip);
-            if (required && executionOptions.stopOnUnresolvedRequired) {
+            const bool requiredStop = required && executionOptions.stopOnUnresolvedRequired;
+            const uint64_t unresolvedReturn = requiredStop ? 0 : static_cast<uint64_t>(
+                static_cast<int32_t>(HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_FOUND));
+            traceRing->RecordUnresolved(state.guestThreadId, unresolvedImport->second,
+                HLE::HleTraceArgs(context), unresolvedReturn);
+            if (traceRing->MarkUnresolvedDumpOnce(unresolvedImport->second)) {
+                traceRing->DumpLast("unresolved trap NID '" + unresolvedImport->second + "'" +
+                    (requiredStop ? " (required stop)" : ""),
+                    HLE::HleTraceRing::kDumpCount);
+            }
+            if (requiredStop) {
                 const uint64_t stackPointer = context.GetReg(HLE::CpuRegister::Rsp);
                 uint64_t returnAddress = 0;
                 (void)context.TryReadUInt64(stackPointer, returnAddress);
@@ -392,6 +434,7 @@ bool RecompilerBackend::TryExecute(
                 CpuExitReason::BackendFailure);
         }
         executedInstructions += count;
+        traceRing->AddInstructions(count);
         state.memoryFault = false;
         state.returned = false;
         state.trap = false;
@@ -399,6 +442,7 @@ bool RecompilerBackend::TryExecute(
         state.generalProtection = false;
         state.faultAddress = 0;
         state.cancellationRequested = false;
+        if (liveThread) liveThread->SetRip(state.rip);
         block->host.entry(&state);
         cache_.RecordExecution();
         if (state.observer) {

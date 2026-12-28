@@ -5,6 +5,8 @@
 #include "../../logging/log.h"
 #include "../../hle/hle_dispatch.h"
 #include "../../hle/hle_diagnostics.h"
+#include "../../hle/hle_trace_ring.h"
+#include "../../hle/guest_thread_execution.h"
 #include "../../hle/dynamic_hle_stubs.h"
 #include <stdexcept>
 #include <iomanip>
@@ -175,6 +177,9 @@ bool DirectExecutionBackend::TryExecute(
     }
     BuildImportStubMap(importStubs, generation);
 
+    if (context.guestThreadId == 0) {
+        context.guestThreadId = HLE::GuestThreadExecution::CurrentGuestThreadHandle();
+    }
     currentContext_ = &context;
     executionResult_ = HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_CPU_TRAP;
     isExecuting_ = true;
@@ -400,6 +405,16 @@ LONG DirectExecutionBackend::HandleException(PEXCEPTION_POINTERS exceptionInfo) 
                     unsupportedOperationObserved_->store(true, std::memory_order_release);
                 }
             } else {
+                const uint64_t unresolvedReturn = static_cast<uint64_t>(
+                    static_cast<int32_t>(HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_FOUND));
+                HLE::HleTraceRing::Instance().RecordUnresolved(
+                    HLE::HleTraceThreadId(*currentContext_), exportFunc.nid,
+                    HLE::HleTraceArgs(*currentContext_), unresolvedReturn);
+                if (HLE::HleTraceRing::Instance().MarkUnresolvedDumpOnce(exportFunc.nid)) {
+                    HLE::HleTraceRing::Instance().DumpLast(
+                        "unresolved trap NID '" + exportFunc.nid + "'",
+                        HLE::HleTraceRing::kDumpCount);
+                }
                 HLE::HleDiagnostics::Write(HLE::HleDiagnostic::ImportResolution,
                     "Unresolved import hit: NID '" + exportFunc.nid + "'.");
                 currentContext_->SetReturn(HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_FOUND);
@@ -467,6 +482,8 @@ LONG DirectExecutionBackend::HandleException(PEXCEPTION_POINTERS exceptionInfo) 
                              " R15=0x" + Hex(registers->R15) +
                              " RSP=0x" + Hex(registers->Rsp));
         SyncContextFromHost(exceptionInfo->ContextRecord, *currentContext_);
+        HLE::HleTraceRing::Instance().DumpLast(
+            "guest fault at RIP 0x" + Hex(rip), HLE::HleTraceRing::kDumpCount);
         return complete(
             HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT,
             CpuExitReason::GuestException);
@@ -474,6 +491,8 @@ LONG DirectExecutionBackend::HandleException(PEXCEPTION_POINTERS exceptionInfo) 
 
     // Unhandled exception, let it crash or exit thread
     LOG_ERROR("BACKEND", "Unhandled exception " + std::to_string(code) + " at RIP 0x" + std::to_string(rip));
+    HLE::HleTraceRing::Instance().DumpLast(
+        "unsupported exception at RIP 0x" + Hex(rip), HLE::HleTraceRing::kDumpCount);
     return complete(HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_CPU_TRAP,
         CpuExitReason::GuestException);
 }

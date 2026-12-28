@@ -5,6 +5,7 @@
 
 #include "exported_function.h"
 #include "cpu_context.h"
+#include "hle_trace_ring.h"
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
@@ -34,8 +35,9 @@ inline HleInvocationResult InvokeHleHandler(const ExportedFunction& exportFuncti
     const uint64_t traceRcx = context.GetReg(CpuRegister::Rcx);
     const uint64_t traceR8 = context.GetReg(CpuRegister::R8);
     const uint64_t traceR9 = context.GetReg(CpuRegister::R9);
-    const uint64_t traceThread = context.diagnosticThreadId != 0
-        ? context.diagnosticThreadId : context.guestThreadId;
+    const std::array<uint64_t, 6> traceArgs{
+        traceRdi, traceRsi, traceRdx, traceRcx, traceR8, traceR9};
+    const uint64_t traceThread = HleTraceThreadId(context);
     uint64_t traceCaller = 0;
     const bool traceVm = traceCalls &&
         (exportFunction.name == "sceKernelMapNamedDirectMemory" ||
@@ -48,6 +50,8 @@ inline HleInvocationResult InvokeHleHandler(const ExportedFunction& exportFuncti
     if (traceCalls) {
         (void)context.TryReadUInt64(context.GetReg(CpuRegister::Rsp), traceCaller);
     }
+    HleTraceRing::SetCurrentThreadState("hle:" + exportFunction.name);
+    HleInvocationResult result;
     try {
         const int fallbackResult = exportFunction.handler(context);
         if (!context.WasRaxWritten()) {
@@ -91,14 +95,19 @@ inline HleInvocationResult InvokeHleHandler(const ExportedFunction& exportFuncti
                 static_cast<unsigned long long>(context.diagnosticInstructionCount));
             std::fflush(stderr);
         }
+        result = {context.GetReg(CpuRegister::Rax), false, {}};
     } catch (const std::exception& error) {
         context.SetReturn(OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_IMPLEMENTED);
-        return {context.GetReg(CpuRegister::Rax), true, error.what()};
+        result = {context.GetReg(CpuRegister::Rax), true, error.what()};
     } catch (...) {
         context.SetReturn(OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_IMPLEMENTED);
-        return {context.GetReg(CpuRegister::Rax), true, "unknown host exception"};
+        result = {context.GetReg(CpuRegister::Rax), true, "unknown host exception"};
     }
-    return {context.GetReg(CpuRegister::Rax), false, {}};
+    HleTraceRing::Instance().RecordResolved(traceThread,
+        exportFunction.libraryName, exportFunction.name, exportFunction.nid,
+        traceArgs, result.guestRax);
+    HleTraceRing::SetCurrentThreadState("running");
+    return result;
 }
 
 } // namespace Layra::HLE

@@ -22,11 +22,15 @@
 #include "../../libs/gpu/gpu_exports.h"
 #include "../gpu/gpu_service.h"
 #include "../../hle/hle_diagnostics.h"
+#include "../../hle/hle_trace_ring.h"
 #include "../../hle/generic_tls_resolver.h"
 #include "../../hle/ps_nid.h"
 #include "../../hle/dynamic_hle_stubs.h"
 #include <filesystem>
 #include <chrono>
+#include <condition_variable>
+#include <thread>
+#include <unordered_map>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -70,6 +74,90 @@ const char* ModuleStateName(Loader::GuestModuleState state) {
     }
     return "unknown";
 }
+
+class RuntimeHeartbeat {
+public:
+    RuntimeHeartbeat(std::shared_ptr<HLE::IGuestThreadScheduler> scheduler,
+                     std::chrono::milliseconds interval)
+        : scheduler_(std::move(scheduler)),
+          interval_(interval),
+          start_(std::chrono::steady_clock::now()) {
+        if (interval_.count() <= 0) return;
+        thread_ = std::thread([this] { Loop(); });
+    }
+
+    ~RuntimeHeartbeat() { Stop(); }
+
+    RuntimeHeartbeat(const RuntimeHeartbeat&) = delete;
+    RuntimeHeartbeat& operator=(const RuntimeHeartbeat&) = delete;
+
+    void Stop() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        if (thread_.joinable()) thread_.join();
+    }
+
+private:
+    void Loop() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        while (!stop_) {
+            if (cv_.wait_for(lock, interval_, [this] { return stop_; })) break;
+            lock.unlock();
+            Emit();
+            lock.lock();
+        }
+    }
+
+    void Emit() {
+        auto& ring = HLE::HleTraceRing::Instance();
+        std::vector<HLE::GuestThreadHeartbeatStatus> threads;
+        std::unordered_map<uint64_t, size_t> indexById;
+        const auto addOrUpdate = [&](uint64_t threadId, std::string name,
+                                     std::string state, uint64_t rip) {
+            if (threadId == 0) return;
+            const auto found = indexById.find(threadId);
+            if (found == indexById.end()) {
+                if (name.empty()) {
+                    name = threadId == 1 ? "main" : "thread-" + std::to_string(threadId);
+                }
+                indexById.emplace(threadId, threads.size());
+                threads.push_back({threadId, std::move(name), std::move(state), rip});
+                return;
+            }
+            auto& status = threads[found->second];
+            if (!state.empty()) status.state = std::move(state);
+            status.rip = rip;
+        };
+        if (scheduler_) {
+            for (const auto& thread : scheduler_->SnapshotThreads()) {
+                addOrUpdate(thread.threadHandle, thread.name, thread.state, thread.rip);
+            }
+        }
+        for (const auto& live : ring.SnapshotLiveThreads()) {
+            addOrUpdate(live.threadId, live.name, live.state, live.rip);
+        }
+        const uint64_t elapsedSeconds = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::steady_clock::now() - start_).count());
+        const std::string line = "beat=" + std::to_string(beat_++) +
+            " elapsed_s=" + std::to_string(elapsedSeconds) + " " +
+            HLE::FormatHeartbeatLine(ring.TotalInstructions(), ring.HleCallCount(),
+                ring.LastHleName(), threads);
+        LOG_INFO("HEARTBEAT", line);
+    }
+
+    std::shared_ptr<HLE::IGuestThreadScheduler> scheduler_;
+    std::chrono::milliseconds interval_{5000};
+    std::chrono::steady_clock::time_point start_;
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    bool stop_ = false;
+    uint64_t beat_ = 1;
+    std::thread thread_;
+};
 
 } // namespace
 
@@ -264,6 +352,7 @@ bool LayraRuntime::Shutdown() {
     dynamicHleStubPages_.clear();
     nextDynamicHleSlot_ = 0;
     HLE::DynamicHleStubs::Instance().Reset();
+    HLE::HleTraceRing::Instance().Reset();
     if (graphicsService_) graphicsService_->Shutdown();
     if (audioOutService_) audioOutService_->Reset();
     if (padService_) padService_->Reset();
@@ -864,6 +953,7 @@ std::shared_ptr<std::atomic_bool> LayraRuntime::BeginRun() {
     dynamicHleStubPages_.clear();
     nextDynamicHleSlot_ = 0;
     HLE::DynamicHleStubs::Instance().Reset();
+    HLE::HleTraceRing::Instance().Reset();
     if (graphicsService_) graphicsService_->OnRunStart();
     return token;
 }
@@ -877,6 +967,11 @@ bool LayraRuntime::Transition(RuntimeState state) {
 }
 
 void LayraRuntime::Complete(const RuntimeExecutionResult& result) {
+    if (result.outcome == ExecutionOutcome::GuestReturned ||
+        result.outcome == ExecutionOutcome::GuestRequestedExit) {
+        HLE::HleTraceRing::Instance().DumpLast("normal close summary",
+            HLE::HleTraceRing::kDumpCount);
+    }
     // Guest execution has stopped at every call site that reaches Complete, so
     // no guest instruction can still reference an open descriptor.
     if (graphicsService_) graphicsService_->OnRunEnd();
@@ -1166,6 +1261,12 @@ RuntimeExecutionResult LayraRuntime::ExecuteReserved(
         HLE::GuestThreadExecution::SetScheduler(threadScheduler);
         LOG_INFO("RUNTIME", "Guest thread scheduler installed; primary handle=" +
             std::to_string(mainThreadHandle));
+        std::chrono::milliseconds heartbeatInterval{5000};
+        {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            heartbeatInterval = heartbeatInterval_;
+        }
+        auto heartbeat = std::make_unique<RuntimeHeartbeat>(threadScheduler, heartbeatInterval);
         auto unsupportedObserved = std::make_shared<std::atomic_bool>(false);
         auto exitReason = std::make_shared<std::atomic<Cpu::CpuExitReason>>(Cpu::CpuExitReason::None);
         auto dispatchOptions = [&] {
@@ -1200,6 +1301,7 @@ RuntimeExecutionResult LayraRuntime::ExecuteReserved(
             return code;
         };
         auto initializerFailed = [&](const std::string& description, HLE::OrbisGen2Result code) {
+            if (heartbeat) heartbeat->Stop();
             if (cancellationToken->load(std::memory_order_acquire) ||
                 code == HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_CANCELED) {
                 result = cancelled();
@@ -1344,6 +1446,7 @@ RuntimeExecutionResult LayraRuntime::ExecuteReserved(
         const auto guestCode = dispatcher.DispatchEntry(image->EntryPoint(), generation,
             boundImportStubs, image->RuntimeSymbols(),
             imageName.empty() ? "eboot.bin" : imageName, dispatchOptions());
+        if (heartbeat) heartbeat->Stop();
         emitPhase("entry");
         // The guest entry has now had the opportunity to run its own CRT
         // initializers. Record the module as initialized only after entry
@@ -1569,6 +1672,18 @@ void LayraRuntime::SetRelocationWatch(std::string module, uint64_t offset, uint6
         throw std::logic_error("The relocation watch cannot change during execution.");
     }
     selfLoader_->SetRelocationWatch(std::move(module), offset, size);
+}
+
+void LayraRuntime::SetHeartbeatIntervalForTesting(std::chrono::milliseconds interval) {
+    if (interval.count() <= 0) {
+        throw std::invalid_argument("Heartbeat interval must be positive.");
+    }
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    if (state_ == RuntimeState::Loading || state_ == RuntimeState::Initializing ||
+        state_ == RuntimeState::Running || state_ == RuntimeState::Stopping) {
+        throw std::logic_error("The heartbeat interval cannot change during execution.");
+    }
+    heartbeatInterval_ = interval;
 }
 
 void LayraRuntime::SetTraceReg(uint64_t start, uint64_t end, uint64_t limit) {

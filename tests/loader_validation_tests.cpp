@@ -15,6 +15,7 @@
 #include "libs/kernel/guest_filesystem.h"
 #include "libs/kernel/kernel_file_exports.h"
 #include "libs/kernel/kernel_exports.h"
+#include "logging/log.h"
 #ifdef _WIN32
 #include "core/cpu/cpu_dispatcher.h"
 #include "core/cpu/direct_execution_backend.h"
@@ -3833,11 +3834,91 @@ void TestRuntimeDlsymByName() {
     std::error_code ignored;
     std::filesystem::remove_all(root, ignored);
 }
+
+void TestRuntimeHeartbeat() {
+    const auto root = std::filesystem::current_path() / "layra_heartbeat_fixture";
+    std::error_code ignored;
+    std::filesystem::remove_all(root, ignored);
+    std::filesystem::create_directories(root);
+    const auto path = root / "eboot.bin";
+    auto image = MakeRunnableSyntheticElf();
+    // Deterministic guest spin at entry 0x900: mov ecx, 10000000; dec ecx; jnz; ret.
+    const uint8_t spinEntry[] = {
+        0xB9, 0x80, 0x96, 0x98, 0x00, // mov ecx, 10000000
+        0xFF, 0xC9,                   // dec ecx
+        0x75, 0xFC,                   // jnz -4 (back to dec ecx)
+        0xC3                          // ret
+    };
+    Require(0x900 + sizeof(spinEntry) <= image.size(), "heartbeat fixture overflow");
+    std::memcpy(image.data() + 0x900, spinEntry, sizeof(spinEntry));
+    WriteFixture(path, image);
+    auto& log = Layra::Logging::Log::Instance();
+    try {
+        auto runtime = Runtime::LayraRuntime::CreateDefault();
+        runtime->SetHeartbeatIntervalForTesting(std::chrono::milliseconds(10));
+        log.Clear();
+        const auto result = runtime->RunDetailed(path.string());
+        Require(result.outcome == Runtime::ExecutionOutcome::GuestReturned,
+            "heartbeat synthetic guest did not return cleanly: " + result.diagnostic);
+        const auto logEntries = log.Snapshot();
+        bool sawHeartbeat = false;
+        bool sawExecutedInstructions = false;
+        bool sawLiveMainRip = false;
+        bool sawNormalCloseDump = false;
+        for (const auto& entry : logEntries) {
+            if (entry.category == "HLE_TRACE" &&
+                entry.message.find("HLE trace dump (normal close summary)") != std::string::npos) {
+                sawNormalCloseDump = true;
+            }
+            if (entry.category != "HEARTBEAT") continue;
+            sawHeartbeat = true;
+            Require(entry.message.find("instructions=") != std::string::npos,
+                "heartbeat line missing instruction count");
+            Require(entry.message.find("hle_calls=") != std::string::npos,
+                "heartbeat line missing HLE call count");
+            Require(entry.message.find("last_hle=") != std::string::npos,
+                "heartbeat line missing last HLE name");
+            Require(entry.message.find("threads=") != std::string::npos,
+                "heartbeat line missing thread list");
+            const size_t instructionsPos = entry.message.find("instructions=");
+            uint64_t instructions = 0;
+            try {
+                instructions = std::stoull(entry.message.substr(instructionsPos + 13));
+            } catch (...) {
+                instructions = 0;
+            }
+            if (instructions > 0) sawExecutedInstructions = true;
+            const size_t mainPos = entry.message.find("#1 name=main");
+            if (mainPos != std::string::npos &&
+                entry.message.find("state=running", mainPos) != std::string::npos) {
+                const size_t ripPos = entry.message.find("rip=0x", mainPos);
+                if (ripPos != std::string::npos && ripPos + 6 < entry.message.size() &&
+                    entry.message[ripPos + 6] != '0') {
+                    sawLiveMainRip = true;
+                }
+            }
+        }
+        Require(sawHeartbeat, "runtime emitted no HEARTBEAT log line");
+        Require(sawExecutedInstructions, "heartbeat never reported executed instructions");
+        Require(sawLiveMainRip, "heartbeat never reported the main thread running with a live RIP");
+        Require(sawNormalCloseDump, "normal close summary dump was not logged");
+    } catch (...) {
+        std::error_code cleanupError;
+        std::filesystem::remove_all(root, cleanupError);
+        throw;
+    }
+    std::filesystem::remove_all(root, ignored);
+}
 #endif
 
 int main(int argc, char** argv) {
     try {
 #ifdef _WIN32
+        if (argc > 1 && std::string(argv[1]) == "--heartbeat") {
+            TestRuntimeHeartbeat();
+            std::cout << "LayraPS5 runtime heartbeat test passed.\n";
+            return 0;
+        }
         if (argc > 1 && std::string(argv[1]) == "--dlsym") {
             TestRuntimeDlsymByName();
             std::cout << "LayraPS5 runtime dlsym-by-name trampoline test passed.\n";

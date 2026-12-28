@@ -5,6 +5,7 @@
 
 #include <string>
 #include <memory>
+#include <chrono>
 #include <vector>
 #include <atomic>
 #include <unordered_map>
@@ -93,6 +94,8 @@ public:
     void SetRelocationWatch(std::string module, uint64_t offset, uint64_t size);
     /// Bounded post-instruction register trace over an absolute guest range.
     void SetTraceReg(uint64_t start, uint64_t end, uint64_t limit);
+    /// Overrides the 5-second runtime heartbeat interval (tests only).
+    void SetHeartbeatIntervalForTesting(std::chrono::milliseconds interval);
 
     /// Diagnostic seam used by the headless runner. It is process-local and
     /// must be installed before a run. The sink receives bounded lifecycle and
@@ -179,6 +182,7 @@ private:
     uint64_t traceRegStart_ = 0;
     uint64_t traceRegEnd_ = 0;
     uint64_t traceRegLimit_ = 0;
+    std::chrono::milliseconds heartbeatInterval_{5000};
     bool shutdownComplete_ = false;
     /// Set when a guest worker could not stop within the shutdown grace period.
     /// The worker retains the memory object, so the runtime must not clear or
