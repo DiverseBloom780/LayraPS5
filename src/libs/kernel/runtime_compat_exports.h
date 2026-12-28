@@ -4708,7 +4708,7 @@ inline int MapImpl(CpuContext& ctx, uint64_t outPointer, uint64_t length,
     if (!ctx.Memory().InitializeDirectBacking(BackingBytes())) return Fail(ctx, kNoSpace);
     if (!ctx.Memory().MapBackedSourced(selected, length, physical, protection,
             static_cast<uint32_t>(protectionValue), static_cast<uint32_t>(memoryType),
-            source)) return Fail(ctx, kNoSpace);
+            source, true)) return Fail(ctx, kNoSpace);
     {
         std::lock_guard<std::mutex> lock(PoolMutex());
         PoolState().views.push_back({selected, length, physical, memoryType});
@@ -4739,7 +4739,7 @@ inline int Map(CpuContext& ctx) {
         Detail::Read(ctx, outPointer, &requested, sizeof(requested));
     // Named mapping has no type argument; inherit the allocation's type.
     const int result = MapImpl(ctx, outPointer, length, protection, flags,
-        physical, alignment, 0, true, "MapDirect");
+        physical, alignment, 0, true, "sceKernelMapDirectMemory");
     if (Detail::DirectTraceEnabled()) {
         uint64_t selected = 0;
         const bool selectedValid = ctx[CpuRegister::Rax] == 0 && outPointer != 0 &&
@@ -4867,7 +4867,7 @@ inline int MapNamed(CpuContext& ctx) {
     const bool requestedValid = outPointer != 0 &&
         Detail::Read(ctx, outPointer, &requested, sizeof(requested));
     const int result = MapImpl(ctx, outPointer, length, protection, flags,
-        physical, alignment, 0, true, "MapDirect");
+        physical, alignment, 0, true, "sceKernelMapNamedDirectMemory");
     const uint64_t resultRax = ctx[CpuRegister::Rax];
     if (trace) {
         uint64_t selected = 0;
@@ -4913,7 +4913,7 @@ inline int Map2(CpuContext& ctx) {
     // MapDirectMemory2 ABI: Rdx is the pool memory type, Rcx protection,
     // R8 flags, R9 physical offset, and alignment is the seventh stack argument.
     const int result = MapImpl(ctx, outPointer, length, protection, flags, physical,
-        alignment, static_cast<int32_t>(memoryType), false, "MapDirect2");
+        alignment, static_cast<int32_t>(memoryType), false, "sceKernelMapDirectMemory2");
     if (Detail::DirectTraceEnabled()) {
         uint64_t selected = 0;
         const bool selectedValid = ctx[CpuRegister::Rax] == 0 && outPointer != 0 &&
@@ -5315,49 +5315,64 @@ inline int BatchMapCore(CpuContext& ctx, uint32_t flags, const char* apiName) {
         const uint8_t protection = raw[24];
         const uint8_t memoryType = raw[25];
         std::memcpy(&operation, raw + 28, sizeof(operation));
-        if (logEntries) {
-            char line[320]{};
-            std::snprintf(line, sizeof(line),
-                "call=%llu api=%s entries=%d index=%d operation=%d address=0x%llx "
-                "length=0x%llx protection=0x%x type=0x%x offset=0x%llx",
-                static_cast<unsigned long long>(callNumber), apiName, entryCount, index,
-                operation, static_cast<unsigned long long>(start),
-                static_cast<unsigned long long>(length),
-                static_cast<unsigned>(protection), static_cast<unsigned>(memoryType),
-                static_cast<unsigned long long>(offset));
-            LOG_INFO("BATCHMAP", line);
-        }
+        const uint64_t requestedStart = start;
         if (length == 0 || operation < 0 || operation > 4) {
             result = kInvalidArgument;
-            break;
+        } else {
+            switch (operation) {
+                case 0:
+                    result = OperationResult(ctx, MapImpl(ctx, entryAddress, length,
+                        protection, static_cast<uint64_t>(flags), offset, 0,
+                        static_cast<int32_t>(memoryType), memoryType == 0,
+                        std::string(apiName) + " op=0"));
+                    break;
+                case 1:
+                    result = OperationResult(ctx, MunmapImpl(ctx, start, length,
+                        std::string(apiName) + " op=1"));
+                    break;
+                case 2:
+                    result = OperationResult(ctx,
+                        ProtectMappedRange(ctx, start, length, protection, 0, false));
+                    break;
+                case 3:
+                    result = OperationResult(ctx, MapFlexibleMemoryCore(ctx, entryAddress,
+                        length, protection, flags, 0, false, memoryType,
+                        std::string(apiName) + " op=3"));
+                    break;
+                case 4:
+                    result = OperationResult(ctx, ProtectMappedRange(ctx, start, length,
+                        protection, static_cast<int32_t>(memoryType), true));
+                    break;
+                default:
+                    result = kInvalidArgument;
+                    break;
+            }
         }
-        switch (operation) {
-            case 0:
-                result = OperationResult(ctx, MapImpl(ctx, entryAddress, length,
-                    protection, static_cast<uint64_t>(flags), offset, 0,
-                    static_cast<int32_t>(memoryType), memoryType == 0,
-                    std::string(apiName) + " op=0"));
-                break;
-            case 1:
-                result = OperationResult(ctx, MunmapImpl(ctx, start, length,
-                    std::string(apiName) + " op=1"));
-                break;
-            case 2:
-                result = OperationResult(ctx,
-                    ProtectMappedRange(ctx, start, length, protection, 0, false));
-                break;
-            case 3:
-                result = OperationResult(ctx, MapFlexibleMemoryCore(ctx, entryAddress,
-                    length, protection, flags, 0, false, memoryType,
-                    std::string(apiName) + " op=3"));
-                break;
-            case 4:
-                result = OperationResult(ctx, ProtectMappedRange(ctx, start, length,
-                    protection, static_cast<int32_t>(memoryType), true));
-                break;
-            default:
-                result = kInvalidArgument;
-                break;
+        if (logEntries) {
+            // start is in/out. Read it back after the handler so the log shows
+            // whether the address was the fixed requested value, a value
+            // returned by the allocator, or modified in place by the handler.
+            uint64_t returnedStart = requestedStart;
+            uint8_t updated[kEntrySize]{};
+            if (Detail::Read(ctx, entryAddress, updated, sizeof(updated))) {
+                std::memcpy(&returnedStart, updated, sizeof(returnedStart));
+            }
+            char line[420]{};
+            std::snprintf(line, sizeof(line),
+                "call=%llu api=%s entries=%d index=%d operation=%d address=0x%llx "
+                "length=0x%llx protection=0x%x type=0x%x offset=0x%llx flags=0x%llx "
+                "requested=0x%llx returned=0x%llx modified=%d result=0x%llx",
+                static_cast<unsigned long long>(callNumber), apiName, entryCount, index,
+                operation, static_cast<unsigned long long>(requestedStart),
+                static_cast<unsigned long long>(length),
+                static_cast<unsigned>(protection), static_cast<unsigned>(memoryType),
+                static_cast<unsigned long long>(offset),
+                static_cast<unsigned long long>(flags),
+                static_cast<unsigned long long>(requestedStart),
+                static_cast<unsigned long long>(returnedStart),
+                returnedStart != requestedStart ? 1 : 0,
+                static_cast<unsigned long long>(result));
+            LOG_INFO("BATCHMAP", line);
         }
         if (result != 0) break;
         ++processed;

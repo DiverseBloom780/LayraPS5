@@ -3401,7 +3401,13 @@ bool EmitVexAlu(Assembler& a, const DecodedInstruction& ins, std::string& error)
         } else if (ins.vectorDouble) a.vmulpd(v0, v0, v1); else a.vmulps(v0, v0, v1);
         break;
     case GuestOpcode::VectorRcpSqrt:
-        if (!ins.vectorScalar) {
+        if (ins.vectorSqrt) {
+            if (!ins.vectorScalar) {
+                error = "VSQRTSS requires a scalar three-operand VEX encoding";
+                return false;
+            }
+            a.vsqrtss(v0, v0, v1);
+        } else if (!ins.vectorScalar) {
             if (ins.vectorRsqrt) a.vrsqrtps(v0, v0);
             else a.vrcpps(v0, v0);
         } else if (ins.vectorRsqrt) {

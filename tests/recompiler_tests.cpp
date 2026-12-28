@@ -3167,6 +3167,95 @@ void TestAvx() {
     }
 }
 
+void TestVexSqrtss() {
+    if (!HostSupportsAvx()) {
+        std::cout << "SKIP: host CPU does not expose AVX state\n";
+        return;
+    }
+    auto PackFloats = [](float a, float b, float c, float d,
+                         uint64_t& low, uint64_t& high) {
+        float lanes[4] = {a, b, c, d};
+        std::memcpy(&low, lanes, sizeof(low));
+        std::memcpy(&high, lanes + 2, sizeof(high));
+    };
+    auto UnpackFloats = [](uint64_t low, uint64_t high, float (&lanes)[4]) {
+        std::memcpy(lanes, &low, sizeof(low));
+        std::memcpy(lanes + 2, &high, sizeof(high));
+    };
+
+    // Exact Hello Neighbor 2 encoding: c5 f2 51 e9 = vsqrtss xmm5, xmm1, xmm1.
+    {
+        Fixture f;
+        f.WriteCode({0xC5,0xF2,0x51,0xE9,0xC3});
+        InstructionDecoder decoder;
+        DecodedInstruction ins;
+        std::string error;
+        Require(decoder.DecodeOne(*f.memory, kCode, ins, error),
+                "VSQRTSS exact encoding failed to decode: " + error);
+        Require(ins.opcode == GuestOpcode::VectorRcpSqrt && ins.vex &&
+                ins.operandCount == 3 && ins.vectorScalar && ins.vectorSqrt &&
+                !ins.vectorRsqrt,
+                "VSQRTSS exact encoding decoded wrong metadata");
+        // VEX.L=1 is not the implemented VEX.128 scalar form.
+        f.WriteCode({0xC5,0xF6,0x51,0xEA,0xC3});
+        DecodedInstruction invalid;
+        std::string invalidError;
+        Require(!decoder.DecodeOne(*f.memory, kCode, invalid, invalidError),
+                "VEX.L=1 VSQRTSS was accepted instead of rejected");
+    }
+
+    // Register form: sqrt the low lane of source 2, keep lanes 1..3 from
+    // source 1, and clear the destination's upper YMM half.
+    {
+        Fixture f;
+        uint64_t src1Low = 0, src1High = 0, src2Low = 0, src2High = 0;
+        PackFloats(10.0f, 20.0f, 30.0f, 40.0f, src1Low, src1High);
+        PackFloats(9.0f, 1.5f, 2.5f, 3.5f, src2Low, src2High);
+        f.context.SetXmmRegister(1, src1Low, src1High);
+        f.context.SetXmmRegister(2, src2Low, src2High);
+        f.context.SetYmmUpper(5, 0xAAAAAAAAAAAAAAAAULL, 0xBBBBBBBBBBBBBBBBULL);
+        f.WriteCode({0xC5,0xF2,0x51,0xEA,0xC3}); // vsqrtss xmm5, xmm1, xmm2
+        f.Run();
+        uint64_t low = 0, high = 0, upperLow = 0, upperHigh = 0;
+        f.context.GetXmmRegister(5, low, high);
+        f.context.GetYmmUpper(5, upperLow, upperHigh);
+        float lanes[4]{};
+        UnpackFloats(low, high, lanes);
+        Require(std::fabs(lanes[0] - 3.0f) < 1e-6f && lanes[1] == 20.0f &&
+                lanes[2] == 30.0f && lanes[3] == 40.0f,
+                "VSQRTSS did not compute sqrt(src2[0]) and merge src1 lanes");
+        Require(upperLow == 0 && upperHigh == 0,
+                "VSQRTSS did not clear the upper YMM half");
+    }
+
+    // Memory form: the scalar source is read as 32 bits from guest memory.
+    {
+        Fixture f;
+        uint64_t src1Low = 0, src1High = 0, src2Low = 0, src2High = 0;
+        PackFloats(10.0f, 20.0f, 30.0f, 40.0f, src1Low, src1High);
+        PackFloats(16.0f, 99.0f, 98.0f, 97.0f, src2Low, src2High);
+        f.context.SetXmmRegister(1, src1Low, src1High);
+        const uint64_t source = kData + 0x100;
+        Require(f.memory->TryWrite(source, reinterpret_cast<const uint8_t*>(&src2Low), 8) &&
+                f.memory->TryWrite(source + 8, reinterpret_cast<const uint8_t*>(&src2High), 8),
+                "could not write VSQRTSS memory source");
+        f.context.SetReg(CpuRegister::Rax, source);
+        f.context.SetYmmUpper(5, 0xCCCCCCCCCCCCCCCCULL, 0xDDDDDDDDDDDDDDDDULL);
+        f.WriteCode({0xC5,0xF2,0x51,0x28,0xC3}); // vsqrtss xmm5, xmm1, [rax]
+        f.Run();
+        uint64_t low = 0, high = 0, upperLow = 0, upperHigh = 0;
+        f.context.GetXmmRegister(5, low, high);
+        f.context.GetYmmUpper(5, upperLow, upperHigh);
+        float lanes[4]{};
+        UnpackFloats(low, high, lanes);
+        Require(std::fabs(lanes[0] - 4.0f) < 1e-6f && lanes[1] == 20.0f &&
+                lanes[2] == 30.0f && lanes[3] == 40.0f,
+                "VSQRTSS memory form did not compute sqrt and merge src1 lanes");
+        Require(upperLow == 0 && upperHigh == 0,
+                "VSQRTSS memory form did not clear the upper YMM half");
+    }
+}
+
 void TestVexScalarConvert() {
     if (!HostSupportsAvx()) {
         std::cout << "SKIP: host CPU does not expose AVX state\n";
@@ -6511,6 +6600,7 @@ int main(int argc, char** argv) {
         else if (test == "avx2") TestAvx2();
         else if (test == "avx") TestAvx();
         else if (test == "vcvt") TestVexScalarConvert();
+        else if (test == "vsqrtss") TestVexSqrtss();
         else if (test == "threading") TestGuestThreads();
         else if (test == "mutex") TestPthreadMutexObjectModel();
         else if (test == "cond") TestPthreadCondObjectModel();

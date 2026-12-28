@@ -234,6 +234,7 @@ HLE::OrbisGen2Result CpuDispatcher::Dispatch(
 }
 
 uint64_t CpuDispatcher::TryMapProgramExitStubRegion() {
+    if (mappedProgramExitStubBase_ != 0) return mappedProgramExitStubBase_;
     try {
         virtualMemory_->Map(kProgramExitStubBaseAddress, 0x1000, 0, nullptr, 0,
             Loader::ProgramHeaderFlags::Read |
@@ -246,34 +247,40 @@ uint64_t CpuDispatcher::TryMapProgramExitStubRegion() {
         if (!virtualMemory_->TryWrite(kProgramExitStubBaseAddress, code, sizeof(code))) {
             return 0;
         }
-        return kProgramExitStubBaseAddress;
+        mappedProgramExitStubBase_ = kProgramExitStubBaseAddress;
+        return mappedProgramExitStubBase_;
     } catch (...) {
         return 0;
     }
 }
 
 uint64_t CpuDispatcher::TryMapStackRegion() {
+    if (mappedStackBase_ != 0) return mappedStackBase_;
     try {
         virtualMemory_->Map(kStackBaseAddress, kStackSize, 0, nullptr, 0,
             Loader::ProgramHeaderFlags::Read | Loader::ProgramHeaderFlags::Write);
-        return kStackBaseAddress;
+        mappedStackBase_ = kStackBaseAddress;
+        return mappedStackBase_;
     } catch (...) {
         return 0;
     }
 }
 
 uint64_t CpuDispatcher::TryMapTlsRegion() {
+    if (mappedTlsBase_ != 0) return mappedTlsBase_;
     try {
         virtualMemory_->Map(kTlsBaseAddress - kTlsPrefixSize,
             kTlsSize + kTlsPrefixSize, 0, nullptr, 0,
             Loader::ProgramHeaderFlags::Read | Loader::ProgramHeaderFlags::Write);
-        return kTlsBaseAddress;
+        mappedTlsBase_ = kTlsBaseAddress;
+        return mappedTlsBase_;
     } catch (...) {
         return 0;
     }
 }
 
 uint64_t CpuDispatcher::TryMapReturnToHostStubRegion() {
+    if (mappedReturnToHostStubBase_ != 0) return mappedReturnToHostStubBase_;
     try {
         virtualMemory_->Map(kReturnToHostStubBaseAddress, 0x1000, 0, nullptr, 0,
             Loader::ProgramHeaderFlags::Read | Loader::ProgramHeaderFlags::Write | Loader::ProgramHeaderFlags::Execute);
@@ -285,7 +292,8 @@ uint64_t CpuDispatcher::TryMapReturnToHostStubRegion() {
             return 0;
         }
 
-        return kReturnToHostStubBaseAddress;
+        mappedReturnToHostStubBase_ = kReturnToHostStubBaseAddress;
+        return mappedReturnToHostStubBase_;
     } catch (...) {
         return 0;
     }

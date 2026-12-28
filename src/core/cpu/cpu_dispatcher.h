@@ -60,6 +60,12 @@ private:
     std::string lastError_;
     CpuExitReason lastExitReason_ = CpuExitReason::None;
     uint64_t lastGuestRax_ = 0;
+    // Guest stack and exit-stub ranges are mapped once per dispatcher and
+    // reused by every Dispatch call instead of being remapped each time.
+    uint64_t mappedStackBase_ = 0;
+    uint64_t mappedTlsBase_ = 0;
+    uint64_t mappedProgramExitStubBase_ = 0;
+    uint64_t mappedReturnToHostStubBase_ = 0;
     std::shared_ptr<Loader::GuestTlsContext> guestTlsContext_;
 
     HLE::OrbisGen2Result Dispatch(

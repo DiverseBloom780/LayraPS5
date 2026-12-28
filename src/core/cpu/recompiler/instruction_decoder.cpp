@@ -456,6 +456,7 @@ bool MapOpcode(ZydisMnemonic mnemonic, GuestOpcode& opcode, Condition& condition
     case ZYDIS_MNEMONIC_VFMSUB231SS:
     case ZYDIS_MNEMONIC_VFMSUB231SD:
         opcode = GuestOpcode::VectorFma; return true;
+    case ZYDIS_MNEMONIC_VSQRTSS:
     case ZYDIS_MNEMONIC_VRSQRTSS:
     case ZYDIS_MNEMONIC_VRCPSS:
     case ZYDIS_MNEMONIC_VRSQRTPS:
@@ -883,6 +884,10 @@ void ApplyVectorMetadata(ZydisMnemonic mnemonic, DecodedInstruction& decoded) {
     case ZYDIS_MNEMONIC_VUCOMISS:
     case ZYDIS_MNEMONIC_VCOMISS:
     case ZYDIS_MNEMONIC_VRCPSS: decoded.vectorScalar = true; break;
+    case ZYDIS_MNEMONIC_VSQRTSS:
+        decoded.vectorScalar = true;
+        decoded.vectorSqrt = true;
+        break;
     case ZYDIS_MNEMONIC_VRSQRTSS:
         decoded.vectorScalar = true;
         decoded.vectorRsqrt = true;
@@ -1700,6 +1705,12 @@ bool InstructionDecoder::DecodeOne(const Memory::IVirtualMemory& memory, uint64_
         if ((ins.attributes & ZYDIS_ATTRIB_HAS_VEX) != 0 &&
             (ins.raw.vex.L != 0 || ins.operand_count_visible != 3)) {
             error = "VCVTSS2SD/VCVTSD2SS require a VEX.128 encoding with three operands.";
+            return false;
+        }
+    } else if (ins.mnemonic == ZYDIS_MNEMONIC_VSQRTSS) {
+        if ((ins.attributes & ZYDIS_ATTRIB_HAS_VEX) == 0 ||
+            ins.raw.vex.L != 0 || ins.operand_count_visible != 3) {
+            error = "VSQRTSS requires a VEX.128 encoding with three operands.";
             return false;
         }
     }

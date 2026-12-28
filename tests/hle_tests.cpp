@@ -1045,7 +1045,7 @@ void TestInitClusterHandlers() {
     // sceSysmoduleLoadModule: all 26 observed module IDs plus the two earlier
     // baseline IDs succeed, unknown IDs still fail with NOT_FOUND, and known
     // module exports exist as success stubs.
-    for (uint64_t moduleId : {uint64_t{0x06}, uint64_t{0x0b}, uint64_t{0x19}, uint64_t{0x1b},
+    for (uint64_t moduleId : {uint64_t{0x06}, uint64_t{0x07}, uint64_t{0x0b}, uint64_t{0x19}, uint64_t{0x1b},
                               uint64_t{0x83}, uint64_t{0x88}, uint64_t{0x95},
                               uint64_t{0x96}, uint64_t{0x9d}, uint64_t{0xa0},
                               uint64_t{0xa4}, uint64_t{0xa5}, uint64_t{0xa6},
@@ -1068,6 +1068,10 @@ void TestInitClusterHandlers() {
     context.SetReg(HLE::CpuRegister::Rdi, 0x0b);
     Require(invoke("g8cM39EUZ6o") == 0,
         "sceSysmoduleLoadModule rejected libSceNgs2 (0x0b)");
+    // Explicit newly accepted ID 7 (0x07) libSceUlt (WILD HEARTS).
+    context.SetReg(HLE::CpuRegister::Rdi, 0x07);
+    Require(invoke("g8cM39EUZ6o") == 0,
+        "sceSysmoduleLoadModule rejected libSceUlt (0x07)");
     context.SetReg(HLE::CpuRegister::Rdi, 0x1234);
     Require(invoke("g8cM39EUZ6o") == errorValue(notFound),
         "sceSysmoduleLoadModule did not return NOT_FOUND for an unknown module ID");
@@ -4232,6 +4236,72 @@ void TestAllocationLedger() {
     Require(findMessage("source=MapDirect"),
         "ALLOC_UNMAP_PARTIAL did not report the live source call");
 
+    // Adjacent ELF load segments can share one boundary page. That expected
+    // share is tagged separately instead of logging ALLOC_OVERLAP.
+    log.Clear();
+    memory->MapSourced(0x5E000000, 0x8000, 0, nullptr, 0, flags, 0xF2, 0x0C,
+                       "SelfLoader ELF segment");
+    memory->MapSourced(0x5E007000, 0x4000, 0, nullptr, 0, flags, 0xF2, 0x0C,
+                       "SelfLoader ELF segment");
+    Require(!findMessage("ALLOC_OVERLAP"),
+        "ELF segment boundary page share logged ALLOC_OVERLAP");
+    Require(findMessage("ALLOC_SHARE_EXPECTED"),
+        "ELF segment boundary page share was not tagged as expected");
+    Require(memory->UnmapSourced(0x5E000000, 0xB000, "Munmap"),
+        "ELF boundary-share unmap failed");
+    log.Clear();
+    memory->MapSourced(0x5E100000, 0x8000, 0, nullptr, 0, flags, 0xF2, 0x0C,
+                       "SelfLoader ELF segment");
+    memory->MapSourced(0x5E105000, 0x4000, 0, nullptr, 0, flags, 0xF2, 0x0C,
+                       "SelfLoader ELF segment");
+    Require(findMessage("ALLOC_OVERLAP"),
+        "real overlap between ELF segments was hidden as an expected share");
+    Require(memory->UnmapSourced(0x5E100000, 0x9000, "Munmap"),
+        "ELF real-overlap unmap failed");
+
+    // Direct-memory physical alias ledger: mapping the same physical range at
+    // a second live virtual address logs ALLOC_ALIAS with both views.
+    Require(memory->InitializeDirectBacking(0x200000),
+        "direct backing initialization failed");
+    log.Clear();
+    Require(memory->MapBackedSourced(0x5F000000, 0x4000, 0x10000, flags, 0xF2, 0x0C,
+            "sceKernelMapDirectMemory", true), "first direct-backed map failed");
+    Require(!findMessage("ALLOC_ALIAS"), "first direct view logged ALLOC_ALIAS");
+    Require(memory->MapBackedSourced(0x5F010000, 0x4000, 0x10000, flags, 0xF2, 0x0C,
+            "sceKernelBatchMap op=0", true), "second direct-backed alias map failed");
+    bool sawAlias = false;
+    for (const auto& entry : log.Snapshot()) {
+        if (entry.message.find("ALLOC_ALIAS") == std::string::npos) continue;
+        sawAlias = true;
+        Require(entry.message.find(
+                "new=[va=0x5F010000 offset=0x10000 length=0x4000 source=sceKernelBatchMap op=0]") !=
+            std::string::npos, "ALLOC_ALIAS did not report the new view");
+        Require(entry.message.find(
+                "live=[va=0x5F000000 offset=0x10000 length=0x4000 source=sceKernelMapDirectMemory]") !=
+            std::string::npos, "ALLOC_ALIAS did not report the live view");
+        Require(entry.message.find("alias=[offset=0x10000 length=0x4000]") !=
+            std::string::npos, "ALLOC_ALIAS did not report the physical range");
+    }
+    Require(sawAlias, "second live virtual mapping did not log ALLOC_ALIAS");
+    Require(memory->UnmapSourced(0x5F000000, 0x4000, "Munmap") &&
+            memory->UnmapSourced(0x5F010000, 0x4000, "Munmap"),
+        "direct alias unmap failed");
+    log.Clear();
+    Require(memory->MapBackedSourced(0x5F020000, 0x4000, 0x10000, flags, 0xF2, 0x0C,
+            "sceKernelMapNamedDirectMemory", true), "direct remap after unmap failed");
+    Require(!findMessage("ALLOC_ALIAS"), "direct remap after unmap logged ALLOC_ALIAS");
+    Require(memory->UnmapSourced(0x5F020000, 0x4000, "Munmap"),
+        "direct remap unmap failed");
+    log.Clear();
+    Require(memory->MapBacked(0x5F030000, 0x4000, 0x10000, flags) &&
+            memory->MapBacked(0x5F040000, 0x4000, 0x10000, flags),
+        "untracked MapBacked mapping failed");
+    Require(!findMessage("ALLOC_ALIAS"),
+        "untracked MapBacked mapping entered the direct physical alias ledger");
+    Require(memory->UnmapSourced(0x5F030000, 0x4000, "Munmap") &&
+            memory->UnmapSourced(0x5F040000, 0x4000, "Munmap"),
+        "untracked MapBacked unmap failed");
+
     // ResetAllocationLedger clears the live entries and restarts sequences.
     memory->ResetAllocationLedger();
     Require(memory->SnapshotAllocationLedger().empty(),
@@ -4558,6 +4628,9 @@ void TestKernelBatchMap() {
             "BatchMap decode log did not report address and length");
         Require(entry.message.find("protection=0xf2 type=0xc offset=0x0") != std::string::npos,
             "BatchMap decode log did not report protection, type and offset");
+        Require(entry.message.find("flags=0x10 requested=0x1000000000 returned=0x1000000000 modified=0") !=
+            std::string::npos,
+            "BatchMap decode log did not report requested, returned and modified address state");
     }
     Require(sawFirstBatchMapLog, "first BatchMap call did not log decoded entry fields");
     Require(readU64(entries) == directTarget,
@@ -4588,6 +4661,39 @@ void TestKernelBatchMap() {
             queryOffset == static_cast<uint64_t>(physical) && queryProtection == 3 &&
             queryType == 0x0c && (queryState & 0x12) == 0x12,
         "batch map did not publish the expected direct view");
+
+    // Mapping the same physical range at a second fixed virtual address while
+    // the first view is live logs ALLOC_ALIAS with both views and sources.
+    constexpr uint64_t aliasTarget = 0x1000400000ull;
+    writeEntry(aliasTarget, static_cast<uint64_t>(physical), 0x10000, 0xf2, 0x0c, 0);
+    context.SetReg(HLE::CpuRegister::Rdi, entries);
+    context.SetReg(HLE::CpuRegister::Rsi, 1);
+    context.SetReg(HLE::CpuRegister::Rdx, processedSlot);
+    context.SetReg(HLE::CpuRegister::Rcx, 0);
+    Require(invoke("2SKEx6bSq-4") == 0, "alias sceKernelBatchMap direct map failed");
+    Require(readU64(entries) == aliasTarget,
+        "fixed alias batch map changed the requested start address");
+    bool sawBatchMapAlias = false;
+    for (const auto& entry : Layra::Logging::Log::Instance().Snapshot()) {
+        if (entry.message.find("ALLOC_ALIAS") == std::string::npos) continue;
+        if (entry.message.find("new=[va=0x1000400000 offset=0x0 length=0x10000 source=sceKernelBatchMap op=0]") ==
+                std::string::npos) continue;
+        if (entry.message.find("live=[va=0x1000000000 offset=0x0 length=0x10000 source=sceKernelBatchMap op=0]") ==
+                std::string::npos) continue;
+        if (entry.message.find("alias=[offset=0x0 length=0x10000]") == std::string::npos) continue;
+        sawBatchMapAlias = true;
+        break;
+    }
+    Require(sawBatchMapAlias,
+        "BatchMap op 0 alias did not log ALLOC_ALIAS with both live views");
+    writeEntry(aliasTarget, 0, 0x10000, 0, 0, 1);
+    context.SetReg(HLE::CpuRegister::Rdi, entries);
+    context.SetReg(HLE::CpuRegister::Rsi, 1);
+    context.SetReg(HLE::CpuRegister::Rdx, processedSlot);
+    context.SetReg(HLE::CpuRegister::Rcx, 0);
+    Require(invoke("2SKEx6bSq-4") == 0, "alias batch unmap failed");
+    Require(!memory->TryRead(aliasTarget, &readBack, 1),
+        "alias batch unmap left the alias mapping readable");
 
     // Batch unmap operation 1 removes the view.
     writeEntry(directTarget, 0, 0x10000, 0, 0, 1);
@@ -4652,6 +4758,32 @@ void TestKernelBatchMap() {
         "sceKernelBatchMap2 NO_OVERWRITE did not reject a live mapping");
     Require(readI32(processedSlot) == 0,
         "failed sceKernelBatchMap2 entry was counted as processed");
+
+    // A non-fixed BatchMap2 entry asks for address 0 and the handler returns a
+    // freshly allocated address, so the log reports modified=1.
+    writeEntry(0, static_cast<uint64_t>(physical) + 0x10000, 0x10000, 0x33, 0x0c, 0);
+    context.SetReg(HLE::CpuRegister::Rdi, entries);
+    context.SetReg(HLE::CpuRegister::Rsi, 1);
+    context.SetReg(HLE::CpuRegister::Rdx, processedSlot);
+    context.SetReg(HLE::CpuRegister::Rcx, 0);
+    Require(invoke("kBJzF8x4SyE") == 0, "non-fixed sceKernelBatchMap2 map failed");
+    const uint64_t allocatedTarget = readU64(entries);
+    Require(allocatedTarget != 0, "non-fixed BatchMap2 did not return an allocated address");
+    bool sawModifiedBatchLog = false;
+    for (const auto& entry : Layra::Logging::Log::Instance().Snapshot()) {
+        if (entry.category != "BATCHMAP") continue;
+        if (entry.message.find("api=sceKernelBatchMap2 entries=1 index=0 operation=0") ==
+                std::string::npos) continue;
+        if (entry.message.find("requested=0x0 returned=0x") == std::string::npos) continue;
+        if (entry.message.find("modified=1 ") == std::string::npos) continue;
+        sawModifiedBatchLog = true;
+        break;
+    }
+    Require(sawModifiedBatchLog,
+        "BatchMap log did not report the handler-modified address (modified=1)");
+    context.SetReg(HLE::CpuRegister::Rdi, allocatedTarget);
+    context.SetReg(HLE::CpuRegister::Rsi, 0x10000);
+    Require(invoke("cQke9UuBQOk") == 0, "non-fixed BatchMap2 cleanup unmap failed");
 
     // An invalid zero-length entry stops the batch and reports no progress.
     writeEntry(directTarget2, 0, 0, 0x33, 0x0c, 0);

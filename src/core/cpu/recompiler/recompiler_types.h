@@ -328,6 +328,8 @@ struct DecodedInstruction {
     bool fmaNegate = false;
     /// Selects reciprocal-square-root for VectorRcpSqrt (false = reciprocal).
     bool vectorRsqrt = false;
+    /// Selects square-root for VectorRcpSqrt (VSQRTSS).
+    bool vectorSqrt = false;
     bool vectorShiftLeft = false;
     bool vectorShiftArithmetic = false;
     uint8_t vectorElementBits = 32;

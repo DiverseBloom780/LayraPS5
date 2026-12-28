@@ -750,8 +750,9 @@ void SelfLoader::MapLoadSegments(
             header.Flags() == ProgramHeaderFlags::None && header.fileSize != 0
                 ? ProgramHeaderFlags::Read
                 : header.Flags();
-        virtualMemory.Map(virtualAddress, header.memorySize, sourceOffset, fileData,
-                          header.fileSize, protection);
+        virtualMemory.MapSourced(virtualAddress, header.memorySize, sourceOffset, fileData,
+                                 header.fileSize, protection, static_cast<uint32_t>(protection), 0,
+                                 "SelfLoader ELF segment");
     }
 }
 

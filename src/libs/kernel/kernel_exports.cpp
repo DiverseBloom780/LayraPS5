@@ -511,6 +511,7 @@ int InitRwlockStorage(HLE::CpuContext& ctx, uint64_t nameAddress) {
 bool IsKnownSysmoduleId(uint64_t moduleId) {
     switch (moduleId & 0xFFFF) {
     case 0x06:  // libSceFiber
+    case 0x07:  // libSceUlt (WILD HEARTS loads this before 0xb/0x88)
     case 0x0b:  // libSceNgs2 (PPSA07837 imports libSceNgs2 NIDs)
     case 0x19:  // libSceNpUtility
     case 0x1b:  // libSceVoiceQos

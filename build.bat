@@ -16,9 +16,8 @@ if not defined VSDIR (
 call "%VSDIR%\VC\Auxiliary\Build\vcvars64.bat"
 if errorlevel 1 exit /b 1
 
-rem The checked-in build directories are historical; build into a fresh one.
-rem The build tree is always kept inside this project folder.
-set "BUILD_DIR=%~dp0build-current"
+rem All builds use this one build tree inside the project folder.
+set "BUILD_DIR=%~dp0build-cycle12"
 
 cmake -S "%~dp0." -B "%BUILD_DIR%" -G "Visual Studio 18 2026" -A x64
 if errorlevel 1 exit /b 1

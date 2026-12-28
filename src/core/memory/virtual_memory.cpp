@@ -485,14 +485,15 @@ bool NativeVirtualMemory::MapBacked(uint64_t virtualAddress, uint64_t memorySize
                                     uint64_t backingOffset,
                                     Loader::ProgramHeaderFlags protection) {
     return MapBackedSourced(virtualAddress, memorySize, backingOffset, protection,
-                            static_cast<uint32_t>(protection), 0, "MapBacked");
+                            static_cast<uint32_t>(protection), 0, "MapBacked", false);
 }
 
 bool NativeVirtualMemory::MapBackedSourced(uint64_t virtualAddress, uint64_t memorySize,
                                            uint64_t backingOffset,
                                            Loader::ProgramHeaderFlags protection,
                                            uint32_t protectionValue, uint32_t memoryType,
-                                           const std::string& source) {
+                                           const std::string& source,
+                                           bool trackPhysicalAlias) {
     if (memorySize == 0 || memorySize > UINT64_MAX - virtualAddress ||
         backingOffset > UINT64_MAX - memorySize) return false;
     std::lock_guard<std::mutex> lock(mutex_);
@@ -502,6 +503,7 @@ bool NativeVirtualMemory::MapBackedSourced(uint64_t virtualAddress, uint64_t mem
     uint64_t start = requestStart;
     uint64_t end = requestEnd;
     uint64_t regionBacking = backingOffset - (virtualAddress - start);
+    const uint64_t requestPhysical = regionBacking;
     RemoveRangeLocked(start, end);
 
     // Sequential direct mappings are common (the guest maps a 16 KiB tail and
@@ -535,6 +537,14 @@ bool NativeVirtualMemory::MapBackedSourced(uint64_t virtualAddress, uint64_t mem
     regions_.insert_or_assign(start, MappedRegion{region});
     RecordMapLocked(requestStart, requestEnd - requestStart, protectionValue,
                     memoryType, false, source);
+    // A remap at the same virtual address replaces its previous view and is
+    // not an alias. Trim that view first so only other live virtual addresses
+    // can produce ALLOC_ALIAS.
+    TrimPhysicalLedgerLocked(requestStart, requestEnd);
+    if (trackPhysicalAlias) {
+        RecordPhysicalAliasLocked(requestStart, requestEnd - requestStart,
+                                  requestPhysical, source);
+    }
     return true;
 }
 
@@ -581,6 +591,7 @@ bool NativeVirtualMemory::UnmapSourced(uint64_t virtualAddress, uint64_t memoryS
     if (found->reserved || found->directBacked) {
         RemoveRangeLocked(virtualAddress, virtualAddress + memorySize);
         TrimLedgerLocked(virtualAddress, virtualAddress + memorySize);
+        TrimPhysicalLedgerLocked(virtualAddress, virtualAddress + memorySize);
         return true;
     }
 #ifdef _WIN32
@@ -603,6 +614,7 @@ bool NativeVirtualMemory::UnmapSourced(uint64_t virtualAddress, uint64_t memoryS
     if (unmappedEnd == virtualAddress) return false;
     RemoveRangeLocked(virtualAddress, unmappedEnd);
     TrimLedgerLocked(virtualAddress, unmappedEnd);
+    TrimPhysicalLedgerLocked(virtualAddress, unmappedEnd);
     // Release complete reservations that no longer back any region.
     for (auto reservation = fixedGranuleReservations_.begin();
          reservation != fixedGranuleReservations_.end();) {
@@ -972,6 +984,7 @@ std::vector<AllocationLedgerEntry> NativeVirtualMemory::SnapshotAllocationLedger
 
 void NativeVirtualMemory::ResetLedgerLocked() {
     allocationLedger_.clear();
+    physicalLedger_.clear();
     nextLedgerSequence_ = 0;
 }
 
@@ -1002,6 +1015,66 @@ void NativeVirtualMemory::TrimLedgerLocked(uint64_t start, uint64_t end) {
     allocationLedger_.swap(kept);
 }
 
+void NativeVirtualMemory::TrimPhysicalLedgerLocked(uint64_t virtualStart,
+                                                    uint64_t virtualEnd) {
+    if (virtualStart >= virtualEnd) return;
+    std::vector<PhysicalAliasLedgerEntry> kept;
+    kept.reserve(physicalLedger_.size() + 1);
+    for (const auto& entry : physicalLedger_) {
+        const uint64_t entryStart = entry.virtualAddress;
+        const uint64_t entryEnd = entryStart > UINT64_MAX - entry.virtualLength
+            ? UINT64_MAX : entryStart + entry.virtualLength;
+        if (entryEnd <= virtualStart || entryStart >= virtualEnd) {
+            kept.push_back(entry);
+            continue;
+        }
+        if (entryStart < virtualStart) {
+            PhysicalAliasLedgerEntry left = entry;
+            left.virtualLength = virtualStart - entryStart;
+            kept.push_back(std::move(left));
+        }
+        if (entryEnd > virtualEnd) {
+            PhysicalAliasLedgerEntry right = entry;
+            right.virtualAddress = virtualEnd;
+            right.virtualLength = entryEnd - virtualEnd;
+            right.physicalOffset = entry.physicalOffset + (virtualEnd - entryStart);
+            kept.push_back(std::move(right));
+        }
+    }
+    physicalLedger_.swap(kept);
+}
+
+void NativeVirtualMemory::RecordPhysicalAliasLocked(uint64_t virtualAddress,
+                                                     uint64_t virtualLength,
+                                                     uint64_t physicalOffset,
+                                                     const std::string& source) {
+    if (virtualLength == 0 || physicalOffset > UINT64_MAX - virtualLength) return;
+    const uint64_t physicalEnd = physicalOffset + virtualLength;
+    for (const auto& live : physicalLedger_) {
+        if (live.virtualAddress == virtualAddress) continue;
+        const uint64_t liveEnd = live.physicalOffset > UINT64_MAX - live.virtualLength
+            ? UINT64_MAX : live.physicalOffset + live.virtualLength;
+        if (liveEnd <= physicalOffset || live.physicalOffset >= physicalEnd) continue;
+        const uint64_t aliasStart = (std::max)(live.physicalOffset, physicalOffset);
+        const uint64_t aliasEnd = (std::min)(liveEnd, physicalEnd);
+        LOG_WARNING("MEMORY",
+            "ALLOC_ALIAS new=[va=0x" + Hex(virtualAddress) +
+            " offset=0x" + Hex(physicalOffset) +
+            " length=0x" + Hex(virtualLength) +
+            " source=" + source + "] live=[va=0x" + Hex(live.virtualAddress) +
+            " offset=0x" + Hex(live.physicalOffset) +
+            " length=0x" + Hex(live.virtualLength) +
+            " source=" + live.source + "] alias=[offset=0x" + Hex(aliasStart) +
+            " length=0x" + Hex(aliasEnd - aliasStart) + "]");
+    }
+    PhysicalAliasLedgerEntry entry;
+    entry.virtualAddress = virtualAddress;
+    entry.virtualLength = virtualLength;
+    entry.physicalOffset = physicalOffset;
+    entry.source = source;
+    physicalLedger_.push_back(std::move(entry));
+}
+
 void NativeVirtualMemory::RecordMapLocked(uint64_t start, uint64_t length,
                                           uint32_t protection, uint32_t memoryType,
                                           bool reserved, const std::string& source) {
@@ -1014,6 +1087,33 @@ void NativeVirtualMemory::RecordMapLocked(uint64_t start, uint64_t length,
         if (liveEnd <= start || live.start >= end) continue;
         // Committing a reservation consumes it; it is not an overlap.
         if (!reserved && live.reserved) continue;
+        const uint64_t overlapStart = (std::max)(start, live.start);
+        const uint64_t overlapEnd = (std::min)(end, liveEnd);
+        const uint64_t overlapLength = overlapEnd > overlapStart
+            ? overlapEnd - overlapStart : 0;
+        // Adjacent ELF load segments can round into the same boundary page.
+        // Tag that known share separately so real allocator overlaps stand out.
+        const bool elfSegments = source.rfind("SelfLoader ELF segment", 0) == 0 &&
+            live.source.rfind("SelfLoader ELF segment", 0) == 0;
+        const bool expectedBoundaryShare = elfSegments && overlapLength == kPageSize &&
+            ((liveEnd >= kPageSize && start == liveEnd - kPageSize) ||
+             (end >= kPageSize && live.start == end - kPageSize));
+        if (expectedBoundaryShare) {
+            LOG_INFO("MEMORY",
+                "ALLOC_SHARE_EXPECTED new=[start=0x" + Hex(start) +
+                " length=0x" + Hex(length) +
+                " prot=0x" + Hex(protection) +
+                " type=0x" + Hex(memoryType) +
+                " source=" + source +
+                " seq=" + std::to_string(sequence) + " live=[start=0x" +
+                Hex(live.start) + " length=0x" + Hex(live.length) +
+                " prot=0x" + Hex(live.protection) +
+                " type=0x" + Hex(live.memoryType) +
+                " source=" + live.source +
+                " seq=" + std::to_string(live.sequence) +
+                "] overlap=0x" + Hex(overlapLength) + " boundary=page]");
+            continue;
+        }
         LOG_WARNING("MEMORY",
             "ALLOC_OVERLAP new=[start=0x" + Hex(start) +
             " length=0x" + Hex(length) +

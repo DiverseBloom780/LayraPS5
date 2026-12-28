@@ -29,6 +29,16 @@ struct AllocationLedgerEntry {
     bool reserved = false;
 };
 
+/// One live direct-backed virtual view tracked by physical offset. Used to
+/// report ALLOC_ALIAS when the same direct memory range is mapped at a second
+/// virtual address while the first view is still live.
+struct PhysicalAliasLedgerEntry {
+    uint64_t virtualAddress = 0;
+    uint64_t virtualLength = 0;
+    uint64_t physicalOffset = 0;
+    std::string source;
+};
+
 /// Interface for guest virtual memory operations.
 class IVirtualMemory {
 public:
@@ -69,8 +79,10 @@ public:
                                   uint64_t backingOffset,
                                   Loader::ProgramHeaderFlags protection,
                                   uint32_t protectionValue, uint32_t memoryType,
-                                  const std::string& source) {
+                                  const std::string& source,
+                                  bool trackPhysicalAlias = false) {
         (void)protectionValue; (void)memoryType; (void)source;
+        (void)trackPhysicalAlias;
         return MapBacked(virtualAddress, memorySize, backingOffset, protection);
     }
     /// Drop the per-run allocation ledger and restart its sequence numbers.
@@ -154,7 +166,8 @@ public:
                           uint64_t backingOffset,
                           Loader::ProgramHeaderFlags protection,
                           uint32_t protectionValue, uint32_t memoryType,
-                          const std::string& source) override;
+                          const std::string& source,
+                          bool trackPhysicalAlias = false) override;
     void ResetAllocationLedger() override;
     std::vector<AllocationLedgerEntry> SnapshotAllocationLedger() const;
 
@@ -191,9 +204,13 @@ private:
     // Per-call ledger of live guest mappings. It never merges entries, so the
     // source call and sequence number stay attached to each mapped range.
     std::vector<AllocationLedgerEntry> allocationLedger_;
+    std::vector<PhysicalAliasLedgerEntry> physicalLedger_;
     uint64_t nextLedgerSequence_ = 0;
     void ResetLedgerLocked();
     void TrimLedgerLocked(uint64_t start, uint64_t end);
+    void TrimPhysicalLedgerLocked(uint64_t virtualStart, uint64_t virtualEnd);
+    void RecordPhysicalAliasLocked(uint64_t virtualAddress, uint64_t virtualLength,
+                                   uint64_t physicalOffset, const std::string& source);
     void RecordMapLocked(uint64_t start, uint64_t length, uint32_t protection,
                          uint32_t memoryType, bool reserved, const std::string& source);
     void CheckUnmapCoverageLocked(uint64_t start, uint64_t length,
