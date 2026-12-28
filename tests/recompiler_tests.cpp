@@ -4312,6 +4312,288 @@ void TestCvtps2pd() {
     }
 }
 
+void TestVexGaps() {
+    if (!HostSupportsAvx()) {
+        std::cout << "SKIP: host CPU does not expose AVX state\n";
+        return;
+    }
+    auto FloatBits = [](float value) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &value, sizeof(bits));
+        return bits;
+    };
+    auto DoubleBits = [](double value) {
+        uint64_t bits = 0;
+        std::memcpy(&bits, &value, sizeof(bits));
+        return bits;
+    };
+    auto Dwords = [](uint32_t lane0, uint32_t lane1) {
+        return static_cast<uint64_t>(lane0) |
+            (static_cast<uint64_t>(lane1) << 32);
+    };
+    // Decoder metadata for the exact reached encodings.
+    {
+        Fixture f;
+        InstructionDecoder decoder;
+        DecodedInstruction ins;
+        std::string error;
+        f.WriteCode({0xC5,0xF9,0xD7,0xD0, 0xC3}); // vpmovmskb edx,xmm0; ret
+        Require(decoder.DecodeOne(*f.memory, kCode, ins, error),
+                "vpmovmskb decode failed: " + error);
+        Require(ins.opcode == GuestOpcode::VectorMisc && ins.vex &&
+                ins.vectorMisc == VectorMiscOp::Pmovmskb && ins.operandCount == 2 &&
+                ins.operands[0].kind == OperandKind::Register &&
+                ins.operands[0].reg == 2 && ins.operands[0].width == 32 &&
+                ins.operands[1].kind == OperandKind::Xmm && ins.operands[1].reg == 0,
+                "vpmovmskb decoded wrong metadata");
+        f.WriteCode({0xC5,0xF9,0x5A,0xC9, 0xC3}); // vcvtpd2ps xmm1,xmm1; ret
+        Require(decoder.DecodeOne(*f.memory, kCode, ins, error),
+                "vcvtpd2ps decode failed: " + error);
+        Require(ins.opcode == GuestOpcode::Cvtpd2ps && ins.vex && ins.operandCount == 2 &&
+                ins.operands[0].kind == OperandKind::Xmm &&
+                ins.operands[1].kind == OperandKind::Xmm,
+                "vcvtpd2ps decoded wrong metadata");
+        f.WriteCode({0xC4,0xE1,0x7D,0x5A,0xC1, 0xC3}); // vcvtpd2ps xmm0,ymm1; ret
+        Require(decoder.DecodeOne(*f.memory, kCode, ins, error),
+                "vcvtpd2ps VEX.256 decode failed: " + error);
+        Require(ins.opcode == GuestOpcode::Cvtpd2ps && ins.vex && ins.operandCount == 2 &&
+                ins.operands[0].kind == OperandKind::Xmm && ins.operands[0].reg == 0 &&
+                ins.operands[1].kind == OperandKind::Ymm && ins.operands[1].reg == 1,
+                "vcvtpd2ps VEX.256 decoded wrong metadata");
+        f.WriteCode({0xC4,0xE2,0x5D,0x3B,0xF1, 0xC3}); // vpminud ymm6,ymm4,ymm1; ret
+        Require(decoder.DecodeOne(*f.memory, kCode, ins, error),
+                "vpminud decode failed: " + error);
+        Require(ins.opcode == GuestOpcode::VectorMisc && ins.vex &&
+                ins.vectorMisc == VectorMiscOp::PMin && ins.vectorUnsigned &&
+                ins.vectorElementBits == 32 && ins.vectorWidth == 256 &&
+                ins.operandCount == 3 && ins.operands[0].reg == 6 &&
+                ins.operands[1].reg == 4 && ins.operands[2].reg == 1,
+                "vpminud decoded wrong metadata");
+    }
+    // vpmovmskb 128-bit source: sign bits and 32-bit zero-extension.
+    {
+        Fixture f;
+        f.context.SetXmmRegister(0, 0xFE7E81017FFF0080ULL, 0x8000000000808000ULL);
+        f.context.SetReg(CpuRegister::Rdx, 0xFFFFFFFFFFFFFFFFULL);
+        f.WriteCode({0xC5,0xF9,0xD7,0xD0, 0xC3}); // vpmovmskb edx,xmm0; ret
+        f.Run();
+        Require(f.context.GetReg(CpuRegister::Rdx) == 0x86A5ULL,
+                "VPMOVMSKB 128-bit mask or 32-bit zero extension was wrong");
+    }
+    // vpmovmskb 256-bit source.
+    {
+        Fixture f;
+        f.context.SetXmmRegister(1, 0, 0);
+        f.context.SetYmmUpper(1, 0x0000000000000080ULL, 0x8000000000000000ULL);
+        f.context.SetReg(CpuRegister::Rcx, 0xFFFFFFFFFFFFFFFFULL);
+        f.WriteCode({0xC4,0xE1,0x7D,0xD7,0xC9, 0xC3}); // vpmovmskb ecx,ymm1; ret
+        f.Run();
+        Require(f.context.GetReg(CpuRegister::Rcx) == 0x80010000ULL,
+                "VPMOVMSKB 256-bit mask was wrong");
+    }
+    // vcvtpd2ps VEX.128 register form (exact PPSA03390 encoding).
+    {
+        Fixture f;
+        f.context.SetXmmRegister(1, DoubleBits(1.5), DoubleBits(-2.5));
+        f.context.SetYmmUpper(1, 0xAAAAAAAAAAAAAAAAULL, 0xBBBBBBBBBBBBBBBBULL);
+        f.WriteCode({0xC5,0xF9,0x5A,0xC9, 0xC3}); // vcvtpd2ps xmm1,xmm1; ret
+        f.Run();
+        uint64_t low = 0, high = 0, upperLow = 0, upperHigh = 0;
+        f.context.GetXmmRegister(1, low, high);
+        f.context.GetYmmUpper(1, upperLow, upperHigh);
+        const uint64_t expected = static_cast<uint64_t>(FloatBits(1.5f)) |
+            (static_cast<uint64_t>(FloatBits(-2.5f)) << 32);
+        Require(low == expected && high == 0 && upperLow == 0 && upperHigh == 0,
+                "VCVTPD2PS 128-bit register conversion or upper clearing was wrong");
+    }
+    // vcvtpd2ps VEX.128 memory source with negative zero.
+    {
+        Fixture f;
+        const double source[2] = {3.5, -0.0};
+        Require(f.memory->TryWrite(kData, reinterpret_cast<const uint8_t*>(source),
+                    sizeof(source)), "could not write the VCVTPD2PS source");
+        f.context.SetReg(CpuRegister::Rax, kData);
+        f.context.SetXmmRegister(2, 0x1111111111111111ULL, 0x2222222222222222ULL);
+        f.context.SetYmmUpper(2, 0x3333333333333333ULL, 0x4444444444444444ULL);
+        f.WriteCode({0xC5,0xF9,0x5A,0x10, 0xC3}); // vcvtpd2ps xmm2,[rax]; ret
+        f.Run();
+        uint64_t low = 0, high = 0, upperLow = 0, upperHigh = 0;
+        f.context.GetXmmRegister(2, low, high);
+        f.context.GetYmmUpper(2, upperLow, upperHigh);
+        const uint64_t expected = static_cast<uint64_t>(FloatBits(3.5f)) |
+            (static_cast<uint64_t>(FloatBits(-0.0f)) << 32);
+        Require(low == expected && high == 0 && upperLow == 0 && upperHigh == 0,
+                "VCVTPD2PS 128-bit memory conversion or negative-zero sign was wrong");
+    }
+    // vcvtpd2ps VEX.256 register form with 1.0, -0.0 and NaN.
+    {
+        Fixture f;
+        f.context.SetXmmRegister(1, DoubleBits(1.0), DoubleBits(-0.0));
+        f.context.SetYmmUpper(1, 0x7FF8000000000000ULL, DoubleBits(4.0));
+        f.WriteCode({0xC4,0xE1,0x7D,0x5A,0xC1, 0xC3}); // vcvtpd2ps xmm0,ymm1; ret
+        f.Run();
+        uint64_t low = 0, high = 0, upperLow = 0, upperHigh = 0;
+        f.context.GetXmmRegister(0, low, high);
+        f.context.GetYmmUpper(0, upperLow, upperHigh);
+        const uint32_t nanLane = static_cast<uint32_t>(high);
+        Require(low == (static_cast<uint64_t>(FloatBits(1.0f)) |
+                        (static_cast<uint64_t>(FloatBits(-0.0f)) << 32)) &&
+                (nanLane & 0x7F800000u) == 0x7F800000u &&
+                (nanLane & 0x007FFFFFu) != 0 &&
+                static_cast<uint32_t>(high >> 32) == FloatBits(4.0f) &&
+                upperLow == 0 && upperHigh == 0,
+                "VCVTPD2PS 256-bit register conversion, NaN, or upper clearing was wrong");
+    }
+    // vcvtpd2ps VEX.256 memory form.
+    {
+        Fixture f;
+        const double source[4] = {2.0, 0.5, -3.0, -0.0};
+        Require(f.memory->TryWrite(kData, reinterpret_cast<const uint8_t*>(source),
+                    sizeof(source)), "could not write the VCVTPD2PS 256-bit source");
+        f.context.SetReg(CpuRegister::Rax, kData);
+        f.WriteCode({0xC4,0xE1,0x7D,0x5A,0x00, 0xC3}); // vcvtpd2ps xmm0,[rax] (VEX.256); ret
+        f.Run();
+        uint64_t low = 0, high = 0, upperLow = 0, upperHigh = 0;
+        f.context.GetXmmRegister(0, low, high);
+        f.context.GetYmmUpper(0, upperLow, upperHigh);
+        const uint64_t expectedLow = static_cast<uint64_t>(FloatBits(2.0f)) |
+            (static_cast<uint64_t>(FloatBits(0.5f)) << 32);
+        const uint64_t expectedHigh = static_cast<uint64_t>(FloatBits(-3.0f)) |
+            (static_cast<uint64_t>(FloatBits(-0.0f)) << 32);
+        Require(low == expectedLow && high == expectedHigh &&
+                upperLow == 0 && upperHigh == 0,
+                "VCVTPD2PS 256-bit memory conversion was wrong");
+    }
+    // Legacy CVTPD2PS register form: clears the upper XMM half, keeps the YMM
+    // upper half untouched.
+    {
+        Fixture f;
+        f.context.SetXmmRegister(1, DoubleBits(6.0), DoubleBits(-1.25));
+        f.context.SetXmmRegister(0, 0x1111111111111111ULL, 0x2222222222222222ULL);
+        f.context.SetYmmUpper(0, 0xCCCCCCCCCCCCCCCCULL, 0xDDDDDDDDDDDDDDDDULL);
+        f.WriteCode({0x66,0x0F,0x5A,0xC1, 0xC3}); // cvtpd2ps xmm0,xmm1; ret
+        f.Run();
+        uint64_t low = 0, high = 0, upperLow = 0, upperHigh = 0;
+        f.context.GetXmmRegister(0, low, high);
+        f.context.GetYmmUpper(0, upperLow, upperHigh);
+        const uint64_t expected = static_cast<uint64_t>(FloatBits(6.0f)) |
+            (static_cast<uint64_t>(FloatBits(-1.25f)) << 32);
+        Require(low == expected && high == 0 &&
+                upperLow == 0xCCCCCCCCCCCCCCCCULL && upperHigh == 0xDDDDDDDDDDDDDDDDULL,
+                "legacy CVTPD2PS result or upper YMM preservation was wrong");
+    }
+    // Legacy CVTPD2PS memory form.
+    {
+        Fixture f;
+        const double source[2] = {-7.5, 0.25};
+        Require(f.memory->TryWrite(kData, reinterpret_cast<const uint8_t*>(source),
+                    sizeof(source)), "could not write the legacy CVTPD2PS source");
+        f.context.SetReg(CpuRegister::Rcx, kData);
+        f.WriteCode({0x66,0x0F,0x5A,0x01, 0xC3}); // cvtpd2ps xmm0,[rcx]; ret
+        f.Run();
+        uint64_t low = 0, high = 0;
+        f.context.GetXmmRegister(0, low, high);
+        const uint64_t expected = static_cast<uint64_t>(FloatBits(-7.5f)) |
+            (static_cast<uint64_t>(FloatBits(0.25f)) << 32);
+        Require(low == expected && high == 0, "legacy CVTPD2PS memory conversion was wrong");
+    }
+    // vpminud VEX.128 register form with 0xFFFFFFFF versus 0.
+    {
+        Fixture f;
+        f.context.SetXmmRegister(4, Dwords(0xFFFFFFFFu, 0u), Dwords(1u, 0x80000000u));
+        f.context.SetXmmRegister(2, Dwords(0u, 0xFFFFFFFFu),
+            Dwords(0xFFFFFFFFu, 0x7FFFFFFFu));
+        f.context.SetXmmRegister(0, 0x1111111111111111ULL, 0x2222222222222222ULL);
+        f.context.SetYmmUpper(0, 0xAAAAAAAAAAAAAAAAULL, 0xBBBBBBBBBBBBBBBBULL);
+        f.WriteCode({0xC4,0xE2,0x59,0x3B,0xC2, 0xC3}); // vpminud xmm0,xmm4,xmm2; ret
+        f.Run();
+        uint64_t low = 0, high = 0, upperLow = 0, upperHigh = 0;
+        f.context.GetXmmRegister(0, low, high);
+        f.context.GetYmmUpper(0, upperLow, upperHigh);
+        Require(low == 0 && high == Dwords(1u, 0x7FFFFFFFu) &&
+                upperLow == 0 && upperHigh == 0,
+                "VPMINUD 128-bit register unsigned minimum or upper clearing was wrong");
+    }
+    // vpminud VEX.256 register form (exact PPSA07426 encoding).
+    {
+        Fixture f;
+        f.context.SetXmmRegister(4, Dwords(0xFFFFFFFFu, 0u), Dwords(0x80000000u, 5u));
+        f.context.SetYmmUpper(4, Dwords(0x7FFFFFFFu, 0xFFFFFFFFu),
+            Dwords(1u, 0xFFFFFFFEu));
+        f.context.SetXmmRegister(1, Dwords(0u, 0xFFFFFFFFu), Dwords(0x7FFFFFFFu, 5u));
+        f.context.SetYmmUpper(1, Dwords(0x80000000u, 10u), Dwords(0xFFFFFFFEu, 1u));
+        f.context.SetXmmRegister(6, 0xDEADBEEFDEADBEEFULL, 0xDEADBEEFDEADBEEFULL);
+        f.context.SetYmmUpper(6, 0xDEADBEEFDEADBEEFULL, 0xDEADBEEFDEADBEEFULL);
+        f.WriteCode({0xC4,0xE2,0x5D,0x3B,0xF1, 0xC3}); // vpminud ymm6,ymm4,ymm1; ret
+        f.Run();
+        uint64_t low = 0, high = 0, upperLow = 0, upperHigh = 0;
+        f.context.GetXmmRegister(6, low, high);
+        f.context.GetYmmUpper(6, upperLow, upperHigh);
+        Require(low == 0 && high == Dwords(0x7FFFFFFFu, 5u) &&
+                upperLow == Dwords(0x7FFFFFFFu, 10u) &&
+                upperHigh == Dwords(1u, 1u),
+                "VPMINUD 256-bit register unsigned minimum was wrong");
+    }
+    // vpminud VEX.128 memory source.
+    {
+        Fixture f;
+        const uint32_t source[4] = {0xFFFFFFFFu, 0u, 0x7FFFFFFFu, 0x80000000u};
+        Require(f.memory->TryWrite(kData, reinterpret_cast<const uint8_t*>(source),
+                    sizeof(source)), "could not write the VPMINUD memory source");
+        f.context.SetReg(CpuRegister::Rax, kData);
+        f.context.SetXmmRegister(4, Dwords(0u, 0xFFFFFFFFu),
+            Dwords(0x80000000u, 0x7FFFFFFFu));
+        f.context.SetXmmRegister(0, 0x1111111111111111ULL, 0x2222222222222222ULL);
+        f.context.SetYmmUpper(0, 0xAAAAAAAAAAAAAAAAULL, 0xBBBBBBBBBBBBBBBBULL);
+        f.WriteCode({0xC4,0xE2,0x59,0x3B,0x00, 0xC3}); // vpminud xmm0,xmm4,[rax]; ret
+        f.Run();
+        uint64_t low = 0, high = 0, upperLow = 0, upperHigh = 0;
+        f.context.GetXmmRegister(0, low, high);
+        f.context.GetYmmUpper(0, upperLow, upperHigh);
+        Require(low == 0 && high == Dwords(0x7FFFFFFFu, 0x7FFFFFFFu) &&
+                upperLow == 0 && upperHigh == 0,
+                "VPMINUD 128-bit memory unsigned minimum was wrong");
+    }
+    // vpminud VEX.256 memory source.
+    {
+        Fixture f;
+        const uint32_t source[8] = {0u, 0xFFFFFFFFu, 0x80000000u, 0x7FFFFFFFu,
+            3u, 2u, 5u, 4u};
+        Require(f.memory->TryWrite(kData, reinterpret_cast<const uint8_t*>(source),
+                    sizeof(source)), "could not write the VPMINUD 256-bit source");
+        f.context.SetReg(CpuRegister::Rax, kData);
+        f.context.SetXmmRegister(4, Dwords(0xFFFFFFFFu, 0u),
+            Dwords(0x7FFFFFFFu, 0x80000000u));
+        f.context.SetYmmUpper(4, Dwords(2u, 3u), Dwords(4u, 5u));
+        f.WriteCode({0xC4,0xE2,0x5D,0x3B,0x00, 0xC3}); // vpminud ymm0,ymm4,[rax]; ret
+        f.Run();
+        uint64_t low = 0, high = 0, upperLow = 0, upperHigh = 0;
+        f.context.GetXmmRegister(0, low, high);
+        f.context.GetYmmUpper(0, upperLow, upperHigh);
+        Require(low == 0 && high == Dwords(0x7FFFFFFFu, 0x7FFFFFFFu) &&
+                upperLow == Dwords(2u, 2u) && upperHigh == Dwords(4u, 4u),
+                "VPMINUD 256-bit memory unsigned minimum was wrong");
+    }
+    // Legacy PMINUD memory form; the upper YMM half stays untouched.
+    {
+        Fixture f;
+        const uint32_t source[4] = {0u, 0xFFFFFFFFu, 0x80000000u, 0x7FFFFFFFu};
+        Require(f.memory->TryWrite(kData, reinterpret_cast<const uint8_t*>(source),
+                    sizeof(source)), "could not write the legacy PMINUD source");
+        f.context.SetReg(CpuRegister::Rcx, kData);
+        f.context.SetXmmRegister(0, Dwords(0xFFFFFFFFu, 0u), Dwords(5u, 6u));
+        f.context.SetYmmUpper(0, 0xCCCCCCCCCCCCCCCCULL, 0xDDDDDDDDDDDDDDDDULL);
+        f.WriteCode({0x66,0x0F,0x38,0x3B,0x01, 0xC3}); // pminud xmm0,[rcx]; ret
+        f.Run();
+        uint64_t low = 0, high = 0, upperLow = 0, upperHigh = 0;
+        f.context.GetXmmRegister(0, low, high);
+        f.context.GetYmmUpper(0, upperLow, upperHigh);
+        Require(low == 0 && high == Dwords(5u, 6u) &&
+                upperLow == 0xCCCCCCCCCCCCCCCCULL && upperHigh == 0xDDDDDDDDDDDDDDDDULL,
+                "legacy PMINUD memory unsigned minimum was wrong");
+    }
+}
+
 void TestBls() {
     {
         Fixture f;
@@ -5883,6 +6165,7 @@ int main(int argc, char** argv) {
         else if (test == "bzhi") TestBzhi();
         else if (test == "rorx") TestRorx();
         else if (test == "cvtps2pd") TestCvtps2pd();
+        else if (test == "vex_gaps") TestVexGaps();
         else if (test == "high_byte") TestHighByteRegisters();
         else if (test == "muldiv") TestMulDiv();
         else if (test == "cpuid") TestCpuid();

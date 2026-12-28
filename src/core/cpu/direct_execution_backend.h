@@ -50,6 +50,7 @@ private:
 
     // Per-execution state
     std::unordered_map<uint64_t, HLE::ExportedFunction> importStubMap_;
+    HLE::Generation currentGeneration_ = HLE::Generation::None;
     HLE::CpuContext* currentContext_ = nullptr;
     HLE::OrbisGen2Result executionResult_;
     bool isExecuting_ = false;

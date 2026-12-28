@@ -37,6 +37,7 @@
 #include "../../hle/orbis_result.h"
 #include "../../hle/generation.h"
 #include "../../core/loader/module_registry.h"
+#include "../../logging/log.h"
 #ifndef _WIN32
 #include <sys/time.h>
 extern "C" long timezone;
@@ -5336,6 +5337,137 @@ inline int ConfiguredFlexible(CpuContext& ctx) {
 
 } // namespace DirectV2
 
+/// sceKernelGetModuleInfo(handle, info). Fills the 0x160-byte by-handle module
+/// info: st_size u64@0, name[256]@0x08, one {base u64, size u32, protection
+/// i32} segment@0x108, and segmentCount u32@0x148. A caller that pre-fills
+/// st_size must pass 0x160; zero is accepted and overwritten.
+inline int GetModuleInfo(CpuContext& ctx) {
+    constexpr size_t kModuleInfoSize = 0x160;
+    constexpr size_t kNameOffset = 0x08;
+    constexpr size_t kNameMaxBytes = 256;
+    constexpr size_t kSegmentOffset = 0x108;
+    constexpr size_t kSegmentCountOffset = 0x148;
+    const int32_t handle = static_cast<int32_t>(ctx[CpuRegister::Rdi]);
+    const uint64_t infoAddress = ctx[CpuRegister::Rsi];
+    if (infoAddress == 0) {
+        return Detail::KernelError(ctx, Detail::kErrorEinval);
+    }
+    Layra::Core::Loader::LoadedModule module;
+    if (!Layra::Core::Loader::ModuleRegistry::Instance().TryGetModule(handle, module)) {
+        return Detail::KernelError(ctx, Detail::kErrorEsrch);
+    }
+    if (!Detail::RangeWritable(ctx, infoAddress, kModuleInfoSize)) {
+        return Detail::KernelError(ctx, Detail::kErrorEfault);
+    }
+    uint64_t callerSize = 0;
+    if (!Detail::Read(ctx, infoAddress, &callerSize, sizeof(callerSize))) {
+        return Detail::KernelError(ctx, Detail::kErrorEfault);
+    }
+    if (callerSize != 0 && callerSize != kModuleInfoSize) {
+        return Detail::KernelError(ctx, Detail::kErrorEinval);
+    }
+    uint8_t payload[kModuleInfoSize]{};
+    const uint64_t structSize = kModuleInfoSize;
+    std::memcpy(payload + 0, &structSize, sizeof(structSize));
+    const size_t nameLength = (std::min)(module.name.size(), kNameMaxBytes - 1);
+    if (nameLength != 0) {
+        std::memcpy(payload + kNameOffset, module.name.data(), nameLength);
+    }
+    uint64_t base = 0, size = 0;
+    (void)Detail::ModuleExtent(module, base, size);
+    const uint32_t segmentSize = static_cast<uint32_t>((std::min)(
+        size, static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())));
+    std::memcpy(payload + kSegmentOffset, &base, sizeof(base));
+    std::memcpy(payload + kSegmentOffset + 8, &segmentSize, sizeof(segmentSize));
+    // Loaded images are exposed as one aggregate readable+executable range,
+    // matching sceKernelGetModuleInfoFromAddr and the SharpEmu reference.
+    const int32_t segmentProtection = 5;
+    std::memcpy(payload + kSegmentOffset + 12, &segmentProtection,
+        sizeof(segmentProtection));
+    const uint32_t segmentCount = 1;
+    std::memcpy(payload + kSegmentCountOffset, &segmentCount, sizeof(segmentCount));
+    if (!ctx.Memory().TryWrite(infoAddress, payload, sizeof(payload))) {
+        return Detail::KernelError(ctx, Detail::kErrorEfault);
+    }
+    ctx.SetReg(CpuRegister::Rax, 0);
+    return 0;
+}
+
+/// sceKernelGetModuleList(handles, capacity, outCount) writes the loaded module
+/// count as a 64-bit value and up to capacity int32 handles in ascending order.
+/// When more handles exist than capacity, the count and capacity entries are
+/// written first and the call returns INVALID_ARGUMENT.
+inline int GetModuleList(CpuContext& ctx) {
+    const uint64_t handlesAddress = ctx[CpuRegister::Rdi];
+    const uint64_t capacity = ctx[CpuRegister::Rsi];
+    const uint64_t countAddress = ctx[CpuRegister::Rdx];
+    if (countAddress == 0) {
+        return Detail::KernelError(ctx, Detail::kErrorEinval);
+    }
+    const auto modules = Layra::Core::Loader::ModuleRegistry::Instance().GetAllModules();
+    std::vector<int32_t> handles;
+    handles.reserve(modules.size());
+    for (const auto& module : modules) handles.push_back(module.handle);
+    std::sort(handles.begin(), handles.end());
+    const uint64_t total = static_cast<uint64_t>(handles.size());
+    if (!Detail::Write(ctx, countAddress, &total, sizeof(total))) {
+        return Detail::KernelError(ctx, Detail::kErrorEfault);
+    }
+    if (handlesAddress == 0 || capacity == 0 || handles.empty()) {
+        ctx.SetReg(CpuRegister::Rax, 0);
+        return 0;
+    }
+    const size_t writable = static_cast<size_t>((std::min)(capacity,
+        static_cast<uint64_t>(handles.size())));
+    for (size_t i = 0; i < writable; ++i) {
+        if (!Detail::Write(ctx, handlesAddress + i * sizeof(int32_t),
+                &handles[i], sizeof(int32_t))) {
+            return Detail::KernelError(ctx, Detail::kErrorEfault);
+        }
+    }
+    if (handles.size() > capacity) {
+        return Detail::KernelError(ctx, Detail::kErrorEinval);
+    }
+    ctx.SetReg(CpuRegister::Rax, 0);
+    return 0;
+}
+
+/// sceKernelMprotect(address, length, protection) updates both the tracked
+/// guest-region protection and the host page protection through the shared
+/// DirectV2 protect path. The first call logs its decoded arguments once.
+inline int Mprotect(CpuContext& ctx) {
+    const uint64_t address = ctx[CpuRegister::Rdi];
+    const uint64_t length = ctx[CpuRegister::Rsi];
+    const uint64_t protection = static_cast<uint32_t>(ctx[CpuRegister::Rdx]);
+    static std::once_flag firstCall;
+    std::call_once(firstCall, [address, length, protection]() {
+        LOG_INFO("KERNEL", "sceKernelMprotect first call: address=" +
+            HexText(address) + " length=" + HexText(length) +
+            " prot=" + HexText(protection));
+    });
+    return DirectV2::ProtectMappedRange(ctx, address, length, protection, 0, false);
+}
+
+/// sceKernelDebugOutText(channel, text) logs the guest's null-terminated debug
+/// string and returns success. A null or unreadable string returns
+/// INVALID_ARGUMENT without writing an entry.
+inline int DebugOutText(CpuContext& ctx) {
+    const int32_t channel = static_cast<int32_t>(ctx[CpuRegister::Rdi]);
+    const uint64_t textAddress = ctx[CpuRegister::Rsi];
+    std::string text;
+    if (textAddress == 0 ||
+        !ctx.TryReadNullTerminatedUtf8(textAddress, 4096, text)) {
+        return Detail::KernelError(ctx, Detail::kErrorEinval);
+    }
+    while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) {
+        text.pop_back();
+    }
+    LOG_INFO("KERNEL", "sceKernelDebugOutText: channel=" + std::to_string(channel) +
+        " text=" + text);
+    ctx.SetReg(CpuRegister::Rax, 0);
+    return 0;
+}
+
 /// sceKernelError converts a POSIX errno into the SCE_KERNEL_ERROR_* value:
 /// zero stays zero and every other value adds 0x80020000 as a 32-bit wrap.
 /// AnyPS5 libkernel System/src/Error.cpp and core/libs/tests/KernelError.cpp
@@ -5476,6 +5608,14 @@ inline void Register(ModuleManager& manager) {
         ConvertLocaltimeToUtc});
     manager.RegisterExport({"f7KBOafysXo", "sceKernelGetModuleInfoFromAddr", "libKernel", gen,
         GetModuleInfoFromAddr});
+    manager.RegisterExport({"kUpgrXIrz7Q", "sceKernelGetModuleInfo", "libKernel", gen,
+        GetModuleInfo});
+    manager.RegisterExport({"IuxnUuXk6Bg", "sceKernelGetModuleList", "libKernel", gen,
+        GetModuleList});
+    manager.RegisterExport({"vSMAm3cxYTY", "sceKernelMprotect", "libKernel", gen,
+        Mprotect});
+    manager.RegisterExport({"9JYNqN6jAKI", "sceKernelDebugOutText", "libKernel", gen,
+        DebugOutText});
     manager.RegisterExport({"WkkeywLJcgU", "wcslen", "libc", gen, Wcslen});
     manager.RegisterExport({"0nV21JjYCH8", "wcsncpy", "libc", gen, Wcsncpy});
     manager.RegisterExport({"CyXs2l-1kNA", "_Iswctype", "libc", gen, Iswctype});

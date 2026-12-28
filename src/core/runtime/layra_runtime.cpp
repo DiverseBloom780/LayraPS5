@@ -23,6 +23,8 @@
 #include "../gpu/gpu_service.h"
 #include "../../hle/hle_diagnostics.h"
 #include "../../hle/generic_tls_resolver.h"
+#include "../../hle/ps_nid.h"
+#include "../../hle/dynamic_hle_stubs.h"
 #include <filesystem>
 #include <chrono>
 #include <optional>
@@ -258,6 +260,10 @@ bool LayraRuntime::Shutdown() {
     }
     hleDataSymbols_.Shutdown();
     Libs::Kernel::KernelExports::ResetProcessState();
+    dynamicHleStubByNid_.clear();
+    dynamicHleStubPages_.clear();
+    nextDynamicHleSlot_ = 0;
+    HLE::DynamicHleStubs::Instance().Reset();
     if (graphicsService_) graphicsService_->Shutdown();
     if (audioOutService_) audioOutService_->Reset();
     if (padService_) padService_->Reset();
@@ -854,6 +860,10 @@ std::shared_ptr<std::atomic_bool> LayraRuntime::BeginRun() {
     // run still preserves the frame that this run published.
     Libs::VideoOut::VideoOutService::Instance().Reset();
     Libs::Kernel::KernelExports::ResetProcessState();
+    dynamicHleStubByNid_.clear();
+    dynamicHleStubPages_.clear();
+    nextDynamicHleSlot_ = 0;
+    HLE::DynamicHleStubs::Instance().Reset();
     if (graphicsService_) graphicsService_->OnRunStart();
     return token;
 }
@@ -896,24 +906,84 @@ void LayraRuntime::Complete(const RuntimeExecutionResult& result) {
     });
 }
 
-bool LayraRuntime::ResolveDynamicSymbol(const std::string& nid, uint64_t& address) const {
-    if (nid.empty()) return false;
-    // Guest exports are indexed by NID string in the module registry.
-    if (guestModules_.TryResolve(nid, address) && address != 0) return true;
-    // HLE data objects expose real guest addresses.
-    if (hleDataSymbols_.TryGetAddress(nid, address)) return true;
-    // A code export that the image already imports has a callable guest stub.
-    // Reuse it instead of fabricating a new executable address.
-    for (const auto& module : guestModules_.Modules()) {
-        if (!module.image) continue;
-        for (const auto& entry : module.image->ImportStubs()) {
-            if (entry.first != 0 && entry.second == nid) {
-                address = entry.first;
+bool LayraRuntime::ResolveDynamicSymbol(uint64_t moduleHandle, const std::string& symbol, uint64_t& address) {
+    if (symbol.empty()) return false;
+    const auto tryExisting = [&](const std::string& key) {
+        if (key.empty()) return false;
+        // Guest exports are indexed by NID string in the module registry.
+        if (guestModules_.TryResolve(key, address) && address != 0) return true;
+        // HLE data objects expose real guest addresses.
+        if (hleDataSymbols_.TryGetAddress(key, address)) return true;
+        // A code export that the image already imports has a callable guest
+        // stub. Reuse it instead of fabricating a new executable address.
+        for (const auto& module : guestModules_.Modules()) {
+            if (!module.image) continue;
+            for (const auto& entry : module.image->ImportStubs()) {
+                if (entry.first != 0 && entry.second == key) {
+                    address = entry.first;
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+    // 0x2001 is the PS5SDK libkernel pseudo-handle and 0x1 the libkernel_sys
+    // handle used by payload code. Both resolve names to libkernel exports.
+    constexpr uint64_t kLibkernelHandles[] = { 0x2001, 0x1 };
+    const bool libkernelHandle = std::find(std::begin(kLibkernelHandles),
+        std::end(kLibkernelHandles), moduleHandle) != std::end(kLibkernelHandles);
+    if (libkernelHandle) {
+        const std::string nid = HLE::ComputePsNid(symbol);
+        HLE::ExportedFunction exportFunction;
+        const bool registered = moduleManager_ &&
+            (moduleManager_->TryGetExport(nid, exportFunction) ||
+             moduleManager_->TryGetExportByName(symbol, exportFunction));
+        if (registered) {
+            if (tryExisting(exportFunction.nid)) return true;
+            const uint64_t stub = AllocateDynamicHleStub(exportFunction.nid);
+            if (stub != 0) {
+                address = stub;
+                LOG_INFO("RUNTIME", "sceKernelDlsym resolved libkernel symbol '" + symbol +
+                    "' NID " + exportFunction.nid + " to dynamic HLE stub " + Hex(stub));
                 return true;
             }
         }
+        if (tryExisting(nid)) return true;
     }
-    return false;
+    return tryExisting(symbol);
+}
+
+uint64_t LayraRuntime::AllocateDynamicHleStub(const std::string& nid) {
+    if (nid.empty() || !virtualMemory_) return 0;
+    const auto existing = dynamicHleStubByNid_.find(nid);
+    if (existing != dynamicHleStubByNid_.end()) return existing->second;
+    while (nextDynamicHleSlot_ < HLE::DynamicHleStubs::kMaxSlots) {
+        const uint64_t slot = nextDynamicHleSlot_++;
+        const uint64_t stubAddress = HLE::DynamicHleStubs::kBaseAddress +
+            slot * HLE::DynamicHleStubs::kSlotStride;
+        const uint64_t page = stubAddress & ~uint64_t{0xFFF};
+        if (dynamicHleStubPages_.insert(page).second) {
+            try {
+                virtualMemory_->Map(page, 0x1000, 0, nullptr, 0,
+                    Loader::ProgramHeaderFlags::Read |
+                    Loader::ProgramHeaderFlags::Write |
+                    Loader::ProgramHeaderFlags::Execute);
+            } catch (const std::exception& error) {
+                LOG_ERROR("RUNTIME", "Could not map dynamic HLE stub page at " + Hex(page) +
+                    ": " + error.what());
+                return 0;
+            }
+        }
+        const uint8_t trap[] = { 0x0F, 0x0B, 0xC3 }; // UD2; RET
+        if (!virtualMemory_->TryWrite(stubAddress, trap, sizeof(trap))) {
+            LOG_ERROR("RUNTIME", "Could not write dynamic HLE stub at " + Hex(stubAddress));
+            return 0;
+        }
+        if (!HLE::DynamicHleStubs::Instance().Register(stubAddress, nid)) return 0;
+        dynamicHleStubByNid_.emplace(nid, stubAddress);
+        return stubAddress;
+    }
+    return 0;
 }
 
 RuntimeExecutionResult LayraRuntime::ExecuteReserved(
@@ -978,8 +1048,8 @@ RuntimeExecutionResult LayraRuntime::ExecuteReserved(
         struct DynamicSymbolGuard {
             explicit DynamicSymbolGuard(LayraRuntime& runtime) {
                 Libs::Kernel::KernelExports::SetDynamicSymbolResolver(
-                    [&runtime](uint64_t, const std::string& nid, uint64_t& address) {
-                        return runtime.ResolveDynamicSymbol(nid, address);
+                    [&runtime](uint64_t handle, const std::string& symbol, uint64_t& address) {
+                        return runtime.ResolveDynamicSymbol(handle, symbol, address);
                     });
             }
             ~DynamicSymbolGuard() {

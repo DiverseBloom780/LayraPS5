@@ -3779,6 +3779,24 @@ bool EmitVectorConvert(Assembler& a, const DecodedInstruction& ins, std::string&
         a.cvtps2pd(xmm0, xmm1);
         a.movups(ptr(r12, XmmOffset(dst.reg)), xmm0);
         return true;
+    case GuestOpcode::Cvtpd2ps:
+        if (ins.vex) {
+            // VCVTPD2PS xmm1, xmm2/m128 converts two doubles into the low 64
+            // bits and clears the rest of XMM1. VEX.256.66.0F 5A keeps an XMM
+            // destination: ymm2/m256 supplies four doubles and the four floats
+            // land in the low 128 bits, with bits 128..255 of YMM1 cleared.
+            const bool source256 = src.kind == OperandKind::Ymm ||
+                (src.kind == OperandKind::Memory && src.width == 256);
+            EmitVexLoadTo(a, ins, src, source256 ? 256u : 128u, xmm1, ymm1);
+            if (source256) a.vcvtpd2ps(xmm0, ymm1);
+            else a.vcvtpd2ps(xmm0, xmm1);
+            EmitVexStoreVector(a, dst.reg, 128);
+            return true;
+        }
+        EmitLoadVectorSource(a, ins, src, 128);
+        a.cvtpd2ps(xmm0, xmm1);
+        a.movups(ptr(r12, XmmOffset(dst.reg)), xmm0);
+        return true;
     default:
         return false;
     }
@@ -4119,6 +4137,7 @@ bool EmitOne(Assembler& a, const DecodedInstruction& ins, std::string& error) {
     case GuestOpcode::Cvtdq2ps:
     case GuestOpcode::Cvttps2dq:
     case GuestOpcode::Cvtps2pd:
+    case GuestOpcode::Cvtpd2ps:
         return EmitVectorConvert(a, ins, error);
     case GuestOpcode::Ldmxcsr:
     case GuestOpcode::Stmxcsr:

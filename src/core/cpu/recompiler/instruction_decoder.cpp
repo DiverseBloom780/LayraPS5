@@ -542,6 +542,8 @@ bool MapOpcode(ZydisMnemonic mnemonic, GuestOpcode& opcode, Condition& condition
     case ZYDIS_MNEMONIC_VCVTPS2DQ: opcode = GuestOpcode::Cvtps2dq; return true;
     case ZYDIS_MNEMONIC_CVTPS2PD:
     case ZYDIS_MNEMONIC_VCVTPS2PD: opcode = GuestOpcode::Cvtps2pd; return true;
+    case ZYDIS_MNEMONIC_CVTPD2PS:
+    case ZYDIS_MNEMONIC_VCVTPD2PS: opcode = GuestOpcode::Cvtpd2ps; return true;
     case ZYDIS_MNEMONIC_LDMXCSR: opcode = GuestOpcode::Ldmxcsr; return true;
     case ZYDIS_MNEMONIC_STMXCSR: opcode = GuestOpcode::Stmxcsr; return true;
     case ZYDIS_MNEMONIC_MUL: opcode = GuestOpcode::Mul; return true;
@@ -695,6 +697,7 @@ bool MapOpcode(ZydisMnemonic mnemonic, GuestOpcode& opcode, Condition& condition
     case ZYDIS_MNEMONIC_PMINUB:
     case ZYDIS_MNEMONIC_PMINUW:
     case ZYDIS_MNEMONIC_PMINUD:
+    case ZYDIS_MNEMONIC_VPMINUD:
     case ZYDIS_MNEMONIC_PMAXSB:
     case ZYDIS_MNEMONIC_PMAXSW:
     case ZYDIS_MNEMONIC_PMAXUB:
@@ -771,6 +774,8 @@ bool MapOpcode(ZydisMnemonic mnemonic, GuestOpcode& opcode, Condition& condition
         opcode = GuestOpcode::PackedCompare; return true;
     case ZYDIS_MNEMONIC_PCMPEQQ:
     case ZYDIS_MNEMONIC_PCMPGTQ:
+    case ZYDIS_MNEMONIC_PMOVMSKB:
+    case ZYDIS_MNEMONIC_VPMOVMSKB:
     case ZYDIS_MNEMONIC_VBROADCASTF128:
     case ZYDIS_MNEMONIC_VBROADCASTSD:
     case ZYDIS_MNEMONIC_VPBROADCASTB:
@@ -1037,6 +1042,7 @@ void ApplyVectorMetadata(ZydisMnemonic mnemonic, DecodedInstruction& decoded) {
         decoded.vectorMisc = VectorMiscOp::PMin; decoded.vectorElementBits = 16;
         decoded.vectorUnsigned = true; break;
     case ZYDIS_MNEMONIC_PMINUD:
+    case ZYDIS_MNEMONIC_VPMINUD:
         decoded.vectorMisc = VectorMiscOp::PMin; decoded.vectorElementBits = 32;
         decoded.vectorUnsigned = true; break;
     case ZYDIS_MNEMONIC_PMAXSB:
@@ -1166,6 +1172,9 @@ void ApplyVectorMetadata(ZydisMnemonic mnemonic, DecodedInstruction& decoded) {
         decoded.vectorMisc = VectorMiscOp::Pcmpeqq; decoded.vectorElementBits = 64; break;
     case ZYDIS_MNEMONIC_PCMPGTQ:
         decoded.vectorMisc = VectorMiscOp::Pcmpgtq; decoded.vectorElementBits = 64; break;
+    case ZYDIS_MNEMONIC_PMOVMSKB:
+    case ZYDIS_MNEMONIC_VPMOVMSKB:
+        decoded.vectorMisc = VectorMiscOp::Pmovmskb; break;
     case ZYDIS_MNEMONIC_VPCMPISTRM:
         decoded.vectorMisc = VectorMiscOp::Pcmpistrm; break;
     case ZYDIS_MNEMONIC_VPCMPISTRI:

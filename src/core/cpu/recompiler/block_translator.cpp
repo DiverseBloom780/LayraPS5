@@ -405,6 +405,17 @@ bool IsSupportedForm(const DecodedInstruction& ins, std::string& why) {
         why = "CVTPS2PD/VCVTPS2PD take an XMM/YMM destination and a matching XMM or 64/128-bit memory source";
         return false;
     }
+    case GuestOpcode::Cvtpd2ps: {
+        if (ins.operandCount == 2 && IsXmm(ins.operands[0])) {
+            if (IsXmm(ins.operands[1]) ||
+                (IsMemory(ins.operands[1]) && ins.operands[1].width == 128)) return true;
+            // VEX.256.66.0F 5A still writes XMM1; only the source is YMM/m256.
+            if (ins.vex && (IsYmm(ins.operands[1]) ||
+                (IsMemory(ins.operands[1]) && ins.operands[1].width == 256))) return true;
+        }
+        why = "CVTPD2PS/VCVTPD2PS take an XMM destination and an XMM/m128 or (VEX) YMM/m256 source";
+        return false;
+    }
     case GuestOpcode::VectorCompare:
         if (ins.operandCount == 2 && IsXmm(ins.operands[0]) &&
             (IsXmm(ins.operands[1]) || (IsMemory(ins.operands[1]) &&
@@ -650,6 +661,11 @@ bool IsSupportedForm(const DecodedInstruction& ins, std::string& why) {
                 (IsRegister(src1) || IsMemory(src1)) && IsImmediate(ins.operands[2]) &&
                 ins.operands[2].width == 8) return true;
             why = "PINSR takes an XMM destination, GPR/memory element and imm8; VEX PINSR also takes the merge source";
+            return false;
+        case VectorMiscOp::Pmovmskb:
+            if (ins.operandCount == 2 && IsRegister(dst) && dst.width == 32 &&
+                (IsXmm(src1) || (ins.vex && IsYmm(src1)))) return true;
+            why = "PMOVMSKB/VPMOVMSKB take a 32-bit GPR destination and an XMM source, or a YMM source with VEX";
             return false;
         case VectorMiscOp::Pcmpestri:
         case VectorMiscOp::Pcmpistrm:

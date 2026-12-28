@@ -5,6 +5,8 @@
 #include "hle/guest_thread_execution.h"
 #include "hle/hle_dispatch.h"
 #include "hle/hle_data_symbols.h"
+#include "hle/ps_nid.h"
+#include "hle/dynamic_hle_stubs.h"
 #include "core/memory/virtual_memory.h"
 #include "core/loader/guest_tls.h"
 #include "core/loader/module_registry.h"
@@ -643,6 +645,281 @@ void TestGetModuleInfoFromAddr() {
         "cross-page module info pointer wrote partial output");
 
     Core::Loader::ModuleRegistry::Instance().Reset();
+}
+
+void TestKernelModuleInfoListMprotectDebug() {
+    using namespace Libs::Kernel::RuntimeCompat;
+    HLE::ModuleManager manager;
+    Libs::Kernel::RuntimeCompat::Register(manager);
+    HLE::ExportedFunction infoExport, listExport, protectExport, debugExport;
+    Require(manager.TryGetExport("kUpgrXIrz7Q", HLE::Generation::Gen5, infoExport) &&
+            infoExport.name == "sceKernelGetModuleInfo",
+        "sceKernelGetModuleInfo was not registered");
+    Require(manager.TryGetExport("IuxnUuXk6Bg", HLE::Generation::Gen5, listExport) &&
+            listExport.name == "sceKernelGetModuleList",
+        "sceKernelGetModuleList was not registered");
+    Require(manager.TryGetExport("vSMAm3cxYTY", HLE::Generation::Gen5, protectExport) &&
+            protectExport.name == "sceKernelMprotect",
+        "sceKernelMprotect was not registered");
+    Require(manager.TryGetExport("9JYNqN6jAKI", HLE::Generation::Gen5, debugExport) &&
+            debugExport.name == "sceKernelDebugOutText",
+        "sceKernelDebugOutText was not registered");
+
+    constexpr uint64_t kEbootBase = 0x800000000ull;
+    constexpr uint64_t kEbootSize = 0x200000ull;
+    constexpr uint64_t kLibcBase = 0x806000000ull;
+    constexpr uint64_t kLibcSize = 0x400000ull;
+    const auto makeImage = [](uint64_t base, uint64_t size) {
+        std::vector<Core::Memory::VirtualMemoryRegion> regions;
+        regions.emplace_back(base, size, 0, 0,
+            Core::Loader::ProgramHeaderFlags::Read |
+            Core::Loader::ProgramHeaderFlags::Execute);
+        return std::make_shared<Core::Loader::SelfImage>(
+            false, Core::Loader::ElfHeader{},
+            std::vector<Core::Loader::ProgramHeader>{}, std::move(regions),
+            std::unordered_map<uint64_t, std::string>{},
+            std::unordered_map<std::string, uint64_t>{},
+            std::vector<Core::Loader::ImportedSymbolRelocation>{},
+            std::vector<uint64_t>{}, std::vector<uint64_t>{}, uint64_t{0}, base);
+    };
+    Core::Loader::ModuleRegistry::Instance().Reset();
+    const int32_t libcHandle = Core::Loader::ModuleRegistry::Instance().RegisterModule(
+        "C:/fake/sce_module/libc.prx", makeImage(kLibcBase, kLibcSize), false, true);
+    const int32_t ebootHandle = Core::Loader::ModuleRegistry::Instance().RegisterModule(
+        "C:/fake/eboot.bin", makeImage(kEbootBase, kEbootSize), true, false);
+
+    auto memory = std::make_shared<Core::Memory::NativeVirtualMemory>();
+    const auto rw = Core::Loader::ProgramHeaderFlags::Read |
+        Core::Loader::ProgramHeaderFlags::Write;
+    constexpr uint64_t scratch = 0x27000000;
+    memory->Map(scratch, 0x8000, 0, nullptr, 0, rw);
+    HLE::CpuContext context(*memory, HLE::Generation::Gen5);
+    const auto invoke = [&](const HLE::ExportedFunction& function,
+                            uint64_t rdi, uint64_t rsi, uint64_t rdx) {
+        context.SetReg(HLE::CpuRegister::Rdi, rdi);
+        context.SetReg(HLE::CpuRegister::Rsi, rsi);
+        context.SetReg(HLE::CpuRegister::Rdx, rdx);
+        const auto result = HLE::InvokeHleHandler(function, context);
+        Require(!result.threw, "kernel export threw: " + function.name);
+        return static_cast<int32_t>(result.guestRax);
+    };
+    const auto readU32 = [&](uint64_t address) {
+        uint32_t value = 0;
+        Require(memory->TryRead(address, reinterpret_cast<uint8_t*>(&value), sizeof(value)),
+            "test value was not readable");
+        return value;
+    };
+    const auto readI32 = [&](uint64_t address) {
+        int32_t value = 0;
+        Require(memory->TryRead(address, reinterpret_cast<uint8_t*>(&value), sizeof(value)),
+            "test value was not readable");
+        return value;
+    };
+    const auto readU64 = [&](uint64_t address) {
+        uint64_t value = 0;
+        Require(memory->TryRead(address, reinterpret_cast<uint8_t*>(&value), sizeof(value)),
+            "test value was not readable");
+        return value;
+    };
+    const auto writeBytes = [&](uint64_t address, const void* data, size_t size) {
+        Require(memory->TryWrite(address, static_cast<const uint8_t*>(data), size),
+            "test value was not writable");
+    };
+
+    constexpr uint64_t infoAddress = scratch + 0x300;
+    constexpr size_t kInfoSize = 0x160;
+    // sceKernelGetModuleInfo with a zero pre-filled size.
+    {
+        std::array<uint8_t, kInfoSize> seed;
+        seed.fill(0xCC);
+        const uint64_t zero = 0;
+        std::memcpy(seed.data(), &zero, sizeof(zero));
+        writeBytes(infoAddress, seed.data(), seed.size());
+        Require(invoke(infoExport, static_cast<uint64_t>(ebootHandle), infoAddress, 0) == 0,
+            "sceKernelGetModuleInfo eboot failed");
+        std::array<uint8_t, kInfoSize> info{};
+        Require(memory->TryRead(infoAddress, info.data(), info.size()),
+            "module info buffer was not readable");
+        Require(readU64(infoAddress) == kInfoSize, "by-handle module info st_size is not 0x160");
+        const char expectedName[] = "eboot.bin";
+        Require(std::memcmp(info.data() + 0x08, expectedName, sizeof(expectedName)) == 0,
+            "by-handle module info eboot name is wrong");
+        Require(readU64(infoAddress + 0x108) == kEbootBase,
+            "by-handle module info eboot base is wrong");
+        Require(readU32(infoAddress + 0x110) == kEbootSize,
+            "by-handle module info eboot size is wrong");
+        Require(readI32(infoAddress + 0x114) == 5,
+            "by-handle module info segment protection is not read+execute");
+        Require(readU32(infoAddress + 0x148) == 1,
+            "by-handle module info segment count is not one");
+        Require(info[0x08 + sizeof(expectedName)] == 0,
+            "by-handle module info name was not terminated");
+    }
+    // Caller-prefilled size 0x160, libc handle.
+    {
+        const uint64_t size = kInfoSize;
+        writeBytes(infoAddress, &size, sizeof(size));
+        Require(invoke(infoExport, static_cast<uint64_t>(libcHandle), infoAddress, 0) == 0,
+            "sceKernelGetModuleInfo libc failed");
+        const char expectedName[] = "libc.prx";
+        std::array<uint8_t, kInfoSize> info{};
+        Require(memory->TryRead(infoAddress, info.data(), info.size()) &&
+                std::memcmp(info.data() + 0x08, expectedName, sizeof(expectedName)) == 0,
+            "by-handle module info libc name is wrong");
+        Require(readU64(infoAddress) == kInfoSize &&
+                readU64(infoAddress + 0x108) == kLibcBase &&
+                readU32(infoAddress + 0x110) == kLibcSize,
+            "by-handle module info libc base or size is wrong");
+    }
+    // Rejected caller size, unknown handle, null and unmapped buffers.
+    {
+        const uint64_t badSize = 0x100;
+        writeBytes(infoAddress, &badSize, sizeof(badSize));
+        Require(invoke(infoExport, static_cast<uint64_t>(ebootHandle), infoAddress, 0) ==
+                Detail::kErrorEinval,
+            "mismatched module info size did not return EINVAL");
+        Require(readU64(infoAddress) == 0x100,
+            "mismatched module info size changed the caller's size field");
+    }
+    Require(invoke(infoExport, 999, infoAddress, 0) == Detail::kErrorEsrch,
+        "unknown module handle did not return ESRCH");
+    Require(invoke(infoExport, static_cast<uint64_t>(ebootHandle), 0, 0) ==
+            Detail::kErrorEinval,
+        "null module info pointer did not return EINVAL");
+    Require(invoke(infoExport, static_cast<uint64_t>(ebootHandle), 0x900000000ull, 0) ==
+            Detail::kErrorEfault,
+        "unmapped module info pointer did not return EFAULT");
+
+    // sceKernelGetModuleList.
+    constexpr uint64_t handlesAddress = scratch + 0x100;
+    constexpr uint64_t countAddress = scratch + 0x180;
+    {
+        const uint64_t countSentinel = 0x5555555555555555ULL;
+        writeBytes(countAddress, &countSentinel, sizeof(countSentinel));
+        const int32_t handlesSeed[2] = {-1, -1};
+        writeBytes(handlesAddress, handlesSeed, sizeof(handlesSeed));
+        Require(invoke(listExport, handlesAddress, 8, countAddress) == 0,
+            "sceKernelGetModuleList failed");
+        Require(readU64(countAddress) == 2,
+            "sceKernelGetModuleList count is not two");
+        Require(readI32(handlesAddress) == libcHandle &&
+                readI32(handlesAddress + 4) == ebootHandle,
+            "sceKernelGetModuleList did not return handles in ascending order");
+    }
+    // More loaded modules than capacity: count and capacity handles are
+    // written, then INVALID_ARGUMENT is returned.
+    {
+        const int32_t handlesSeed[2] = {-1, 0x0BADC0DE};
+        writeBytes(handlesAddress, handlesSeed, sizeof(handlesSeed));
+        const uint64_t countZero = 0;
+        writeBytes(countAddress, &countZero, sizeof(countZero));
+        Require(invoke(listExport, handlesAddress, 1, countAddress) == Detail::kErrorEinval,
+            "sceKernelGetModuleList over capacity did not return EINVAL");
+        Require(readU64(countAddress) == 2,
+            "sceKernelGetModuleList over capacity did not write the total count");
+        Require(readI32(handlesAddress) == libcHandle &&
+                readI32(handlesAddress + 4) == 0x0BADC0DE,
+            "sceKernelGetModuleList over capacity wrote beyond capacity");
+    }
+    Require(invoke(listExport, 0, 0, countAddress) == 0 && readU64(countAddress) == 2,
+        "sceKernelGetModuleList count-only query failed");
+    Require(invoke(listExport, handlesAddress, 8, 0) == Detail::kErrorEinval,
+        "sceKernelGetModuleList null count pointer did not return EINVAL");
+    Require(invoke(listExport, handlesAddress, 8, 0x900000000ull) == Detail::kErrorEfault,
+        "sceKernelGetModuleList unmapped count pointer did not return EFAULT");
+
+    // sceKernelDebugOutText before mprotect removes write access.
+    constexpr uint64_t textAddress = scratch + 0x400;
+    {
+        const char text[] = "guest debug line\n";
+        writeBytes(textAddress, text, sizeof(text));
+        Require(invoke(debugExport, 7, textAddress, 0) == 0,
+            "sceKernelDebugOutText failed");
+        Require(invoke(debugExport, 7, 0, 0) == Detail::kErrorEinval,
+            "sceKernelDebugOutText null string did not return EINVAL");
+        Require(invoke(debugExport, 7, 0x900000000ull, 0) == Detail::kErrorEinval,
+            "sceKernelDebugOutText unmapped string did not return EINVAL");
+    }
+
+    // sceKernelMprotect updates tracked and host protection and returns 0.
+    const auto regionProtection = [&](uint64_t address) {
+        for (const auto& region : memory->SnapshotRegions()) {
+            if (address >= region.virtualAddress &&
+                address - region.virtualAddress < region.memorySize) {
+                return region.protection;
+            }
+        }
+        return Core::Loader::ProgramHeaderFlags::None;
+    };
+    {
+        Require(invoke(protectExport, scratch, 0x2000, 5) == 0,
+            "sceKernelMprotect read+execute failed");
+        const auto flags = regionProtection(scratch);
+        Require((static_cast<uint32_t>(flags) & static_cast<uint32_t>(
+                    Core::Loader::ProgramHeaderFlags::Write)) == 0 &&
+                (static_cast<uint32_t>(flags) & static_cast<uint32_t>(
+                    Core::Loader::ProgramHeaderFlags::Read)) != 0,
+            "sceKernelMprotect did not remove write protection from the range");
+        const uint8_t probe = 0x5A;
+        Require(!memory->TryWrite(scratch, &probe, 1),
+            "sceKernelMprotect left the range writable after read+execute");
+        Require(invoke(protectExport, scratch, 0x2000, 3) == 0,
+            "sceKernelMprotect read+write failed");
+        const auto writable = regionProtection(scratch);
+        Require((static_cast<uint32_t>(writable) & static_cast<uint32_t>(
+                    Core::Loader::ProgramHeaderFlags::Write)) != 0,
+            "sceKernelMprotect did not restore write protection");
+        Require(memory->TryWrite(scratch, &probe, 1),
+            "sceKernelMprotect did not restore host write access");
+    }
+    Require(invoke(protectExport, 0, 0x1000, 3) == Detail::kErrorEinval,
+        "sceKernelMprotect null address did not return EINVAL");
+    Require(invoke(protectExport, scratch, 0, 3) == Detail::kErrorEinval,
+        "sceKernelMprotect zero length did not return EINVAL");
+    Require(invoke(protectExport, scratch, 0x1000, 8) == Detail::kErrorEinval,
+        "sceKernelMprotect invalid protection did not return EINVAL");
+    Require(static_cast<uint32_t>(invoke(protectExport, 0x900000000ull, 0x1000, 3)) ==
+            0x80020002u,
+        "sceKernelMprotect unmapped range did not return the protect failure code");
+
+    Core::Loader::ModuleRegistry::Instance().Reset();
+}
+
+void TestPsNidAndDynamicStubs() {
+    using namespace Layra::HLE;
+    // Known NID vectors, including names from the PPSA29344 dlsym log.
+    Require(ComputePsNid("sceKernelDlsym") == "LwG8g3niqwA", "sceKernelDlsym NID mismatch");
+    Require(ComputePsNid("sceKernelDebugOutText") == "9JYNqN6jAKI", "sceKernelDebugOutText NID mismatch");
+    Require(ComputePsNid("sceKernelMprotect") == "vSMAm3cxYTY", "sceKernelMprotect NID mismatch");
+    Require(ComputePsNid("sceKernelGetModuleInfo") == "kUpgrXIrz7Q", "sceKernelGetModuleInfo NID mismatch");
+    Require(ComputePsNid("sceKernelGetModuleList") == "IuxnUuXk6Bg", "sceKernelGetModuleList NID mismatch");
+    Require(ComputePsNid("sceKernelBatchMap") == "2SKEx6bSq-4", "sceKernelBatchMap NID mismatch");
+    Require(ComputePsNid("sceKernelMapDirectMemory") == "L-Q3LEjIbgA", "sceKernelMapDirectMemory NID mismatch");
+    Require(ComputePsNid("open") == "wuCroIGjt2g", "libc open NID mismatch");
+    Require(ComputePsNid("stat") == "E6ao34wPw+U", "libc stat NID mismatch");
+
+    auto& stubs = DynamicHleStubs::Instance();
+    stubs.Reset();
+    Require(DynamicHleStubs::InRange(DynamicHleStubs::kBaseAddress),
+        "dynamic stub base is outside the trampoline aperture");
+    Require(!DynamicHleStubs::InRange(DynamicHleStubs::kBaseAddress - 8),
+        "address below the dynamic stub aperture was accepted");
+    Require(!DynamicHleStubs::InRange(DynamicHleStubs::kBaseAddress +
+            DynamicHleStubs::kMaxSlots * DynamicHleStubs::kSlotStride),
+        "address past the dynamic stub aperture was accepted");
+    const uint64_t slot = DynamicHleStubs::kBaseAddress + 3 * DynamicHleStubs::kSlotStride;
+    std::string nid;
+    Require(!stubs.TryGetNid(slot, nid), "unregistered dynamic stub slot resolved");
+    Require(stubs.Register(slot, "9JYNqN6jAKI"), "dynamic stub slot did not register");
+    Require(!stubs.Register(slot, "9JYNqN6jAKI"), "dynamic stub slot registered twice");
+    Require(!stubs.Register(slot + 1, "9JYNqN6jAKI"), "unaligned dynamic stub slot registered");
+    Require(!stubs.Register(0x1000, "9JYNqN6jAKI"), "out-of-range dynamic stub registered");
+    Require(stubs.TryGetNid(slot, nid) && nid == "9JYNqN6jAKI",
+        "dynamic stub slot did not resolve to its NID");
+    Require(stubs.Size() == 1, "dynamic stub registry size is wrong");
+    stubs.Reset();
+    Require(!stubs.TryGetNid(slot, nid), "dynamic stub registry did not reset");
+    Require(stubs.Size() == 0, "dynamic stub registry size did not reset");
 }
 
 class PthreadAttrTestScheduler final : public HLE::IGuestThreadScheduler {
@@ -4246,7 +4523,57 @@ void TestSyntheticGuestImport() {
     Require(result == HLE::OrbisGen2Result::ORBIS_GEN2_OK, "synthetic guest did not return to host cleanly");
     uint64_t guestRax = 0;
     Require(memory->TryRead(resultAddress, reinterpret_cast<uint8_t*>(&guestRax), sizeof(guestRax)) &&
-        guestRax == 0xFEDCBA9876543210ULL, "synthetic guest lost the HLE 64-bit return value: " +
+        guestRax == 0xFEDCBA9876543210ULL,         "synthetic guest lost the HLE 64-bit return value: " +
+        std::to_string(guestRax));
+}
+
+void TestDynamicHleStubGuestDispatch() {
+    auto& stubs = HLE::DynamicHleStubs::Instance();
+    // A registered dynamic stub must be callable by guest code. The guest
+    // reaches the UD2;RET slot through an indirect call and the recompiler
+    // intercepts it at the block boundary like a loader import stub.
+    const uint64_t slot = HLE::DynamicHleStubs::kBaseAddress + 3 * HLE::DynamicHleStubs::kSlotStride;
+    constexpr uint64_t codeAddress = 0x10000000;
+    constexpr uint64_t resultAddress = codeAddress + 0x800;
+    auto memory = std::make_shared<Core::Memory::NativeVirtualMemory>();
+    std::vector<uint8_t> code{0x48, 0xB8}; // movabs rax, slot
+    const auto appendU64 = [](std::vector<uint8_t>& destination, uint64_t value) {
+        const auto* bytes = reinterpret_cast<const uint8_t*>(&value);
+        destination.insert(destination.end(), bytes, bytes + sizeof(value));
+    };
+    appendU64(code, slot);
+    code.insert(code.end(), {0x48, 0x83, 0xEC, 0x08, 0xFF, 0xD0,
+        0x48, 0x83, 0xC4, 0x08, 0x48, 0x89, 0x05});
+    const int32_t resultDisplacement = static_cast<int32_t>(resultAddress -
+        (codeAddress + code.size() + sizeof(int32_t)));
+    const auto* displacementBytes = reinterpret_cast<const uint8_t*>(&resultDisplacement);
+    code.insert(code.end(), displacementBytes, displacementBytes + sizeof(resultDisplacement));
+    code.push_back(0xC3);
+    const auto flags = Core::Loader::ProgramHeaderFlags::Read |
+        Core::Loader::ProgramHeaderFlags::Write | Core::Loader::ProgramHeaderFlags::Execute;
+    memory->Map(codeAddress, 0x1000, 0, code.data(), code.size(), flags);
+    memory->Map(HLE::DynamicHleStubs::kBaseAddress, 0x1000, 0, nullptr, 0, flags);
+    const uint8_t trap[] = {0x0F, 0x0B, 0xC3}; // UD2; RET
+    Require(memory->TryWrite(slot, trap, sizeof(trap)), "dynamic stub bytes were not writable");
+    stubs.Reset();
+    Require(stubs.Register(slot, "syntheticDynamicNid"), "dynamic stub slot did not register");
+
+    auto modules = std::make_shared<HLE::ModuleManager>();
+    modules->RegisterExport({"syntheticDynamicNid", "syntheticDynamicExport", "libSynthetic",
+        HLE::Generation::Gen5, [](HLE::CpuContext& ctx) {
+            ctx.SetReg(HLE::CpuRegister::Rax, 0x1122334455667788ULL);
+            return 0;
+        }});
+    modules->Freeze();
+    Core::Cpu::CpuDispatcher dispatcher(memory, modules);
+    const auto result = dispatcher.DispatchFunction(codeAddress, HLE::Generation::Gen5, {}, {});
+    stubs.Reset();
+    Require(result == HLE::OrbisGen2Result::ORBIS_GEN2_OK,
+        "guest call through a dynamic HLE stub did not return cleanly");
+    uint64_t guestRax = 0;
+    Require(memory->TryRead(resultAddress, reinterpret_cast<uint8_t*>(&guestRax), sizeof(guestRax)) &&
+            guestRax == 0x1122334455667788ULL,
+        "guest call through a dynamic HLE stub returned the wrong value: " +
         std::to_string(guestRax));
 }
 
@@ -4428,6 +4755,12 @@ int main(int argc, char** argv) {
         if (selected == "all" || selected == "exports") TestPthreadAttrGet();
         if (selected == "all" || selected == "exports" || selected == "time") TestUtcLocaltimeConversion();
         if (selected == "all" || selected == "exports" || selected == "module-info") TestGetModuleInfoFromAddr();
+        if (selected == "all" || selected == "exports" || selected == "kernel-module")
+            TestKernelModuleInfoListMprotectDebug();
+        if (selected == "all" || selected == "dlsym") TestPsNidAndDynamicStubs();
+        #ifdef _WIN32
+        if (selected == "all" || selected == "dlsym") TestDynamicHleStubGuestDispatch();
+        #endif
         if (selected == "all" || selected == "exports" || selected == "tls") TestTlsGetAddr();
         if (selected == "all" || selected == "videoout") TestVideoOutRegistry();
         #ifdef _WIN32
@@ -4440,6 +4773,7 @@ int main(int argc, char** argv) {
         if (selected != "all" && selected != "registry" && selected != "data-symbols" &&
             selected != "libc-internal" && selected != "abi" && selected != "exports"
             && selected != "batch-map" && selected != "time" && selected != "module-info"
+            && selected != "kernel-module" && selected != "dlsym"
             && selected != "tls" && selected != "videoout" && selected != "rwlock"
             && selected != "logging" && selected != "pthread-keys"
             #ifdef _WIN32

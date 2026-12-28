@@ -9,6 +9,7 @@
 #include "core/runtime/layra_runtime.h"
 #include "hle/module_manager.h"
 #include "hle/hle_data_symbols.h"
+#include "hle/dynamic_hle_stubs.h"
 #include "hle/generic_tls_resolver.h"
 #include "core/cpu/cpu_backend.h"
 #include "libs/kernel/guest_filesystem.h"
@@ -3671,9 +3672,177 @@ void TestRecompilerProductionGuestIntegration() {
     std::cout << "Recompiler production guest integration passed (loader -> relocations -> HLE -> recompiler).\n";
 }
 
+#ifdef _WIN32
+// Guest image whose entry point resolves sceKernelDebugOutText by name through
+// sceKernelDlsym(libkernel handle 0x2001) and then calls the returned pointer.
+std::vector<uint8_t> MakeDlsymByNameElf() {
+    using namespace Loader;
+    constexpr uint64_t dynamicAddress = 0x380;
+    constexpr uint64_t stringTableAddress = 0x480;
+    constexpr uint64_t symbolTableAddress = 0x580;
+    constexpr uint64_t relocationAddress = 0x600;
+    constexpr uint64_t gotAddress = 0x680;
+    constexpr uint64_t outSlot = 0x6C0;
+    constexpr uint64_t unknownSlot = 0x6C8;
+    constexpr uint64_t dlsymResult = 0x6D0;
+    constexpr uint64_t unknownResult = 0x6D8;
+    constexpr uint64_t handlerResult = 0x6E0;
+    constexpr uint64_t entryAddress = 0x200;
+    std::vector<uint8_t> image(0x1000);
+
+    ElfHeader elf{};
+    elf.ident[0] = 0x7f; elf.ident[1] = 'E'; elf.ident[2] = 'L'; elf.ident[3] = 'F';
+    elf.ident[4] = 2; elf.ident[5] = 1; elf.ident[8] = 2;
+    elf.type = 3; elf.machine = 0x3e; elf.version = 1; elf.entryPoint = entryAddress;
+    elf.programHeaderOffset = sizeof(ElfHeader); elf.headerSize = sizeof(ElfHeader);
+    elf.programHeaderEntrySize = sizeof(ProgramHeader); elf.programHeaderCount = 2;
+    Store(image, 0, elf);
+
+    ProgramHeader load{};
+    load.type = static_cast<uint32_t>(ProgramHeaderType::Load);
+    load.flags = static_cast<uint32_t>(ProgramHeaderFlags::Read | ProgramHeaderFlags::Write | ProgramHeaderFlags::Execute);
+    load.fileSize = image.size(); load.memorySize = image.size(); load.alignment = 0x1000;
+    Store(image, sizeof(ElfHeader), load);
+
+    std::string strings(1, '\0');
+    const auto addString = [&](const std::string& value) {
+        const uint32_t offset = static_cast<uint32_t>(strings.size());
+        strings += value;
+        strings.push_back('\0');
+        return offset;
+    };
+    const uint32_t dlsymNameOffset = addString("LwG8g3niqwA");
+    const uint32_t symbolNameOffset = addString("sceKernelDebugOutText");
+    const uint32_t unknownNameOffset = addString("notARealExportName");
+    const uint32_t textOffset = addString("guest debug from dlsym");
+    Require(strings.size() <= symbolTableAddress - stringTableAddress, "dlsym fixture string table overflow");
+    std::memcpy(image.data() + stringTableAddress, strings.data(), strings.size());
+
+    Elf64Sym symbols[2]{};
+    symbols[1].name = dlsymNameOffset; symbols[1].info = 0x12; // undefined global function import
+    std::memcpy(image.data() + symbolTableAddress, symbols, sizeof(symbols));
+    const Elf64Rela relocation{gotAddress, (uint64_t{1} << 32) | R_X86_64_JUMP_SLOT, 0};
+    Store(image, relocationAddress, relocation);
+    const ElfDynamicEntry dynamicEntries[] = {
+        {DT_STRTAB_TAG, stringTableAddress},
+        {DT_STRSZ_TAG, strings.size()},
+        {DT_SYMTAB_TAG, symbolTableAddress},
+        {DT_SCE_SYMTABSZ_TAG, sizeof(symbols)},
+        {DT_JMPREL_TAG, relocationAddress},
+        {DT_PLTRELSZ_TAG, sizeof(Elf64Rela)},
+        {DT_PLTREL_TAG, 7},
+        {DT_NULL_TAG, 0}
+    };
+    ProgramHeader dynamic{};
+    dynamic.type = static_cast<uint32_t>(ProgramHeaderType::Dynamic);
+    dynamic.flags = static_cast<uint32_t>(ProgramHeaderFlags::Read);
+    dynamic.virtualAddress = dynamicAddress;
+    dynamic.memorySize = sizeof(dynamicEntries);
+    Store(image, sizeof(ElfHeader) + sizeof(ProgramHeader), dynamic);
+    std::memcpy(image.data() + dynamicAddress, dynamicEntries, sizeof(dynamicEntries));
+
+    const uint64_t unknownSentinel = 0x1122334455667788ULL;
+    Store(image, unknownSlot, unknownSentinel);
+    const uint64_t zero = 0;
+    Store(image, outSlot, zero);
+    Store(image, dlsymResult, unknownSentinel);
+    Store(image, unknownResult, zero);
+    Store(image, handlerResult, unknownSentinel);
+
+    std::vector<uint8_t> code;
+    const auto appendDisp = [&](uint64_t target) {
+        const int32_t displacement = static_cast<int32_t>(target -
+            (entryAddress + code.size() + sizeof(int32_t)));
+        const auto* bytes = reinterpret_cast<const uint8_t*>(&displacement);
+        code.insert(code.end(), bytes, bytes + sizeof(displacement));
+    };
+    code.insert(code.end(), {0x48, 0x83, 0xEC, 0x08}); // sub rsp, 8
+    // sceKernelDlsym(0x2001, "sceKernelDebugOutText", &outSlot)
+    code.insert(code.end(), {0xBF, 0x01, 0x20, 0x00, 0x00}); // mov edi, 0x2001
+    code.insert(code.end(), {0x48, 0x8D, 0x35}); appendDisp(stringTableAddress + symbolNameOffset); // lea rsi, [rip+name]
+    code.insert(code.end(), {0x48, 0x8D, 0x15}); appendDisp(outSlot); // lea rdx, [rip+outSlot]
+    code.insert(code.end(), {0x48, 0x8B, 0x05}); appendDisp(gotAddress); // mov rax, [rip+got]
+    code.insert(code.end(), {0xFF, 0xD0}); // call rax
+    code.insert(code.end(), {0x48, 0x89, 0x05}); appendDisp(dlsymResult); // mov [rip+dlsymResult], rax
+    // sceKernelDlsym(0x2001, "notARealExportName", &unknownSlot)
+    code.insert(code.end(), {0xBF, 0x01, 0x20, 0x00, 0x00});
+    code.insert(code.end(), {0x48, 0x8D, 0x35}); appendDisp(stringTableAddress + unknownNameOffset);
+    code.insert(code.end(), {0x48, 0x8D, 0x15}); appendDisp(unknownSlot);
+    code.insert(code.end(), {0x48, 0x8B, 0x05}); appendDisp(gotAddress);
+    code.insert(code.end(), {0xFF, 0xD0});
+    code.insert(code.end(), {0x48, 0x89, 0x05}); appendDisp(unknownResult);
+    // Call the returned pointer when dlsym succeeded.
+    code.insert(code.end(), {0x48, 0x8B, 0x05}); appendDisp(outSlot); // mov rax, [rip+outSlot]
+    code.insert(code.end(), {0x48, 0x85, 0xC0}); // test rax, rax
+    const size_t jumpOffset = code.size();
+    code.insert(code.end(), {0x74, 0x00}); // jz skip (patched below)
+    code.insert(code.end(), {0xBF, 0x05, 0x00, 0x00, 0x00}); // mov edi, 5
+    code.insert(code.end(), {0x48, 0x8D, 0x35}); appendDisp(stringTableAddress + textOffset);
+    code.insert(code.end(), {0xFF, 0xD0}); // call rax
+    code.insert(code.end(), {0x48, 0x89, 0x05}); appendDisp(handlerResult);
+    code[jumpOffset + 1] = static_cast<uint8_t>(code.size() - (jumpOffset + 2));
+    code.insert(code.end(), {0x48, 0x83, 0xC4, 0x08, 0xC3}); // add rsp, 8; ret
+    Require(entryAddress + code.size() <= stringTableAddress, "dlsym fixture entry code overflow");
+    std::memcpy(image.data() + entryAddress, code.data(), code.size());
+    return image;
+}
+
+void TestRuntimeDlsymByName() {
+    const auto root = std::filesystem::current_path() / "layra_dlsym_fixture";
+    std::filesystem::create_directories(root);
+    const auto path = root / "eboot.bin";
+    WriteFixture(path, MakeDlsymByNameElf());
+    try {
+        auto runtime = Runtime::LayraRuntime::CreateDefault();
+        const auto result = runtime->Run(path.string());
+        Require(result == Layra::HLE::OrbisGen2Result::ORBIS_GEN2_OK,
+            "dlsym guest image did not complete successfully");
+        auto memory = runtime->GetVirtualMemory();
+        constexpr uint64_t mainBase = 0x0000000800000000ULL;
+        uint64_t dlsymRet = 1, unknownRet = 0, resolved = 0, handlerRet = 1;
+        Require(memory->TryRead(mainBase + 0x6D0, reinterpret_cast<uint8_t*>(&dlsymRet), sizeof(dlsymRet)),
+            "dlsym result was not readable");
+        Require(memory->TryRead(mainBase + 0x6D8, reinterpret_cast<uint8_t*>(&unknownRet), sizeof(unknownRet)),
+            "dlsym miss result was not readable");
+        Require(memory->TryRead(mainBase + 0x6C0, reinterpret_cast<uint8_t*>(&resolved), sizeof(resolved)),
+            "dlsym resolved address was not readable");
+        Require(memory->TryRead(mainBase + 0x6E0, reinterpret_cast<uint8_t*>(&handlerRet), sizeof(handlerRet)),
+            "resolved handler result was not readable");
+        Require(dlsymRet == 0, "sceKernelDlsym(name) did not return 0 for a registered libkernel export");
+        Require(Layra::HLE::DynamicHleStubs::InRange(resolved),
+            "sceKernelDlsym(name) did not return a dynamic HLE stub address");
+        uint8_t stubBytes[3] = {};
+        Require(memory->TryRead(resolved, stubBytes, sizeof(stubBytes)) &&
+                stubBytes[0] == 0x0F && stubBytes[1] == 0x0B && stubBytes[2] == 0xC3,
+            "dynamic HLE stub is not backed by mapped UD2;RET guest memory");
+        Require(static_cast<uint32_t>(unknownRet) == 0x80020003u,
+            "sceKernelDlsym(name) miss did not return ESRCH");
+        uint64_t unknownSlot = 0;
+        Require(memory->TryRead(mainBase + 0x6C8, reinterpret_cast<uint8_t*>(&unknownSlot), sizeof(unknownSlot)) &&
+                unknownSlot == 0x1122334455667788ULL,
+            "sceKernelDlsym(name) miss overwrote the output pointer");
+        Require(handlerRet == 0,
+            "guest call through the dlsym-returned HLE stub did not return 0");
+        memory.reset();
+        runtime.reset();
+    } catch (...) {
+        std::error_code ignored;
+        std::filesystem::remove_all(root, ignored);
+        throw;
+    }
+    std::error_code ignored;
+    std::filesystem::remove_all(root, ignored);
+}
+#endif
+
 int main(int argc, char** argv) {
     try {
 #ifdef _WIN32
+        if (argc > 1 && std::string(argv[1]) == "--dlsym") {
+            TestRuntimeDlsymByName();
+            std::cout << "LayraPS5 runtime dlsym-by-name trampoline test passed.\n";
+            return 0;
+        }
         if (argc > 1 && std::string(argv[1]) == "--lifecycle") {
             TestPhase21LifecycleSuite();
             std::cout << "LayraPS5 Phase 2.1 lifecycle tests passed.\n";

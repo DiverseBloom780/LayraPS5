@@ -85,6 +85,7 @@ enum class GuestOpcode : uint8_t {
     Cvttps2dq,
     Cvtps2dq,
     Cvtps2pd,
+    Cvtpd2ps,
     Ldmxcsr,
     Stmxcsr,
     BitScan,
@@ -289,6 +290,7 @@ enum class VectorMiscOp : uint8_t {
     VinsertI128,
     VextractI128,
     Vperm2I128,
+    Pmovmskb,
 };
 
 struct GuestOperand {

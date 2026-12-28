@@ -7,6 +7,8 @@
 #include <memory>
 #include <vector>
 #include <atomic>
+#include <unordered_map>
+#include <unordered_set>
 #include <functional>
 #include <mutex>
 #include "runtime_execution.h"
@@ -190,7 +192,11 @@ private:
                               const std::shared_ptr<std::atomic_bool>& cancellationToken);
     void EmitImageDiagnostics(const Loader::SelfImage& image);
     void BuildGuestAddressMap();
-    bool ResolveDynamicSymbol(const std::string& nid, uint64_t& address) const;
+    bool ResolveDynamicSymbol(uint64_t moduleHandle, const std::string& symbol, uint64_t& address);
+    uint64_t AllocateDynamicHleStub(const std::string& nid);
+    std::unordered_map<std::string, uint64_t> dynamicHleStubByNid_;
+    std::unordered_set<uint64_t> dynamicHleStubPages_;
+    uint64_t nextDynamicHleSlot_ = 0;
 
     std::shared_ptr<std::atomic_bool> BeginRun();
     RuntimeExecutionResult ExecuteReserved(const std::string& ebootPath,

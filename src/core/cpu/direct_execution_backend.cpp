@@ -5,6 +5,7 @@
 #include "../../logging/log.h"
 #include "../../hle/hle_dispatch.h"
 #include "../../hle/hle_diagnostics.h"
+#include "../../hle/dynamic_hle_stubs.h"
 #include <stdexcept>
 #include <iomanip>
 #include <sstream>
@@ -105,6 +106,7 @@ DirectExecutionBackend::~DirectExecutionBackend() {
 
 void DirectExecutionBackend::BuildImportStubMap(const std::unordered_map<uint64_t, std::string>& importStubs, HLE::Generation generation) {
     importStubMap_.clear();
+    currentGeneration_ = generation;
     for (const auto& [addr, nid] : importStubs) {
         HLE::ExportedFunction exportFunc;
         if (moduleManager_->TryGetExport(nid, generation, exportFunc)) {
@@ -342,14 +344,33 @@ LONG DirectExecutionBackend::HandleException(PEXCEPTION_POINTERS exceptionInfo) 
     // Is it an import stub trap? (We use UD2: 0x0F 0x0B which throws EXCEPTION_ILLEGAL_INSTRUCTION)
     // Or int 3 (0xCC) which throws EXCEPTION_BREAKPOINT
     if (code == EXCEPTION_ILLEGAL_INSTRUCTION || code == EXCEPTION_BREAKPOINT) {
-        auto it = importStubMap_.find(rip);
+        HLE::ExportedFunction resolvedExport;
+        const HLE::ExportedFunction* exportPtr = nullptr;
+        const auto it = importStubMap_.find(rip);
         if (it != importStubMap_.end()) {
+            exportPtr = &it->second;
+        } else if (HLE::DynamicHleStubs::InRange(rip)) {
+            std::string dynamicNid;
+            if (HLE::DynamicHleStubs::Instance().TryGetNid(rip, dynamicNid)) {
+                if (moduleManager_ &&
+                    moduleManager_->TryGetExport(dynamicNid, currentGeneration_, resolvedExport)) {
+                    exportPtr = &resolvedExport;
+                } else {
+                    resolvedExport.nid = dynamicNid;
+                    resolvedExport.name = "<unresolved>";
+                    resolvedExport.libraryName = "<unknown library>";
+                    resolvedExport.generation = currentGeneration_;
+                    exportPtr = &resolvedExport;
+                }
+            }
+        }
+        if (exportPtr != nullptr) {
             if (cancellationToken_ && cancellationToken_->load(std::memory_order_acquire)) {
                 return complete(
                     HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_CANCELED,
                     CpuExitReason::CooperativeCancellation);
             }
-            const auto& exportFunc = it->second;
+            const auto& exportFunc = *exportPtr;
 
             // Sync host registers into CpuContext
             SyncContextFromHost(exceptionInfo->ContextRecord, *currentContext_);

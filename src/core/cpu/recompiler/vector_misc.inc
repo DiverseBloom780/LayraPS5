@@ -983,6 +983,19 @@ bool ExecuteVectorMisc(ExecutionState* state, const DecodedInstruction* ins) {
         if (!zeroHigh) std::memcpy(result.data() + 16, sourceLane(highSelector), 16);
         break;
     }
+    case VectorMiscOp::Pmovmskb: {
+        // PMOVMSKB/VPMOVMSKB collect the high bit of each source byte into a
+        // 32-bit GPR mask. The 32-bit write zero-extends into the full GPR.
+        const GuestOperand& source = ins->operands[1];
+        const size_t bytes = source.kind == OperandKind::Ymm ? 32u : 16u;
+        VectorBytes value{};
+        if (!readSource(source, bytes, value)) return false;
+        uint64_t mask = 0;
+        for (size_t i = 0; i < bytes; ++i) {
+            if ((value[i] & 0x80u) != 0) mask |= uint64_t{1} << i;
+        }
+        return WriteScalarValue(state, ins, ins->operands[0], 32, mask);
+    }
     case VectorMiscOp::None:
         return false;
     }

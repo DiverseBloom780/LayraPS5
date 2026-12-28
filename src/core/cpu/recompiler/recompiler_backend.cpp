@@ -5,6 +5,7 @@
 #include "../../../hle/hle_dispatch.h"
 #include "../../../hle/hle_diagnostics.h"
 #include "../../../hle/guest_thread_execution.h"
+#include "../../../hle/dynamic_hle_stubs.h"
 
 #include <algorithm>
 #include <array>
@@ -152,6 +153,87 @@ bool RecompilerBackend::TryExecute(
         return true;
     };
 
+    // Runs one resolved HLE export at a stub boundary. Returns 0 to continue
+    // the block loop, 1 when the dispatch returned true, and 2 when it failed.
+    const auto invokeExport = [&](const HLE::ExportedFunction& exportFunction) -> int {
+        SyncToContext(state);
+        const uint64_t callerRip = state.rip;
+        const auto hleStarted = std::chrono::steady_clock::now();
+        if (state.observer) {
+            state.observer->OnHleCallBegin(callerRip, exportFunction.libraryName,
+                exportFunction.name, exportFunction.nid, state.guestThreadId);
+        }
+        context.diagnosticInstructionCount = executedInstructions;
+        context.diagnosticThreadId = state.guestThreadId;
+        const auto invocation = HLE::InvokeHleHandler(exportFunction, context);
+        if (state.observer) {
+            const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - hleStarted).count();
+            state.observer->OnHleCallEnd(context.GetReg(HLE::CpuRegister::Rax),
+                invocation.threw, static_cast<uint64_t>(elapsed));
+        }
+        if (invocation.threw) {
+            HLE::HleDiagnostics::Write(HLE::HleDiagnostic::HandlerFailure,
+                "Handler " + exportFunction.libraryName + "!" + exportFunction.name +
+                " (NID " + exportFunction.nid + ") threw: " + invocation.error, true);
+            if (executionOptions.unsupportedOperationObserved)
+                executionOptions.unsupportedOperationObserved->store(true, std::memory_order_release);
+        } else {
+            const uint64_t returned = context.GetReg(HLE::CpuRegister::Rax);
+            if (returned == static_cast<uint64_t>(static_cast<int32_t>(
+                    HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_IMPLEMENTED))) {
+                HLE::HleDiagnostics::Write(HLE::HleDiagnostic::Unsupported,
+                    "Unsupported HLE export " + exportFunction.libraryName + "!" +
+                    exportFunction.name + " (NID " + exportFunction.nid + ").");
+                if (executionOptions.unsupportedOperationObserved)
+                    executionOptions.unsupportedOperationObserved->store(true, std::memory_order_release);
+            } else if (returned == static_cast<uint64_t>(static_cast<int32_t>(
+                    HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT))) {
+                HLE::HleDiagnostics::Write(HLE::HleDiagnostic::InvalidGuestPointer,
+                    "HLE export " + exportFunction.libraryName + "!" + exportFunction.name +
+                    " (NID " + exportFunction.nid + ") reported a guest memory fault.");
+            }
+        }
+
+        // A fatal HLE request must terminate the entry before the guest
+        // executes any instruction after the noreturn call (commonly UD2).
+        if (context.WasEntryExitRequested()) {
+            const int32_t exitCode = context.EntryExitCode();
+            context.ClearEntryExitRequest();
+            if (executionOptions.exitReason)
+                executionOptions.exitReason->store(CpuExitReason::GuestRequestedExit,
+                    std::memory_order_release);
+            outResult = static_cast<HLE::OrbisGen2Result>(exitCode);
+            return 1;
+        }
+
+        // A thread-exit export can request termination by pointing RIP at the
+        // host return sentinel. Do not unwind that request through the normal
+        // call-stack return path; the loop will observe the stub and finish
+        // the dispatch with the value the export placed in RAX.
+        if (context.rip == kReturnToHostStub) {
+            SyncFromContext(context, state);
+            state.returned = false;
+            return 0;
+        }
+
+        // The guest reached the stub through its normal call ABI, so the top of
+        // the guest stack is the return address. Pop it exactly as the native
+        // backend's trap handler does.
+        const uint64_t stackPointer = context.GetReg(HLE::CpuRegister::Rsp);
+        uint64_t returnAddress = 0;
+        if (!context.TryReadUInt64(stackPointer, returnAddress)) {
+            fail("HLE return address could not be read from guest stack at " +
+                 RipText(stackPointer), CpuExitReason::GuestException);
+            return 2;
+        }
+        context.SetReg(HLE::CpuRegister::Rsp, stackPointer + sizeof(uint64_t));
+        context.rip = returnAddress;
+        SyncFromContext(context, state);
+        state.returned = false;
+        return 0;
+    };
+
     while (true) {
         if (executionOptions.IsCancellationRequested() || context.IsCancellationRequested()) {
             if (executionOptions.exitReason)
@@ -178,82 +260,48 @@ bool RecompilerBackend::TryExecute(
         const auto resolvedImport = inStubRange
             ? resolvedImports.find(state.rip) : resolvedImports.end();
         if (resolvedImport != resolvedImports.end()) {
-            SyncToContext(state);
-            const HLE::ExportedFunction& exportFunction = resolvedImport->second;
-            const uint64_t callerRip = state.rip;
-            const auto hleStarted = std::chrono::steady_clock::now();
-            if (state.observer) {
-                state.observer->OnHleCallBegin(callerRip, exportFunction.libraryName,
-                    exportFunction.name, exportFunction.nid, state.guestThreadId);
-            }
-            context.diagnosticInstructionCount = executedInstructions;
-            context.diagnosticThreadId = state.guestThreadId;
-            const auto invocation = HLE::InvokeHleHandler(exportFunction, context);
-            if (state.observer) {
-                const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
-                    std::chrono::steady_clock::now() - hleStarted).count();
-                state.observer->OnHleCallEnd(context.GetReg(HLE::CpuRegister::Rax),
-                    invocation.threw, static_cast<uint64_t>(elapsed));
-            }
-            if (invocation.threw) {
-                HLE::HleDiagnostics::Write(HLE::HleDiagnostic::HandlerFailure,
-                    "Handler " + exportFunction.libraryName + "!" + exportFunction.name +
-                    " (NID " + exportFunction.nid + ") threw: " + invocation.error, true);
+            const int outcome = invokeExport(resolvedImport->second);
+            if (outcome == 1) return true;
+            if (outcome == 2) return false;
+            continue;
+        }
+
+        // Dynamic HLE stubs are allocated on demand by sceKernelDlsym for
+        // registered exports that the image never imported.
+        if (HLE::DynamicHleStubs::InRange(state.rip)) {
+            std::string dynamicNid;
+            if (HLE::DynamicHleStubs::Instance().TryGetNid(state.rip, dynamicNid)) {
+                HLE::ExportedFunction dynamicExport;
+                if (moduleManager_ &&
+                    moduleManager_->TryGetExport(dynamicNid, generation, dynamicExport)) {
+                    const int outcome = invokeExport(dynamicExport);
+                    if (outcome == 1) return true;
+                    if (outcome == 2) return false;
+                    continue;
+                }
+                // The stub has no handler for this generation: report it like
+                // an unresolved import instead of executing past UD2.
+                SyncToContext(state);
+                context.SetReturn(HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_FOUND);
                 if (executionOptions.unsupportedOperationObserved)
                     executionOptions.unsupportedOperationObserved->store(true, std::memory_order_release);
-            } else {
-                const uint64_t returned = context.GetReg(HLE::CpuRegister::Rax);
-                if (returned == static_cast<uint64_t>(static_cast<int32_t>(
-                        HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_IMPLEMENTED))) {
-                    HLE::HleDiagnostics::Write(HLE::HleDiagnostic::Unsupported,
-                        "Unsupported HLE export " + exportFunction.libraryName + "!" +
-                        exportFunction.name + " (NID " + exportFunction.nid + ").");
-                    if (executionOptions.unsupportedOperationObserved)
-                        executionOptions.unsupportedOperationObserved->store(true, std::memory_order_release);
-                } else if (returned == static_cast<uint64_t>(static_cast<int32_t>(
-                        HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT))) {
-                    HLE::HleDiagnostics::Write(HLE::HleDiagnostic::InvalidGuestPointer,
-                        "HLE export " + exportFunction.libraryName + "!" + exportFunction.name +
-                        " (NID " + exportFunction.nid + ") reported a guest memory fault.");
+                const uint64_t stackPointer = context.GetReg(HLE::CpuRegister::Rsp);
+                uint64_t returnAddress = 0;
+                if (!context.TryReadUInt64(stackPointer, returnAddress)) {
+                    return fail("Unresolved dynamic HLE stub has no readable guest return address at " +
+                                RipText(stackPointer), CpuExitReason::GuestException);
                 }
-            }
-
-            // A fatal HLE request must terminate the entry before the guest
-            // executes any instruction after the noreturn call (commonly UD2).
-            if (context.WasEntryExitRequested()) {
-                const int32_t exitCode = context.EntryExitCode();
-                context.ClearEntryExitRequest();
-                if (executionOptions.exitReason)
-                    executionOptions.exitReason->store(CpuExitReason::GuestRequestedExit,
-                        std::memory_order_release);
-                outResult = static_cast<HLE::OrbisGen2Result>(exitCode);
-                return true;
-            }
-
-            // A thread-exit export can request termination by pointing RIP at
-            // the host return sentinel. Do not unwind that request through the
-            // normal call-stack return path; the loop will observe the stub and
-            // finish the dispatch with the value the export placed in RAX.
-            if (context.rip == kReturnToHostStub) {
+                HLE::HleDiagnostics::Write(HLE::HleDiagnostic::ImportResolution,
+                    "Unresolved dynamic HLE stub hit: NID '" + dynamicNid +
+                    "' return=" + RipText(returnAddress) +
+                    " instructions=" + std::to_string(executedInstructions) +
+                    " thread=" + std::to_string(state.guestThreadId) + ".");
+                context.SetReg(HLE::CpuRegister::Rsp, stackPointer + sizeof(uint64_t));
+                context.rip = returnAddress;
                 SyncFromContext(context, state);
                 state.returned = false;
                 continue;
             }
-
-            // The guest reached the stub through its normal call ABI, so the
-            // top of the guest stack is the return address. Pop it exactly as
-            // the native backend's trap handler does.
-            const uint64_t stackPointer = context.GetReg(HLE::CpuRegister::Rsp);
-            uint64_t returnAddress = 0;
-            if (!context.TryReadUInt64(stackPointer, returnAddress)) {
-                return fail("HLE return address could not be read from guest stack at " +
-                            RipText(stackPointer), CpuExitReason::GuestException);
-            }
-            context.SetReg(HLE::CpuRegister::Rsp, stackPointer + sizeof(uint64_t));
-            context.rip = returnAddress;
-            SyncFromContext(context, state);
-            state.returned = false;
-            continue;
         }
 
         const auto unresolvedImport = inStubRange
