@@ -3550,6 +3550,7 @@ void TestRecompilerProductionGuestIntegration() {
             auto runtime = makeRuntime(makeRegistry(false));
             Require(runtime->GetCpuBackend() == Cpu::CpuBackendKind::Recompiler,
                 "runtime did not default to the dynamic recompiler");
+            Layra::Logging::Log::Instance().Clear();
             const auto result = runtime->RunDetailed(ebootPath.string());
             Require(runtime->LastBackendName() == "AsmJitRecompiler_x64",
                 "production guest did not execute through the recompiler (backend '" +
@@ -3568,6 +3569,35 @@ void TestRecompilerProductionGuestIntegration() {
             Require(memory->TryRead(resolvedResult, reinterpret_cast<uint8_t*>(&resolvedValue),
                         sizeof(resolvedValue)) && resolvedValue == 0x2A,
                 "resolved import value was lost before the unresolved import ran");
+            size_t setupWarnings = 0;
+            size_t unresolvedHits = 0;
+            size_t backendSetupWarnings = 0;
+            for (const auto& entry : Layra::Logging::Log::Instance().Snapshot()) {
+                if (entry.message.find("Import setup warning") != std::string::npos &&
+                    entry.message.find(unresolvedNid) != std::string::npos) {
+                    ++setupWarnings;
+                    Require(entry.level == Layra::Logging::LogLevel::Warning &&
+                            entry.category == "LOADER" &&
+                            entry.message.find("module 'eboot.bin'") != std::string::npos &&
+                            entry.message.find("not an unresolved import hit") != std::string::npos,
+                        "unresolved import setup warning was not labelled clearly: " + entry.message);
+                }
+                if (entry.message.find("Unresolved import hit: NID '" + unresolvedNid + "'") !=
+                    std::string::npos) {
+                    ++unresolvedHits;
+                }
+                if (entry.message.find("Unresolved import NID") != std::string::npos) {
+                    ++backendSetupWarnings;
+                }
+            }
+            Require(setupWarnings == 1,
+                "expected one unresolved import setup warning for the module/NID, got " +
+                    std::to_string(setupWarnings));
+            Require(unresolvedHits == 1,
+                "expected one unresolved import hit log entry, got " +
+                    std::to_string(unresolvedHits));
+            Require(backendSetupWarnings == 0,
+                "per-dispatch unresolved import setup warnings were still logged");
         }
 
         // --- Positive production path: loader relocations, HLE registry,

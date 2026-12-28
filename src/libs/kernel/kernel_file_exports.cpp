@@ -5,6 +5,7 @@
 #include "guest_filesystem.h"
 #include "../../logging/log.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -224,6 +225,46 @@ int KernelFileExports::KernelRead(CpuContext& ctx, GuestFileSystem& files) {
 
 namespace {
 
+constexpr size_t kMaxGuestWriteLogBytes = 512;
+
+std::string EscapeGuestWriteText(const uint8_t* data, size_t count) {
+    static constexpr char kHexDigits[] = "0123456789abcdef";
+    std::string escaped;
+    escaped.reserve(count);
+    for (size_t index = 0; index < count; ++index) {
+        const uint8_t byte = data[index];
+        switch (byte) {
+        case '\\': escaped += "\\\\"; break;
+        case '"': escaped += "\\\""; break;
+        case '\n': escaped += "\\n"; break;
+        case '\r': escaped += "\\r"; break;
+        case '\t': escaped += "\\t"; break;
+        default:
+            if (byte >= 0x20 && byte <= 0x7e) {
+                escaped.push_back(static_cast<char>(byte));
+            } else {
+                escaped += "\\x";
+                escaped.push_back(kHexDigits[byte >> 4]);
+                escaped.push_back(kHexDigits[byte & 0x0f]);
+            }
+            break;
+        }
+    }
+    return escaped;
+}
+
+void LogGuestWrite(int32_t handle, const std::vector<uint8_t>& buffer, size_t count) {
+    if (handle != 1 && handle != 2) return;
+    const size_t shown = (std::min)(count, kMaxGuestWriteLogBytes);
+    std::string message = "Guest write fd=" + std::to_string(handle) +
+        " bytes=" + std::to_string(count) +
+        " text=\"" + EscapeGuestWriteText(buffer.data(), shown) + "\"";
+    if (count > shown) {
+        message += " truncated=1 shown_bytes=" + std::to_string(shown);
+    }
+    LOG_INFO("GUEST_WRITE", message);
+}
+
 int WriteGuest(CpuContext& ctx, GuestFileSystem& files, bool consoleDescriptors) {
     const int32_t handle = static_cast<int32_t>(ctx[CpuRegister::Rdi]);
     const uint64_t bufferAddress = ctx[CpuRegister::Rsi];
@@ -248,6 +289,7 @@ int WriteGuest(CpuContext& ctx, GuestFileSystem& files, bool consoleDescriptors)
     if (!ctx.Memory().TryRead(bufferAddress, buffer.data(), count)) {
         return Fail(ctx, EFAULT);
     }
+    LogGuestWrite(handle, buffer, count);
     if (console) {
         // Guest stdout/stderr goes directly to the host streams so guest libc
         // messages are visible in the same output as emulator diagnostics.

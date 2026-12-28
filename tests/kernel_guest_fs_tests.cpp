@@ -7,6 +7,7 @@
 #include "hle/module_manager.h"
 #include "libs/kernel/guest_filesystem.h"
 #include "libs/kernel/kernel_file_exports.h"
+#include "logging/log.h"
 
 #include <cerrno>
 #include <algorithm>
@@ -139,12 +140,13 @@ void TestGuestFileExports() {
     const char* nidWrite = "4wSze92BhLI";
     const char* nidPosixOpen = "6c3rCVE-fTU";
     const char* nidPosixWrite = "FxVZqBAA7ks";
+    const char* nidWritePosix = "FN4gaPmuFV8";
     const char* nidMkdir = "1-LFLmRFxxM";
     const char* nidRmdir = "naInUjYt3so";
     const char* nidUnlink = "AUXVxWeJU-A";
     const char* nidRename = "52NcYU9+lEo";
     for (const char* nid : {nidOpen, nidClose, nidStat, nidFstat, nidRead, nidLseek,
-            nidLseekPosix, nidWrite, nidPosixOpen, nidPosixWrite, nidMkdir, nidRmdir,
+            nidLseekPosix, nidWrite, nidPosixOpen, nidPosixWrite, nidWritePosix, nidMkdir, nidRmdir,
             nidUnlink, nidRename}) {
         HLE::ExportedFunction function;
         Require(manager.TryGetExport(nid, HLE::Generation::Gen5, function),
@@ -368,6 +370,53 @@ void TestGuestFileExports() {
     SetArgs(context, posixFd);
     result = Invoke(manager, nidClose, context);
     Require(!result.threw && result.guestRax == 0, "posix descriptor close failed");
+
+    auto& log = Layra::Logging::Log::Instance();
+    log.Clear();
+    const std::string shortGuestText = std::string("line1\n") + static_cast<char>(0x01) + "tail";
+    Require(memory.TryWrite(kBuffer,
+            reinterpret_cast<const uint8_t*>(shortGuestText.data()), shortGuestText.size()),
+            "could not prepare guest diagnostic write buffer");
+    SetArgs(context, 2, kBuffer, shortGuestText.size());
+    result = Invoke(manager, nidPosixWrite, context);
+    Require(!result.threw && result.guestRax == shortGuestText.size(),
+            "_write to fd 2 did not report the diagnostic byte count");
+    bool sawEscapedGuestWrite = false;
+    for (const auto& entry : log.Snapshot()) {
+        if (entry.category == "GUEST_WRITE" &&
+            entry.level == Layra::Logging::LogLevel::Info &&
+            entry.message.find("fd=2") != std::string::npos &&
+            entry.message.find("bytes=" + std::to_string(shortGuestText.size())) != std::string::npos &&
+            entry.message.find("text=\"line1\\n\\x01tail\"") != std::string::npos) {
+            sawEscapedGuestWrite = true;
+        }
+    }
+    Require(sawEscapedGuestWrite,
+            "_write diagnostic log did not escape newline and non-printable byte");
+
+    log.Clear();
+    std::string largeGuestText(512, 'A');
+    largeGuestText += "TAIL";
+    Require(memory.TryWrite(kBuffer,
+            reinterpret_cast<const uint8_t*>(largeGuestText.data()), largeGuestText.size()),
+            "could not prepare large guest diagnostic buffer");
+    SetArgs(context, 1, kBuffer, largeGuestText.size());
+    result = Invoke(manager, nidWritePosix, context);
+    Require(!result.threw && result.guestRax == largeGuestText.size(),
+            "write to fd 1 did not report the diagnostic byte count");
+    bool sawTruncatedGuestWrite = false;
+    for (const auto& entry : log.Snapshot()) {
+        if (entry.category == "GUEST_WRITE" &&
+            entry.message.find("fd=1") != std::string::npos &&
+            entry.message.find("bytes=516") != std::string::npos &&
+            entry.message.find("text=\"" + std::string(512, 'A') + "\" truncated=1 shown_bytes=512") !=
+                std::string::npos &&
+            entry.message.find("TAIL") == std::string::npos) {
+            sawTruncatedGuestWrite = true;
+        }
+    }
+    Require(sawTruncatedGuestWrite,
+            "write diagnostic log did not cap text at 512 bytes and note truncation");
 
     Require(memory.TryWrite(kBuffer, reinterpret_cast<const uint8_t*>("fd2"), 3),
             "could not prepare guest stderr buffer");

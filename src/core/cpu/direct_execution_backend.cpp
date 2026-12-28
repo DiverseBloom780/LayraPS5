@@ -120,10 +120,6 @@ void DirectExecutionBackend::BuildImportStubMap(const std::unordered_map<uint64_
             unresolved.libraryName = "<unknown library>";
             unresolved.generation = generation;
             importStubMap_[addr] = unresolved;
-            HLE::HleDiagnostics::Write(HLE::HleDiagnostic::ImportResolution,
-                "Unresolved import NID '" + nid + "' for requested generation " +
-                std::to_string(static_cast<uint32_t>(generation)) +
-                ". Library identity is not available in the current import table.");
         }
     }
 }

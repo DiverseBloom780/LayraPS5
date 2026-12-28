@@ -1237,12 +1237,13 @@ std::unordered_map<uint64_t, std::string> SelfLoader::ResolveAndPatchImportStubs
                             importedRelocations.push_back({target, nid, value, ImportResolutionKind::UnresolvedHle,
                                 sceLibrary, {}, type, symbolType, symbolBinding, symbolWeak,
                                 !symbolWeak, false, sceModule, sceLibrary});
-                            const std::string unresolvedKey = sceLibrary + "\n" + nid;
-                            const uint64_t occurrence = ++unresolvedCounts[unresolvedKey];
+                            // Dedupe by module (this call resolves one module) and NID:
+                            // one setup warning per run per module+NID, separate from hits.
+                            const uint64_t occurrence = ++unresolvedCounts[nid];
                             if (occurrence == 1) {
-                                LOG_WARNING("LOADER", "Unresolved import in module '" + moduleName + "': symbol '" + nid +
-                                    "' has no verified library-qualified identity and is not registered with HLE; target=0x" +
-                                    std::to_string(target) + ".");
+                                LOG_WARNING("LOADER", "Import setup warning: module '" + moduleName + "' NID '" + nid +
+                                    "' has no registered HLE export and uses guest stub 0x" + std::to_string(value) +
+                                    ". This is a setup warning, not an unresolved import hit.");
                             }
                         }
                     }
@@ -1316,8 +1317,8 @@ std::unordered_map<uint64_t, std::string> SelfLoader::ResolveAndPatchImportStubs
             (void)key;
             total += count;
         }
-        LOG_WARNING("LOADER", "Unresolved imports: " + std::to_string(total) + " relocation(s), " +
-            std::to_string(unresolvedCounts.size()) + " unique library/NID pair(s), " +
+        LOG_WARNING("LOADER", "Import setup summary: " + std::to_string(total) + " unresolved relocation(s), " +
+            std::to_string(unresolvedCounts.size()) + " unique NID(s), " +
             std::to_string(symbolCache.size()) + " symbol(s) cached.");
     }
 

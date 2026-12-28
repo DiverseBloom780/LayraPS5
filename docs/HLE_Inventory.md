@@ -518,6 +518,13 @@ Tests: `LayraPS5HleTests.exe exports` includes the updated 0-based key cases. Bu
 
 Tests: `LayraPS5HleTests.exe trace-ring` passes; Release build of `LayraPS5HleTests` and `LayraPS5` passes. No retail software was run.
 
+## Cycle 21 additions (setup warning dedupe, guest write capture, Beast xref blocked)
+
+- Unresolved import setup warnings now come from the loader once per run per module+NID and use the label `Import setup warning: module '...' NID '...' ... This is a setup warning, not an unresolved import hit.` The recompiler and direct-execution backends no longer log per-dispatch `Unresolved import NID ...` setup lines. Actual unresolved hits still log `Unresolved import hit: NID ...` and still count in the launch summary; `TestRecompilerProductionGuestIntegration` checks one setup warning, one hit, and no per-dispatch setup line across initializer and entry dispatches.
+- Guest writes to fd 1 and 2 through `_write` (`FxVZqBAA7ks`) and `write` (`FN4gaPmuFV8`) now log `GUEST_WRITE` diagnostic evidence with `fd`, `bytes`, and `text="..."`. Text is escaped (`\n`, `\r`, `\t`, `\\`, `\"`, and `\xNN` for non-printable bytes), capped at the first 512 input bytes, and marked `truncated=1 shown_bytes=512` when longer. `LayraPS5GuestFsAbiTests` checks a string with a newline and `0x01` byte, plus a 516-byte write with a dropped tail.
+- Beast `PPSA29344` global `0x80933F900` xref and `[rdi+0x10]` at fault RIP `0x80012668c`: static analysis is still blocked because `F:/PS5/PPSA29344-app0/eboot.bin` is not present in this environment. No xref, object-type, or init-path evidence is recorded yet.
+- `sceNetEpollControl` (`ZVw46bsasAk`) remains unimplemented by request; its documented shape in Cycle 20 is unchanged until a log reaches the call.
+
 ## Licensing
 
 LayraPS5 source files retain their `GPL-2.0-or-later` notices. SharpEmu was used as a local architectural and symbol-reference source; Phase 2 changes do not copy SharpEmu implementation bodies. Keep attribution and license headers intact if future work ports any implementation details.

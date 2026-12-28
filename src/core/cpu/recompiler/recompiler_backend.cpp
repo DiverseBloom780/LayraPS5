@@ -124,8 +124,6 @@ bool RecompilerBackend::TryExecute(
             resolvedImports.emplace(address, std::move(exportFunction));
         } else {
             unresolvedImports.emplace(address, nid);
-            HLE::HleDiagnostics::Write(HLE::HleDiagnostic::ImportResolution,
-                "Unresolved import NID '" + nid + "' at guest stub " + RipText(address) + ".");
         }
     }
 
