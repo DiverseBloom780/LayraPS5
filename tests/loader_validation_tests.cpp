@@ -1194,6 +1194,36 @@ void TestModuleInitializerCrossModuleHleDispatch() {
     std::filesystem::remove_all(root, ignored);
 }
 
+void TestDependencyFilenameSuffixResolution() {
+    using Runtime::ExecutionOutcome;
+    const auto root = std::filesystem::current_path() / "layra_dependency_prx_suffix";
+    std::error_code ignored;
+    std::filesystem::remove_all(root, ignored);
+    std::filesystem::create_directories(root / "prx");
+    try {
+        // PPSA14240 requests libRenoirCore.PS5 while the file on disk is
+        // prx/librenoircore.ps5.prx. The requested name already has an
+        // extension, so .prx must be appended regardless of that extension.
+        constexpr const char* kDependencyExport = "zr094EQ39Ww";
+        WriteMultiModuleFixture(root / "prx" / "librenoircore.ps5.prx",
+            MakeGuestModuleElf({{}, kDependencyExport, {}, false, 1}));
+        const auto mainPath = root / "eboot.bin";
+        WriteMultiModuleFixture(mainPath, MakeGuestModuleElf(
+            {{"libRenoirCore.PS5"}, {}, {kDependencyExport, "WB66evu8bsU"}, true, 0}));
+        auto runtime = Runtime::LayraRuntime::CreateDefault();
+        runtime->SetModuleSearchPaths({root.string()});
+        const auto result = runtime->RunDetailed(mainPath.string());
+        Require(result.outcome == ExecutionOutcome::GuestReturned,
+            "dependency with a .PS5 extension did not resolve to the .prx file: " +
+                result.diagnostic);
+        runtime.reset();
+    } catch (...) {
+        std::filesystem::remove_all(root, ignored);
+        throw;
+    }
+    std::filesystem::remove_all(root, ignored);
+}
+
 void TestGuestLibcPrxLoading() {
     using Runtime::ExecutionOutcome;
     using Loader::GuestModuleState;
@@ -3995,7 +4025,7 @@ void TestDirectMemoryResetBetweenRuns() {
                 };
                 if (firstRun) {
                     // Fill the whole 16 GiB direct pool, then confirm the next
-                    // allocation fails with no space (0x8002000C).
+                    // allocation fails with TRY_AGAIN (0x80020023).
                     results.run1First = invoke(0x400000000ULL);
                     results.run1Second = invoke(0x20c000ULL);
                     results.calls += 2;
@@ -4012,8 +4042,8 @@ void TestDirectMemoryResetBetweenRuns() {
             "first direct-memory run did not complete: " + first.diagnostic);
         Require(results.run1First == 0,
             "first-run full direct allocation failed: " + std::to_string(results.run1First));
-        Require(results.run1Second == 0x8002000CULL,
-            "first-run second allocation did not report no space: " + std::to_string(results.run1Second));
+        Require(results.run1Second == 0xFFFFFFFF80020023ULL,
+            "first-run second allocation did not report TRY_AGAIN: " + std::to_string(results.run1Second));
         installHook(false);
         const auto second = runtime->RunDetailed(path.string());
         Require(second.outcome == ExecutionOutcome::GuestReturned && !results.threw && results.calls == 3,
@@ -4135,6 +4165,7 @@ int main(int argc, char** argv) {
             TestMultiModuleGuestExecution();
             TestModuleInitializerCrossModuleHleDispatch();
             TestDependencyFailureRollback();
+            TestDependencyFilenameSuffixResolution();
             TestRepeatedRuntimeTlsStartupAndTeardown();
             std::cout << "LayraPS5 synthetic multi-module guest tests passed.\n";
             return 0;

@@ -387,7 +387,7 @@ bool NativeVirtualMemory::Reserve(uint64_t virtualAddress, uint64_t memorySize) 
     current = regions_.upper_bound(start);
     if (current != regions_.end()) {
         auto previous = std::prev(current);
-        if (previous->second.region.reserved &&
+        if (previous->second.region.reserved && current->second.region.reserved &&
             previous->first + previous->second.region.memorySize == current->first) {
             VirtualMemoryRegion merged = previous->second.region;
             merged.memorySize += current->second.region.memorySize;

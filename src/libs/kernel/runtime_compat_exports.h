@@ -3682,11 +3682,32 @@ inline int ReserveVirtualRange(CpuContext& ctx) {
     if (alignment == 0) alignment = 0x4000;
     if (alignment < 0x4000) alignment = 0x4000;
     const bool fixed = (flags & 0x0010u) != 0;
+    const bool noOverwrite = (flags & 0x0080u) != 0;
     uint64_t selected = 0;
     if (fixed) {
         if (requested == 0 || (requested & (alignment - 1)) != 0 ||
             length > UINT64_MAX - requested) return Detail::Invalid(ctx);
         selected = requested;
+        if (!noOverwrite) {
+            // A fixed reservation without SCE_KERNEL_MAP_NO_OVERWRITE (0x80)
+            // replaces overlapping guest regions. SharpEmu
+            // BackedMappings.cs:648-695, Kyty memory.cpp:2517-2570 and shadPS4
+            // vm_map.cpp:292-309 all allow the replacement.
+            const uint64_t selectedEnd = selected + length;
+            const auto regions = ctx.Memory().SnapshotRegions();
+            for (const auto& region : regions) {
+                if (region.memorySize == 0 || region.virtualAddress > UINT64_MAX - region.memorySize) continue;
+                const uint64_t regionStart = region.virtualAddress;
+                const uint64_t regionEnd = regionStart + region.memorySize;
+                if (regionEnd <= selected || regionStart >= selectedEnd) continue;
+                const uint64_t overlapStart = (std::max)(regionStart, selected);
+                const uint64_t overlapEnd = (std::min)(regionEnd, selectedEnd);
+                if (overlapEnd > overlapStart &&
+                    !ctx.Memory().Unmap(overlapStart, overlapEnd - overlapStart)) {
+                    return ctx.SetReturn(static_cast<int>(static_cast<int32_t>(0x8002000C)));
+                }
+            }
+        }
     } else {
         selected = FindFreeGuestRange(ctx, requested, length, alignment);
         if (selected == 0) {
@@ -4511,7 +4532,9 @@ inline int AllocateImpl(CpuContext& ctx, const char* operation, uint64_t length,
     {
         std::lock_guard<std::mutex> lock(PoolMutex());
         if (!TryAllocateLocked(searchStart, searchEnd, length, alignment, memoryType, selected)) {
-            return Fail(ctx, kNoSpace);
+            // SharpEmu, shadPS4 and Kyty report TRY_AGAIN when the direct
+            // memory pool has no fitting range, not NO_SPACE.
+            return ctx.SetReturn(OrbisGen2Result::ORBIS_GEN2_ERROR_TRY_AGAIN);
         }
     }
     const bool trace = Detail::DirectTraceEnabled();
@@ -5607,6 +5630,24 @@ inline int AjmFinalize(CpuContext& ctx) {
     return 0;
 }
 
+inline int AjmBatchInitialize(CpuContext& ctx) {
+    // SharpEmu AjmExports.cs AjmBatchInitialize: write the 40-byte batch info
+    // block {buffer@0, offset@8, size@16, last_good_job@24,
+    // last_good_job_ra@32}. Null buffer or info returns INVALID_PARAMETER.
+    const uint64_t bufferAddress = ctx[CpuRegister::Rdi];
+    const uint64_t bufferSize = ctx[CpuRegister::Rsi];
+    const uint64_t infoAddress = ctx[CpuRegister::Rdx];
+    if (bufferAddress == 0 || infoAddress == 0)
+        return ctx.SetReturn(kAjmErrorInvalidParameter);
+    uint8_t info[40]{};
+    std::memcpy(info, &bufferAddress, sizeof(bufferAddress));
+    std::memcpy(info + 16, &bufferSize, sizeof(bufferSize));
+    if (!Detail::Write(ctx, infoAddress, info, sizeof(info)))
+        return ctx.SetReturn(kAjmErrorInvalidParameter);
+    ctx.SetReg(CpuRegister::Rax, 0);
+    return 0;
+}
+
 inline int AmprCommandBufferConstructor(CpuContext& ctx) {
     // SharpEmu AmprExports.cs: clear the 0x18-byte command buffer header.
     const uint64_t commandBuffer = ctx[CpuRegister::Rdi];
@@ -6012,6 +6053,7 @@ inline void Register(ModuleManager& manager) {
     manager.RegisterExport({"Q3dyFuwGn64", "sceAjmModuleRegister", "libSceAjm", Generation::Gen5, AjmModuleRegister});
     manager.RegisterExport({"Wi7DtlLV+KI", "sceAjmModuleUnregister", "libSceAjm", Generation::Gen5, AjmModuleUnregister});
     manager.RegisterExport({"MHur6qCsUus", "sceAjmFinalize", "libSceAjm", Generation::Gen5, AjmFinalize});
+    manager.RegisterExport({"MmpF1XsQiHw", "sceAjmBatchInitialize", "libSceAjm", Generation::Gen5, AjmBatchInitialize});
     manager.RegisterExport({"8aI7R7WaOlc", "sceAmprCommandBufferConstructor", "libSceAmpr", Generation::Gen5, AmprCommandBufferConstructor});
     manager.RegisterExport({"a8uLzYY--tM", "sceAmprAprCommandBufferConstructor", "libSceAmpr", Generation::Gen5, AmprAprCommandBufferConstructor});
     manager.RegisterExport({"N-FSPA4S3nI", "sceAmprCommandBufferSetBuffer", "libSceAmpr", Generation::Gen5, AmprCommandBufferSetBuffer});

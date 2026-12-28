@@ -643,24 +643,42 @@ LayraRuntime::LoadedProcess LayraRuntime::LoadImage(const std::string& ebootPath
     auto findDependencyFile = [&](const std::string& name) -> std::optional<std::filesystem::path> {
         std::filesystem::path component;
         if (!dependencyComponent(name, component)) return std::nullopt;
-        std::vector<std::filesystem::path> candidates{component};
-        if (!component.has_extension()) {
-            // PS5 dependency lists mix file names (libfmod.prx) with module
-            // names (libfmod). Accept the conventional module suffixes.
-            for (const char* extension : {".prx", ".sprx", ".so"}) {
-                candidates.emplace_back(component.string() + extension);
-            }
+        const auto lowerCase = [](std::string value) {
+            std::transform(value.begin(), value.end(), value.begin(),
+                [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            return value;
+        };
+        std::vector<std::string> candidates{component.string()};
+        // PS5 dependency lists mix file names (libfmod.prx) with module names
+        // that carry a version suffix (libRenoirCore.PS5). Append the
+        // conventional module suffixes regardless of the existing extension.
+        for (const char* extension : {".prx", ".sprx", ".so"}) {
+            candidates.emplace_back(component.string() + extension);
         }
-        for (const auto& root : canonicalRoots) {
-            for (const auto& candidateName : candidates) {
-                const auto candidate = root / candidateName;
-                if (!fileSystem_->Exists(candidate.string())) continue;
-                std::error_code error;
-                const auto canonical = std::filesystem::canonical(candidate, error);
-                if (error || std::none_of(canonicalRoots.begin(), canonicalRoots.end(), [&](const auto& allowed) { return pathWithin(canonical, allowed); })) {
-                    return std::nullopt;
+        const auto accept = [&](const std::filesystem::path& candidate)
+            -> std::optional<std::filesystem::path> {
+            std::error_code error;
+            const auto canonical = std::filesystem::canonical(candidate, error);
+            if (error || std::none_of(canonicalRoots.begin(), canonicalRoots.end(), [&](const auto& allowed) { return pathWithin(canonical, allowed); })) {
+                return std::nullopt;
+            }
+            return canonical;
+        };
+        for (const auto& candidateName : candidates) {
+            const std::string wanted = lowerCase(candidateName);
+            for (const auto& root : canonicalRoots) {
+                const auto direct = root / candidateName;
+                if (fileSystem_->Exists(direct.string())) return accept(direct);
+                std::error_code iterateError;
+                std::filesystem::directory_iterator iterator(root, iterateError);
+                if (iterateError) continue;
+                for (const auto& entry : iterator) {
+                    std::error_code entryError;
+                    if (!entry.is_regular_file(entryError) || entryError) continue;
+                    if (lowerCase(entry.path().filename().string()) == wanted) {
+                        return accept(entry.path());
+                    }
                 }
-                return canonical;
             }
         }
         return std::nullopt;

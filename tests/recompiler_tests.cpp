@@ -4827,6 +4827,125 @@ void TestVexGaps() {
         Require(upperLow == 0 && upperHigh == 0,
                 "VHADDPD VEX.128 did not clear the upper YMM half");
     }
+    // vroundps VEX.128 imm8 downward rounding (exact PPSA03390 encoding).
+    {
+        Fixture f;
+        InstructionDecoder decoder;
+        DecodedInstruction ins;
+        std::string error;
+        f.WriteCode({0xC4,0xE3,0x79,0x08,0xC9,0x09, 0xC3}); // vroundps xmm1,xmm1,9; ret
+        Require(decoder.DecodeOne(*f.memory, kCode, ins, error),
+                "vroundps decode failed: " + error);
+        Require(ins.opcode == GuestOpcode::Roundps && ins.vex && ins.operandCount == 3 &&
+                ins.operands[0].kind == OperandKind::Xmm && ins.operands[0].reg == 1 &&
+                ins.operands[1].kind == OperandKind::Xmm && ins.operands[1].reg == 1 &&
+                ins.operands[2].kind == OperandKind::Immediate &&
+                ins.operands[2].immediate == 9,
+                "vroundps decoded wrong metadata");
+        f.context.SetXmmRegister(1, Dwords(FloatBits(1.9f), FloatBits(-1.9f)),
+                                    Dwords(FloatBits(2.5f), FloatBits(-2.5f)));
+        f.context.SetYmmUpper(1, 0xCCCCCCCCCCCCCCCCULL, 0xDDDDDDDDDDDDDDDDULL);
+        f.Run();
+        uint64_t low = 0, high = 0, upperLow = 0, upperHigh = 0;
+        f.context.GetXmmRegister(1, low, high);
+        f.context.GetYmmUpper(1, upperLow, upperHigh);
+        Require(low == Dwords(FloatBits(1.0f), FloatBits(-2.0f)) &&
+                high == Dwords(FloatBits(2.0f), FloatBits(-3.0f)),
+                "VROUNDPS imm8 downward rounding was wrong");
+        Require(upperLow == 0 && upperHigh == 0,
+                "VROUNDPS VEX.128 did not clear the upper YMM half");
+    }
+    // vroundps VEX.256 nearest-even immediate mode.
+    {
+        Fixture f;
+        f.context.SetXmmRegister(1, Dwords(FloatBits(2.5f), FloatBits(3.5f)),
+                                    Dwords(FloatBits(-2.5f), FloatBits(-3.5f)));
+        f.context.SetYmmUpper(1, Dwords(FloatBits(4.5f), FloatBits(-4.5f)),
+                                 Dwords(FloatBits(1.1f), FloatBits(-1.1f)));
+        f.WriteCode({0xC4,0xE3,0x7D,0x08,0xC9,0x08, 0xC3}); // vroundps ymm1,ymm1,8; ret
+        f.Run();
+        uint64_t low = 0, high = 0, upperLow = 0, upperHigh = 0;
+        f.context.GetXmmRegister(1, low, high);
+        f.context.GetYmmUpper(1, upperLow, upperHigh);
+        Require(low == Dwords(FloatBits(2.0f), FloatBits(4.0f)) &&
+                high == Dwords(FloatBits(-2.0f), FloatBits(-4.0f)) &&
+                upperLow == Dwords(FloatBits(4.0f), FloatBits(-4.0f)) &&
+                upperHigh == Dwords(FloatBits(1.0f), FloatBits(-1.0f)),
+                "VROUNDPS VEX.256 nearest-even rounding was wrong");
+    }
+    // vroundps memory source form with upward immediate mode.
+    {
+        Fixture f;
+        const float source[4] = {1.1f, -1.1f, 2.0f, 2.9f};
+        Require(f.memory->TryWrite(kData, reinterpret_cast<const uint8_t*>(source),
+                    sizeof(source)), "could not write VROUNDPS source");
+        f.context.SetReg(CpuRegister::Rax, kData);
+        f.context.SetXmmRegister(1, 0, 0);
+        f.WriteCode({0xC4,0xE3,0x79,0x08,0x08,0x0A, 0xC3}); // vroundps xmm1,[rax],0x0a; ret
+        f.Run();
+        uint64_t low = 0, high = 0;
+        f.context.GetXmmRegister(1, low, high);
+        Require(low == Dwords(FloatBits(2.0f), FloatBits(-1.0f)) &&
+                high == Dwords(FloatBits(2.0f), FloatBits(3.0f)),
+                "VROUNDPS memory upward rounding was wrong");
+    }
+    // vpermpd VEX.256 register form (exact PPSA07426 encoding). It aliases
+    // VPERMQ with 64-bit elements.
+    {
+        Fixture f;
+        InstructionDecoder decoder;
+        DecodedInstruction ins;
+        std::string error;
+        f.WriteCode({0xC4,0xE3,0xFD,0x01,0xED,0x50, 0xC3}); // vpermpd ymm5,ymm5,0x50; ret
+        Require(decoder.DecodeOne(*f.memory, kCode, ins, error),
+                "vpermpd decode failed: " + error);
+        Require(ins.opcode == GuestOpcode::VectorMisc && ins.vex &&
+                ins.vectorMisc == VectorMiscOp::VpermQ && ins.vectorElementBits == 64 &&
+                ins.operandCount == 3 &&
+                ins.operands[0].kind == OperandKind::Ymm && ins.operands[0].reg == 5 &&
+                ins.operands[1].kind == OperandKind::Ymm && ins.operands[1].reg == 5 &&
+                ins.operands[2].kind == OperandKind::Immediate &&
+                ins.operands[2].immediate == 0x50,
+                "vpermpd decoded wrong metadata");
+        f.context.SetXmmRegister(5, 10, 20);
+        f.context.SetYmmUpper(5, 30, 40);
+        f.Run();
+        uint64_t low = 0, high = 0, upperLow = 0, upperHigh = 0;
+        f.context.GetXmmRegister(5, low, high);
+        f.context.GetYmmUpper(5, upperLow, upperHigh);
+        Require(low == 10 && high == 10 && upperLow == 20 && upperHigh == 20,
+                "VPERMPD 0x50 did not select the requested qwords");
+    }
+    // vpermpd VEX.256 memory form (exact PPSA02113 encoding).
+    {
+        Fixture f;
+        InstructionDecoder decoder;
+        DecodedInstruction ins;
+        std::string error;
+        f.WriteCode({0xC4,0xC3,0xFD,0x01,0x07,0x4E, 0xC3}); // vpermpd ymm0,[r15],0x4e; ret
+        Require(decoder.DecodeOne(*f.memory, kCode, ins, error),
+                "vpermpd memory decode failed: " + error);
+        Require(ins.opcode == GuestOpcode::VectorMisc && ins.vex &&
+                ins.vectorMisc == VectorMiscOp::VpermQ && ins.vectorElementBits == 64 &&
+                ins.operandCount == 3 &&
+                ins.operands[0].kind == OperandKind::Ymm && ins.operands[0].reg == 0 &&
+                ins.operands[1].kind == OperandKind::Memory &&
+                ins.operands[2].kind == OperandKind::Immediate &&
+                ins.operands[2].immediate == 0x4e,
+                "vpermpd memory form decoded wrong metadata");
+        const uint64_t source[4] = {10, 20, 30, 40};
+        Require(f.memory->TryWrite(kData, reinterpret_cast<const uint8_t*>(source),
+                    sizeof(source)), "could not write VPERMPD source");
+        f.context.SetReg(CpuRegister::R15, kData);
+        f.context.SetXmmRegister(0, 0, 0);
+        f.context.SetYmmUpper(0, 0, 0);
+        f.Run();
+        uint64_t low = 0, high = 0, upperLow = 0, upperHigh = 0;
+        f.context.GetXmmRegister(0, low, high);
+        f.context.GetYmmUpper(0, upperLow, upperHigh);
+        Require(low == 30 && high == 40 && upperLow == 10 && upperHigh == 20,
+                "VPERMPD memory source did not select the requested qwords");
+    }
 }
 
 void TestBls() {

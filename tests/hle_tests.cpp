@@ -1045,7 +1045,7 @@ void TestInitClusterHandlers() {
     // sceSysmoduleLoadModule: all 26 observed module IDs plus the two earlier
     // baseline IDs succeed, unknown IDs still fail with NOT_FOUND, and known
     // module exports exist as success stubs.
-    for (uint64_t moduleId : {uint64_t{0x06}, uint64_t{0x19}, uint64_t{0x1b},
+    for (uint64_t moduleId : {uint64_t{0x06}, uint64_t{0x0b}, uint64_t{0x19}, uint64_t{0x1b},
                               uint64_t{0x83}, uint64_t{0x88}, uint64_t{0x95},
                               uint64_t{0x96}, uint64_t{0x9d}, uint64_t{0xa0},
                               uint64_t{0xa4}, uint64_t{0xa5}, uint64_t{0xa6},
@@ -1064,6 +1064,10 @@ void TestInitClusterHandlers() {
     context.SetReg(HLE::CpuRegister::Rdi, 277);
     Require(invoke("g8cM39EUZ6o") == 0,
         "sceSysmoduleLoadModule rejected newly added ID 277");
+    // Explicit newly accepted ID 11 (0x0b) libSceNgs2 (PPSA07837).
+    context.SetReg(HLE::CpuRegister::Rdi, 0x0b);
+    Require(invoke("g8cM39EUZ6o") == 0,
+        "sceSysmoduleLoadModule rejected libSceNgs2 (0x0b)");
     context.SetReg(HLE::CpuRegister::Rdi, 0x1234);
     Require(invoke("g8cM39EUZ6o") == errorValue(notFound),
         "sceSysmoduleLoadModule did not return NOT_FOUND for an unknown module ID");
@@ -1334,6 +1338,36 @@ void TestInitClusterHandlers() {
     context.SetReg(HLE::CpuRegister::Rsi, 1);
     Require(invoke("Q3dyFuwGn64") == errorValue(ajmInvalidContext),
         "sceAjmModuleRegister accepted a finalized context");
+
+    // sceAjmBatchInitialize (MmpF1XsQiHw, SharpEmu shape): the 40-byte info
+    // block holds buffer at +0, offset 0 at +8, size at +16, and two zeros.
+    const uint64_t batchInfo = scratch + 0xB00;
+    const uint64_t batchBuffer = scratch + 0x1000;
+    for (uint64_t offset = 0; offset < 40; offset += 8)
+        writeU64(batchInfo + offset, 0xAAAAAAAAAAAAAAAAULL);
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    context.SetReg(HLE::CpuRegister::Rsi, 0x708);
+    context.SetReg(HLE::CpuRegister::Rdx, batchInfo);
+    Require(invoke("MmpF1XsQiHw") == errorValue(ajmInvalidParameter),
+        "sceAjmBatchInitialize accepted a null buffer");
+    context.SetReg(HLE::CpuRegister::Rdi, batchBuffer);
+    context.SetReg(HLE::CpuRegister::Rdx, 0);
+    Require(invoke("MmpF1XsQiHw") == errorValue(ajmInvalidParameter),
+        "sceAjmBatchInitialize accepted a null info pointer");
+    Require(readU64(batchInfo) == 0xAAAAAAAAAAAAAAAAULL,
+        "sceAjmBatchInitialize wrote info for a null buffer");
+    context.SetReg(HLE::CpuRegister::Rdi, batchBuffer);
+    context.SetReg(HLE::CpuRegister::Rsi, 0x708);
+    context.SetReg(HLE::CpuRegister::Rdx, batchInfo);
+    Require(invoke("MmpF1XsQiHw") == 0, "sceAjmBatchInitialize failed");
+    Require(readU64(batchInfo + 0x00) == batchBuffer,
+        "sceAjmBatchInitialize buffer field was wrong");
+    Require(readU64(batchInfo + 0x08) == 0,
+        "sceAjmBatchInitialize did not zero the offset field");
+    Require(readU64(batchInfo + 0x10) == 0x708,
+        "sceAjmBatchInitialize size field was wrong");
+    Require(readU64(batchInfo + 0x18) == 0 && readU64(batchInfo + 0x20) == 0,
+        "sceAjmBatchInitialize did not zero the last-job fields");
 
     // Ampr command buffer constructors and SetBuffer (SharpEmu shapes).
     context.SetReg(HLE::CpuRegister::Rdi, 0);
@@ -3869,9 +3903,271 @@ void TestKernelRuntimeCompatExports() {
     processExitContext.SetReg(HLE::CpuRegister::Rdi, 7);
     Require(invokeOn(processExitContext, "6Z83sYWFlA8") == 7,
         "_exit did not preserve its status");
-    Require(processExitContext.WasEntryExitRequested() &&
-            processExitContext.EntryExitCode() == 7,
-        "_exit did not stop the entry with its status");
+            Require(processExitContext.WasEntryExitRequested() &&
+                processExitContext.EntryExitCode() == 7,
+            "_exit did not stop the entry with its status");
+
+    // Equeue family (SharpEmu KernelEventQueueCompatExports shapes) and
+    // scePthreadSetaffinity (PPSA07837 reached both after the missing NIDs).
+    const char equeueName[] = "layra-equeue";
+    Require(memory->TryWrite(scratch + 0x300,
+                reinterpret_cast<const uint8_t*>(equeueName), sizeof(equeueName)),
+        "could not seed the equeue name");
+    const uint64_t equeueOut = scratch + 0x320;
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    context.SetReg(HLE::CpuRegister::Rsi, scratch + 0x300);
+    Require(invoke("D0OdFMjp46I") == error32(0x80020003u),
+        "sceKernelCreateEqueue accepted a null output pointer");
+    context.SetReg(HLE::CpuRegister::Rdi, equeueOut);
+    context.SetReg(HLE::CpuRegister::Rsi, 0);
+    Require(invoke("D0OdFMjp46I") == error32(0x80020003u),
+        "sceKernelCreateEqueue accepted a null name");
+    context.SetReg(HLE::CpuRegister::Rdi, equeueOut);
+    context.SetReg(HLE::CpuRegister::Rsi, scratch + 0x300);
+    Require(invoke("D0OdFMjp46I") == 0, "sceKernelCreateEqueue failed");
+    uint64_t equeueHandle = 0;
+    Require(context.TryReadUInt64(equeueOut, equeueHandle) && equeueHandle != 0,
+        "sceKernelCreateEqueue did not write a handle");
+    const uint64_t equeueEvents = scratch + 0x400;
+    const uint64_t equeueOutCount = scratch + 0x460;
+    const uint64_t equeueTimeout = scratch + 0x464;
+    const uint64_t equeueTimespec = scratch + 0x480;
+    context.SetReg(HLE::CpuRegister::Rdi, 0x1234);
+    context.SetReg(HLE::CpuRegister::Rsi, 1);
+    Require(invoke("4R6-OvI2cEA") == error32(0x80020002u),
+        "sceKernelAddUserEvent accepted an unknown queue");
+    context.SetReg(HLE::CpuRegister::Rdi, equeueHandle);
+    context.SetReg(HLE::CpuRegister::Rsi, 0x1234);
+    Require(invoke("4R6-OvI2cEA") == 0, "sceKernelAddUserEvent failed");
+    context.SetReg(HLE::CpuRegister::Rdi, equeueHandle);
+    context.SetReg(HLE::CpuRegister::Rsi, 0x5678);
+    Require(invoke("WDszmSbWuDk") == 0, "sceKernelAddUserEventEdge failed");
+    Require(context.TryWriteUInt32(equeueTimeout, 0), "could not seed the equeue timeout");
+    context.SetReg(HLE::CpuRegister::Rdi, equeueHandle);
+    context.SetReg(HLE::CpuRegister::Rsi, equeueEvents);
+    context.SetReg(HLE::CpuRegister::Rdx, 2);
+    context.SetReg(HLE::CpuRegister::Rcx, equeueOutCount);
+    context.SetReg(HLE::CpuRegister::R8, equeueTimeout);
+    Require(invoke("fzyMKs9kim0") == error32(0x8002003Cu),
+        "sceKernelWaitEqueue poll on an empty queue did not return TIMED_OUT");
+    uint32_t equeueCount = 99;
+    Require(context.TryReadUInt32(equeueOutCount, equeueCount) && equeueCount == 0,
+        "sceKernelWaitEqueue timeout did not write a zero count");
+    context.SetReg(HLE::CpuRegister::Rdi, equeueHandle);
+    context.SetReg(HLE::CpuRegister::Rsi, 0x1234);
+    context.SetReg(HLE::CpuRegister::Rdx, 0x55AA55AAULL);
+    Require(invoke("F6e0kwo4cnk") == 0, "sceKernelTriggerUserEvent failed");
+    context.SetReg(HLE::CpuRegister::Rdi, equeueHandle);
+    context.SetReg(HLE::CpuRegister::Rsi, 0x5678);
+    context.SetReg(HLE::CpuRegister::Rdx, 0x9988776655443322ULL);
+    Require(invoke("F6e0kwo4cnk") == 0, "sceKernelTriggerUserEvent failed for an edge event");
+    context.SetReg(HLE::CpuRegister::Rdi, equeueHandle);
+    context.SetReg(HLE::CpuRegister::Rsi, equeueEvents);
+    context.SetReg(HLE::CpuRegister::Rdx, 2);
+    context.SetReg(HLE::CpuRegister::Rcx, equeueOutCount);
+    context.SetReg(HLE::CpuRegister::R8, equeueTimeout);
+    Require(invoke("fzyMKs9kim0") == 0, "sceKernelWaitEqueue did not deliver pending events");
+    Require(context.TryReadUInt32(equeueOutCount, equeueCount) && equeueCount == 2,
+        "sceKernelWaitEqueue did not report both events");
+    uint8_t firstEvent[0x20]{};
+    uint8_t secondEvent[0x20]{};
+    Require(memory->TryRead(equeueEvents, firstEvent, sizeof(firstEvent)) &&
+            memory->TryRead(equeueEvents + 0x20, secondEvent, sizeof(secondEvent)),
+        "sceKernelWaitEqueue did not write both event records");
+    uint64_t firstIdent = 0, firstUserData = 0, firstData = 0;
+    int16_t firstFilter = 0;
+    uint16_t firstFlags = 0, secondFlags = 0;
+    uint64_t secondIdent = 0, secondUserData = 0;
+    std::memcpy(&firstIdent, firstEvent + 0x00, 8);
+    std::memcpy(&firstFilter, firstEvent + 0x08, 2);
+    std::memcpy(&firstFlags, firstEvent + 0x0A, 2);
+    std::memcpy(&firstData, firstEvent + 0x10, 8);
+    std::memcpy(&firstUserData, firstEvent + 0x18, 8);
+    std::memcpy(&secondIdent, secondEvent + 0x00, 8);
+    std::memcpy(&secondFlags, secondEvent + 0x0A, 2);
+    std::memcpy(&secondUserData, secondEvent + 0x18, 8);
+    Require(firstIdent == 0x1234 && firstFilter == -11 && firstFlags == 0 &&
+            firstData == 0 && firstUserData == 0x55AA55AAULL,
+        "level user event fields were wrong");
+    Require(secondIdent == 0x5678 && secondFlags == 0x20 &&
+            secondUserData == 0x9988776655443322ULL,
+        "edge user event fields were wrong");
+    // The edge event is consumed; the level event stays ready.
+    context.SetReg(HLE::CpuRegister::Rdi, equeueHandle);
+    context.SetReg(HLE::CpuRegister::Rsi, equeueEvents);
+    context.SetReg(HLE::CpuRegister::Rdx, 1);
+    context.SetReg(HLE::CpuRegister::Rcx, equeueOutCount);
+    context.SetReg(HLE::CpuRegister::R8, equeueTimeout);
+    Require(invoke("fzyMKs9kim0") == 0, "level user event was not retained");
+    Require(context.TryReadUInt32(equeueOutCount, equeueCount) && equeueCount == 1,
+        "level user event count was wrong");
+    // Event field getters read the delivered 0x20-byte record.
+    Require(context.TryWriteUInt32(equeueEvents + 0x0C, 5),
+        "could not seed event fflags");
+    context.SetReg(HLE::CpuRegister::Rdi, equeueEvents);
+    Require(invoke("mJ7aghmgvfc") == 0x1234, "sceKernelGetEventId was wrong");
+    context.SetReg(HLE::CpuRegister::Rdi, equeueEvents);
+    Require(invoke("23CPPI1tyBY") == 0xFFFFFFF5ULL,
+        "sceKernelGetEventFilter was wrong");
+    context.SetReg(HLE::CpuRegister::Rdi, equeueEvents);
+    Require(invoke("kwGyyjohI50") == 0, "sceKernelGetEventData was wrong");
+    context.SetReg(HLE::CpuRegister::Rdi, equeueEvents);
+    Require(invoke("vz+pg2zdopI") == 0x55AA55AAULL, "sceKernelGetEventUserData was wrong");
+    context.SetReg(HLE::CpuRegister::Rdi, equeueEvents);
+    Require(invoke("Q0qr9AyqJSk") == 5, "sceKernelGetEventFflags was wrong");
+    context.SetReg(HLE::CpuRegister::Rdi, equeueEvents);
+    Require(invoke("Uu-iDFC9aUc") == error32(0x80020005u),
+        "sceKernelGetEventError was wrong");
+    context.SetReg(HLE::CpuRegister::Rdi, equeueHandle);
+    Require(invoke("QyrxcdBrb0M") == equeueHandle,
+        "sceKernelGetKqueueFromEqueue did not return the handle");
+    // DeleteUserEvent removes the registration and its pending event.
+    context.SetReg(HLE::CpuRegister::Rdi, equeueHandle);
+    context.SetReg(HLE::CpuRegister::Rsi, 0x1234);
+    Require(invoke("LJDwdSNTnDg") == 0, "sceKernelDeleteUserEvent failed");
+    Require(invoke("LJDwdSNTnDg") == error32(0x80020002u),
+        "sceKernelDeleteUserEvent accepted an unregistered event");
+    context.SetReg(HLE::CpuRegister::Rdi, equeueHandle);
+    context.SetReg(HLE::CpuRegister::Rsi, equeueEvents);
+    context.SetReg(HLE::CpuRegister::Rdx, 1);
+    context.SetReg(HLE::CpuRegister::Rcx, equeueOutCount);
+    context.SetReg(HLE::CpuRegister::R8, equeueTimeout);
+    Require(invoke("fzyMKs9kim0") == error32(0x8002003Cu),
+        "deleted user event was still delivered");
+    // HR timer with a zero timespec fires on the next wait; a future timer
+    // can be deleted before it fires.
+    Require(context.TryWriteUInt64(equeueTimespec, 0) &&
+            context.TryWriteUInt64(equeueTimespec + 8, 0),
+        "could not seed the HR timer timespec");
+    context.SetReg(HLE::CpuRegister::Rdi, equeueHandle);
+    context.SetReg(HLE::CpuRegister::Rsi, 0x2A);
+    context.SetReg(HLE::CpuRegister::Rdx, equeueTimespec);
+    context.SetReg(HLE::CpuRegister::Rcx, 0xBEEF);
+    Require(invoke("R74tt43xP6k") == 0, "sceKernelAddHRTimerEvent failed");
+    context.SetReg(HLE::CpuRegister::Rdi, equeueHandle);
+    context.SetReg(HLE::CpuRegister::Rsi, equeueEvents);
+    context.SetReg(HLE::CpuRegister::Rdx, 1);
+    context.SetReg(HLE::CpuRegister::Rcx, equeueOutCount);
+    context.SetReg(HLE::CpuRegister::R8, equeueTimeout);
+    Require(invoke("fzyMKs9kim0") == 0, "due HR timer event was not delivered");
+    uint8_t timerEvent[0x20]{};
+    Require(memory->TryRead(equeueEvents, timerEvent, sizeof(timerEvent)),
+        "could not read the HR timer event");
+    uint64_t timerIdent = 0, timerData = 0, timerUserData = 0;
+    int16_t timerFilter = 0;
+    uint16_t timerFlags = 0;
+    std::memcpy(&timerIdent, timerEvent + 0x00, 8);
+    std::memcpy(&timerFilter, timerEvent + 0x08, 2);
+    std::memcpy(&timerFlags, timerEvent + 0x0A, 2);
+    std::memcpy(&timerData, timerEvent + 0x10, 8);
+    std::memcpy(&timerUserData, timerEvent + 0x18, 8);
+    Require(timerIdent == 0x2A && timerFilter == -15 && timerFlags == 0x30 &&
+            timerData == 1 && timerUserData == 0xBEEF,
+        "HR timer event fields were wrong");
+    context.SetReg(HLE::CpuRegister::Rdi, equeueHandle);
+    Require(invoke("J+LF6LwObXU") == error32(0x80020002u),
+        "sceKernelDeleteHRTimerEvent accepted a fired timer");
+    Require(context.TryWriteUInt64(equeueTimespec, 60) &&
+            context.TryWriteUInt64(equeueTimespec + 8, 0),
+        "could not seed the future HR timer timespec");
+    context.SetReg(HLE::CpuRegister::Rdi, equeueHandle);
+    context.SetReg(HLE::CpuRegister::Rsi, 0x2B);
+    context.SetReg(HLE::CpuRegister::Rdx, equeueTimespec);
+    context.SetReg(HLE::CpuRegister::Rcx, 0xCAFE);
+    Require(invoke("R74tt43xP6k") == 0, "sceKernelAddHRTimerEvent failed for a future timer");
+    context.SetReg(HLE::CpuRegister::Rdi, equeueHandle);
+    Require(invoke("J+LF6LwObXU") == 0, "sceKernelDeleteHRTimerEvent failed");
+    context.SetReg(HLE::CpuRegister::Rdi, equeueHandle);
+    context.SetReg(HLE::CpuRegister::Rsi, equeueEvents);
+    context.SetReg(HLE::CpuRegister::Rdx, 1);
+    context.SetReg(HLE::CpuRegister::Rcx, equeueOutCount);
+    context.SetReg(HLE::CpuRegister::R8, equeueTimeout);
+    Require(invoke("fzyMKs9kim0") == error32(0x8002003Cu),
+        "deleted HR timer was still delivered");
+    // DeleteEqueue removes the handle; a second delete reports NOT_FOUND.
+    context.SetReg(HLE::CpuRegister::Rdi, equeueHandle);
+    Require(invoke("jpFjmgAC5AE") == 0, "sceKernelDeleteEqueue failed");
+    context.SetReg(HLE::CpuRegister::Rdi, equeueHandle);
+    Require(invoke("jpFjmgAC5AE") == error32(0x80020002u),
+        "sceKernelDeleteEqueue accepted an unknown handle");
+    context.SetReg(HLE::CpuRegister::Rdi, equeueHandle);
+    context.SetReg(HLE::CpuRegister::Rsi, equeueEvents);
+    context.SetReg(HLE::CpuRegister::Rdx, 1);
+    context.SetReg(HLE::CpuRegister::Rcx, equeueOutCount);
+    context.SetReg(HLE::CpuRegister::R8, equeueTimeout);
+    Require(invoke("fzyMKs9kim0") == error32(0x80020002u),
+        "sceKernelWaitEqueue accepted a deleted handle");
+
+    // scePthreadSetaffinity (SharpEmu KernelPthreadExtendedCompatExports.cs).
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    context.SetReg(HLE::CpuRegister::Rsi, 0xFF);
+    Require(invoke("bt3CTBKmGyI") == error32(0x80020003u),
+        "scePthreadSetaffinity accepted thread handle 0");
+    context.SetReg(HLE::CpuRegister::Rdi, 1);
+    context.SetReg(HLE::CpuRegister::Rsi, 0x0F);
+    Require(invoke("bt3CTBKmGyI") == 0, "scePthreadSetaffinity failed");
+}
+
+void TestReserveVirtualRangeOverwrite() {
+    auto memory = std::make_shared<Core::Memory::NativeVirtualMemory>();
+    HLE::ModuleManager manager;
+    Libs::Kernel::KernelExports::RegisterExports(manager);
+    Libs::Kernel::RuntimeCompat::Register(manager);
+    HLE::CpuContext context(*memory, HLE::Generation::Gen5);
+    const auto invoke = [&](const char* nid) {
+        HLE::ExportedFunction function;
+        Require(manager.TryGetExport(nid, HLE::Generation::Gen5, function),
+            std::string("missing export ") + nid);
+        const auto result = HLE::InvokeHleHandler(function, context);
+        Require(!result.threw, std::string("export threw: ") + nid);
+        return result.guestRax;
+    };
+    const auto error32 = [](uint32_t code) {
+        return static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(code)));
+    };
+    constexpr uint64_t base = 0x58000000;
+    constexpr uint64_t slot = 0x59000000;
+    const auto flags = Core::Loader::ProgramHeaderFlags::Read |
+        Core::Loader::ProgramHeaderFlags::Write;
+    memory->Map(base, 0x10000, 0, nullptr, 0, flags);
+    memory->Map(slot, 0x4000, 0, nullptr, 0, flags);
+    const uint64_t requested = base + 0x4000;
+    Require(memory->TryWrite(slot, reinterpret_cast<const uint8_t*>(&requested), sizeof(requested)),
+        "could not seed the ReserveVirtualRange hint slot");
+    context.SetReg(HLE::CpuRegister::Rdi, slot);
+    context.SetReg(HLE::CpuRegister::Rsi, 0x8000);
+    context.SetReg(HLE::CpuRegister::Rdx, 0x400010);
+    context.SetReg(HLE::CpuRegister::Rcx, 0x4000);
+    Require(invoke("7oxv3PPCumo") == 0,
+        "fixed ReserveVirtualRange without NO_OVERWRITE failed on an overlap");
+    uint64_t selected = 0;
+    Require(context.TryReadUInt64(slot, selected) && selected == requested,
+        "fixed ReserveVirtualRange changed the requested base");
+    bool foundReserved = false;
+    for (const auto& region : memory->SnapshotRegions()) {
+        if (region.virtualAddress == requested && region.memorySize == 0x8000 && region.reserved) {
+            foundReserved = true;
+            break;
+        }
+    }
+    Require(foundReserved,
+        "fixed ReserveVirtualRange did not replace the overlapping range with a reservation");
+    // With NO_OVERWRITE (0x80) the same overlap must keep reporting NO_SPACE.
+    context.SetReg(HLE::CpuRegister::Rdi, slot);
+    context.SetReg(HLE::CpuRegister::Rsi, 0x4000);
+    context.SetReg(HLE::CpuRegister::Rdx, 0x400090);
+    context.SetReg(HLE::CpuRegister::Rcx, 0x4000);
+    Require(invoke("7oxv3PPCumo") == error32(0x8002000Cu),
+        "fixed ReserveVirtualRange with NO_OVERWRITE did not report NO_SPACE");
+    foundReserved = false;
+    for (const auto& region : memory->SnapshotRegions()) {
+        if (region.virtualAddress == requested && region.memorySize == 0x8000 && region.reserved) {
+            foundReserved = true;
+            break;
+        }
+    }
+    Require(foundReserved,
+        "rejected NO_OVERWRITE reservation changed the existing reservation");
 }
 
 void TestPthreadKeysAndTimedwait() {
@@ -5535,6 +5831,7 @@ int main(int argc, char** argv) {
         if (selected == "all" || selected == "exports" || selected == "batch-map")
             TestKernelBatchMap();
         if (selected == "all" || selected == "exports") TestKernelRuntimeCompatExports();
+        if (selected == "all" || selected == "exports") TestReserveVirtualRangeOverwrite();
         if (selected == "all" || selected == "exports" || selected == "pthread-keys")
             TestPthreadKeysAndTimedwait();
         if (selected == "all" || selected == "logging") TestLogRepeatSuppression();

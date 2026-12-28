@@ -635,7 +635,8 @@ bool MapOpcode(ZydisMnemonic mnemonic, GuestOpcode& opcode, Condition& condition
     case ZYDIS_MNEMONIC_VPCMPESTRI:
     case ZYDIS_MNEMONIC_VPCMPISTRM:
     case ZYDIS_MNEMONIC_VPCMPISTRI: opcode = GuestOpcode::VectorMisc; return true;
-    case ZYDIS_MNEMONIC_ROUNDPS: opcode = GuestOpcode::Roundps; return true;
+    case ZYDIS_MNEMONIC_ROUNDPS:
+    case ZYDIS_MNEMONIC_VROUNDPS: opcode = GuestOpcode::Roundps; return true;
     case ZYDIS_MNEMONIC_ROUNDSS:
     case ZYDIS_MNEMONIC_VROUNDSS: opcode = GuestOpcode::Roundss; return true;
     case ZYDIS_MNEMONIC_ADDSUBPS:
@@ -789,6 +790,7 @@ bool MapOpcode(ZydisMnemonic mnemonic, GuestOpcode& opcode, Condition& condition
     case ZYDIS_MNEMONIC_VPBROADCASTQ:
     case ZYDIS_MNEMONIC_VPERMD:
     case ZYDIS_MNEMONIC_VPERMQ:
+    case ZYDIS_MNEMONIC_VPERMPD:
     case ZYDIS_MNEMONIC_VPERMPS:
     case ZYDIS_MNEMONIC_VPERMILPS:
     case ZYDIS_MNEMONIC_VPERMILPD:
@@ -1207,6 +1209,7 @@ void ApplyVectorMetadata(ZydisMnemonic mnemonic, DecodedInstruction& decoded) {
     case ZYDIS_MNEMONIC_VPERMPS:
         decoded.vectorMisc = VectorMiscOp::VpermD; break;
     case ZYDIS_MNEMONIC_VPERMQ:
+    case ZYDIS_MNEMONIC_VPERMPD:
         decoded.vectorMisc = VectorMiscOp::VpermQ;
         decoded.vectorElementBits = 64; break;
     case ZYDIS_MNEMONIC_VPERMILPS:

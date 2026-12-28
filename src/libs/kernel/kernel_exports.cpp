@@ -14,9 +14,13 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstring>
+#include <deque>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <thread>
 #include <unordered_map>
@@ -37,6 +41,7 @@ static KernelExports::DynamicSymbolResolver g_dynamicSymbolResolver;
 static std::mutex g_processStateMutex;
 static KernelExports::ProcessState g_processState;
 static std::unordered_map<uint64_t, int32_t> g_threadPriorities;
+static std::unordered_map<uint64_t, uint64_t> g_threadAffinities;
 
 namespace {
 constexpr uint64_t kThreadExitRip = 0x7FFDC0000000ULL;
@@ -83,6 +88,39 @@ struct HostEventFlag {
     uint64_t bits = 0;
 };
 
+constexpr int16_t kEqueueFilterUser = -11;
+constexpr int16_t kEqueueFilterHrTimer = -15;
+constexpr uint16_t kEqueueFlagOneShot = 0x10;
+constexpr uint16_t kEqueueFlagClear = 0x20;
+
+struct EqueueEvent {
+    uint64_t ident = 0;
+    int16_t filter = 0;
+    uint16_t flags = 0;
+    uint32_t fflags = 0;
+    uint64_t data = 0;
+    uint64_t userData = 0;
+};
+
+struct EqueueRegistration {
+    uint64_t userData = 0;
+    uint16_t flags = 0;
+};
+
+struct HrTimerRecord {
+    uint64_t userData = 0;
+    std::chrono::steady_clock::time_point deadline{};
+};
+
+struct HostEqueue {
+    std::mutex gate;
+    std::condition_variable condition;
+    std::deque<EqueueEvent> pending;
+    std::map<std::pair<uint64_t, int16_t>, EqueueRegistration> registrations;
+    std::map<std::pair<uint64_t, int32_t>, HrTimerRecord> timers;
+    bool deleted = false;
+};
+
 struct HostRwlock {
     std::mutex gate;
     std::condition_variable condition;
@@ -105,6 +143,7 @@ std::unordered_map<uint64_t, std::shared_ptr<HostRwlock>> g_rwlocks;
 std::unordered_map<uint64_t, int32_t> g_rwlockAttrs;
 std::unordered_map<uint64_t, std::shared_ptr<HostSema>> g_semaphores;
 std::unordered_map<uint64_t, std::shared_ptr<HostEventFlag>> g_eventFlags;
+std::unordered_map<uint64_t, std::shared_ptr<HostEqueue>> g_equeues;
 std::atomic<uint64_t> g_nextSyncHandle{1};
 // POSIX sem_t values are keyed by their guest address. They are separate from
 // kernel semaphore handles because POSIX sem_* returns 0/-1 plus errno.
@@ -173,6 +212,14 @@ uint64_t AllocateSyncHandle() {
 
 /// Clears every kernel synchronization table. Caller holds g_syncMutex.
 void ClearSyncObjectTablesLocked() {
+    for (auto& [handle, equeue] : g_equeues) {
+        (void)handle;
+        if (!equeue) continue;
+        std::lock_guard<std::mutex> lock(equeue->gate);
+        equeue->deleted = true;
+        equeue->condition.notify_all();
+    }
+    g_equeues.clear();
     g_mutexes.clear();
     g_conditions.clear();
     g_rwlocks.clear();
@@ -341,6 +388,12 @@ std::shared_ptr<HostEventFlag> FindEventFlag(uint64_t handle) {
     return found == g_eventFlags.end() ? nullptr : found->second;
 }
 
+std::shared_ptr<HostEqueue> FindEqueue(uint64_t handle) {
+    std::lock_guard<std::mutex> lock(g_syncMutex);
+    auto found = g_equeues.find(handle);
+    return found == g_equeues.end() ? nullptr : found->second;
+}
+
 std::shared_ptr<HostRwlock> FindRwlock(uint64_t handle) {
     std::lock_guard<std::mutex> lock(g_syncMutex);
     auto found = g_rwlocks.find(handle);
@@ -458,6 +511,7 @@ int InitRwlockStorage(HLE::CpuContext& ctx, uint64_t nameAddress) {
 bool IsKnownSysmoduleId(uint64_t moduleId) {
     switch (moduleId & 0xFFFF) {
     case 0x06:  // libSceFiber
+    case 0x0b:  // libSceNgs2 (PPSA07837 imports libSceNgs2 NIDs)
     case 0x19:  // libSceNpUtility
     case 0x1b:  // libSceVoiceQos
     case 0x83:  // libScePlayGo
@@ -667,6 +721,7 @@ void KernelExports::ResetProcessState() {
     {
         std::lock_guard<std::mutex> lock(g_dynamicSymbolMutex);
         g_threadPriorities.clear();
+        g_threadAffinities.clear();
     }
     {
         std::lock_guard<std::mutex> lock(g_syncMutex);
@@ -717,6 +772,7 @@ void KernelExports::RegisterExports(HLE::ModuleManager& manager) {
     manager.RegisterExport({"6UgtwV+0zb4", "scePthreadCreate", "libKernel", Generation::Gen4 | Generation::Gen5, PthreadCreate});
     manager.RegisterExport({"Jmi+9w9u0E4", "pthread_create_name_np", "libKernel", Generation::Gen4 | Generation::Gen5, PthreadCreateNameNp});
     manager.RegisterExport({"W0Hpm2X0uPE", "scePthreadSetprio", "libKernel", Generation::Gen4 | Generation::Gen5, PthreadSetprio});
+    manager.RegisterExport({"bt3CTBKmGyI", "scePthreadSetaffinity", "libKernel", Generation::Gen4 | Generation::Gen5, PthreadSetaffinity});
     manager.RegisterExport({"LwG8g3niqwA", "sceKernelDlsym", "libKernel", Generation::Gen4 | Generation::Gen5, Dlsym});
     manager.RegisterExport({"wzvqT4UqKX8", "sceKernelLoadStartModule", "libKernel", Generation::Gen4 | Generation::Gen5, LoadStartModule});
     manager.RegisterExport({"3kg7rT0NQIs", "scePthreadExit", "libKernel", Generation::Gen4 | Generation::Gen5, PthreadExit});
@@ -813,6 +869,25 @@ void KernelExports::RegisterExports(HLE::ModuleManager& manager) {
     manager.RegisterExport({"7uhBFWRAS60", "sceKernelClearEventFlag", "libKernel", Generation::Gen4 | Generation::Gen5, KernelClearEventFlag});
     manager.RegisterExport({"JTvBflhYazQ", "sceKernelWaitEventFlag", "libKernel", Generation::Gen4 | Generation::Gen5, KernelWaitEventFlag});
     manager.RegisterExport({"9lvj5DjHZiA", "sceKernelPollEventFlag", "libKernel", Generation::Gen4 | Generation::Gen5, KernelPollEventFlag});
+
+    // Equeue family (SharpEmu KernelEventQueueCompatExports.cs and shadPS4
+    // equeue.cpp; PPSA07837 imports these NIDs).
+    manager.RegisterExport({"D0OdFMjp46I", "sceKernelCreateEqueue", "libKernel", Generation::Gen4 | Generation::Gen5, KernelCreateEqueue});
+    manager.RegisterExport({"jpFjmgAC5AE", "sceKernelDeleteEqueue", "libKernel", Generation::Gen4 | Generation::Gen5, KernelDeleteEqueue});
+    manager.RegisterExport({"fzyMKs9kim0", "sceKernelWaitEqueue", "libKernel", Generation::Gen4 | Generation::Gen5, KernelWaitEqueue});
+    manager.RegisterExport({"4R6-OvI2cEA", "sceKernelAddUserEvent", "libKernel", Generation::Gen4 | Generation::Gen5, KernelAddUserEvent});
+    manager.RegisterExport({"WDszmSbWuDk", "sceKernelAddUserEventEdge", "libKernel", Generation::Gen4 | Generation::Gen5, KernelAddUserEventEdge});
+    manager.RegisterExport({"F6e0kwo4cnk", "sceKernelTriggerUserEvent", "libKernel", Generation::Gen4 | Generation::Gen5, KernelTriggerUserEvent});
+    manager.RegisterExport({"LJDwdSNTnDg", "sceKernelDeleteUserEvent", "libKernel", Generation::Gen4 | Generation::Gen5, KernelDeleteUserEvent});
+    manager.RegisterExport({"mJ7aghmgvfc", "sceKernelGetEventId", "libKernel", Generation::Gen4 | Generation::Gen5, KernelGetEventId});
+    manager.RegisterExport({"23CPPI1tyBY", "sceKernelGetEventFilter", "libKernel", Generation::Gen4 | Generation::Gen5, KernelGetEventFilter});
+    manager.RegisterExport({"kwGyyjohI50", "sceKernelGetEventData", "libKernel", Generation::Gen4 | Generation::Gen5, KernelGetEventData});
+    manager.RegisterExport({"vz+pg2zdopI", "sceKernelGetEventUserData", "libKernel", Generation::Gen4 | Generation::Gen5, KernelGetEventUserData});
+    manager.RegisterExport({"Q0qr9AyqJSk", "sceKernelGetEventFflags", "libKernel", Generation::Gen4 | Generation::Gen5, KernelGetEventFflags});
+    manager.RegisterExport({"Uu-iDFC9aUc", "sceKernelGetEventError", "libKernel", Generation::Gen4 | Generation::Gen5, KernelGetEventError});
+    manager.RegisterExport({"R74tt43xP6k", "sceKernelAddHRTimerEvent", "libKernel", Generation::Gen4 | Generation::Gen5, KernelAddHRTimerEvent});
+    manager.RegisterExport({"J+LF6LwObXU", "sceKernelDeleteHRTimerEvent", "libKernel", Generation::Gen4 | Generation::Gen5, KernelDeleteHRTimerEvent});
+    manager.RegisterExport({"QyrxcdBrb0M", "sceKernelGetKqueueFromEqueue", "libKernel", Generation::Gen4 | Generation::Gen5, KernelGetKqueueFromEqueue});
 }
 
 void KernelExports::RegisterSysmoduleExportStubs(HLE::ModuleManager& manager) {
@@ -1177,6 +1252,21 @@ int KernelExports::PthreadSetprio(HLE::CpuContext& ctx) {
     {
         std::lock_guard<std::mutex> lock(g_dynamicSymbolMutex);
         g_threadPriorities[handle] = priority;
+    }
+    return ReturnOk(ctx);
+}
+
+int KernelExports::PthreadSetaffinity(HLE::CpuContext& ctx) {
+    const uint64_t handle = ctx[HLE::CpuRegister::Rdi];
+    const uint64_t mask = ctx[HLE::CpuRegister::Rsi];
+    if (handle == 0) {
+        return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+    }
+    // SharpEmu KernelPthreadExtendedCompatExports.cs: thread handle 0 is
+    // INVALID_ARGUMENT; a live handle stores the requested affinity mask.
+    {
+        std::lock_guard<std::mutex> lock(g_dynamicSymbolMutex);
+        g_threadAffinities[handle] = mask;
     }
     return ReturnOk(ctx);
 }
@@ -2396,6 +2486,374 @@ int KernelExports::KernelWaitEventFlag(HLE::CpuContext& ctx) {
 
 int KernelExports::KernelPollEventFlag(HLE::CpuContext& ctx) {
     return WaitEventFlagCore(ctx, true);
+}
+
+namespace {
+uint64_t EqueueUserEventIdent(const HLE::CpuContext& ctx) {
+    // The user event id is an int stored in a uintptr_t ident, so -1 becomes
+    // 0xFFFFFFFFFFFFFFFF (SharpEmu KernelEventQueueCompatExports.cs).
+    return static_cast<uint64_t>(static_cast<int64_t>(
+        static_cast<int32_t>(ctx[HLE::CpuRegister::Rsi])));
+}
+
+void QueueEqueueEventLocked(HostEqueue& equeue, const EqueueEvent& event) {
+    for (auto& pending : equeue.pending) {
+        if (pending.ident != event.ident || pending.filter != event.filter) continue;
+        if (event.filter == kEqueueFilterUser) {
+            pending = event;
+        } else {
+            const uint32_t fflags = (std::max)(pending.fflags + 1, event.fflags);
+            pending = event;
+            pending.fflags = fflags;
+        }
+        return;
+    }
+    equeue.pending.push_back(event);
+}
+
+void FireDueHrTimersLocked(HostEqueue& equeue, std::chrono::steady_clock::time_point now) {
+    std::vector<std::pair<uint64_t, int32_t>> due;
+    for (const auto& [key, timer] : equeue.timers) {
+        if (timer.deadline <= now) due.push_back(key);
+    }
+    for (const auto& key : due) {
+        const auto found = equeue.timers.find(key);
+        if (found == equeue.timers.end()) continue;
+        const HrTimerRecord timer = found->second;
+        equeue.timers.erase(found);
+        const uint64_t ident = static_cast<uint32_t>(key.second);
+        equeue.registrations.erase({ident, kEqueueFilterHrTimer});
+        EqueueEvent event;
+        event.ident = ident;
+        event.filter = kEqueueFilterHrTimer;
+        event.flags = static_cast<uint16_t>(kEqueueFlagOneShot | kEqueueFlagClear);
+        event.data = 1;
+        event.userData = timer.userData;
+        QueueEqueueEventLocked(equeue, event);
+    }
+}
+
+std::optional<std::chrono::steady_clock::time_point> NextHrTimerDeadlineLocked(
+    const HostEqueue& equeue) {
+    if (equeue.timers.empty()) return std::nullopt;
+    auto next = equeue.timers.begin()->second.deadline;
+    for (const auto& [key, timer] : equeue.timers) {
+        (void)key;
+        if (timer.deadline < next) next = timer.deadline;
+    }
+    return next;
+}
+
+bool WriteEqueueEvent(HLE::CpuContext& ctx, uint64_t address, const EqueueEvent& event) {
+    uint8_t raw[0x20]{};
+    std::memcpy(raw + 0x00, &event.ident, sizeof(event.ident));
+    std::memcpy(raw + 0x08, &event.filter, sizeof(event.filter));
+    std::memcpy(raw + 0x0A, &event.flags, sizeof(event.flags));
+    std::memcpy(raw + 0x0C, &event.fflags, sizeof(event.fflags));
+    std::memcpy(raw + 0x10, &event.data, sizeof(event.data));
+    std::memcpy(raw + 0x18, &event.userData, sizeof(event.userData));
+    return ctx.Memory().TryWrite(address, raw, sizeof(raw));
+}
+
+int DequeueEqueueEventsLocked(HLE::CpuContext& ctx, HostEqueue& equeue,
+                              uint64_t eventsAddress, size_t capacity) {
+    FireDueHrTimersLocked(equeue, std::chrono::steady_clock::now());
+    if (equeue.deleted) return 0;
+    const size_t count = (std::min)(capacity, equeue.pending.size());
+    std::vector<EqueueEvent> reserved;
+    reserved.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        reserved.push_back(equeue.pending.front());
+        equeue.pending.pop_front();
+    }
+    int delivered = 0;
+    for (const auto& event : reserved) {
+        if (!WriteEqueueEvent(ctx, eventsAddress + static_cast<uint64_t>(delivered) * 0x20, event)) break;
+        ++delivered;
+    }
+    for (int i = 0; i < delivered; ++i) {
+        if ((reserved[static_cast<size_t>(i)].flags & kEqueueFlagClear) == 0)
+            equeue.pending.push_back(reserved[static_cast<size_t>(i)]);
+    }
+    return delivered;
+}
+
+uint64_t ReadEventU64(HLE::CpuContext& ctx, uint64_t address, uint64_t offset) {
+    uint64_t value = 0;
+    if (address != 0) ctx.TryReadUInt64(address + offset, value);
+    return value;
+}
+
+uint32_t ReadEventU32(HLE::CpuContext& ctx, uint64_t address, uint64_t offset) {
+    uint32_t value = 0;
+    if (address != 0) ctx.TryReadUInt32(address + offset, value);
+    return value;
+}
+
+uint16_t ReadEventU16(HLE::CpuContext& ctx, uint64_t address, uint64_t offset) {
+    if (address == 0) return 0;
+    uint16_t value = 0;
+    uint8_t raw[2]{};
+    if (ctx.Memory().TryRead(address + offset, raw, sizeof(raw)))
+        std::memcpy(&value, raw, sizeof(raw));
+    return value;
+}
+
+int RegisterUserEventCore(HLE::CpuContext& ctx, bool edge) {
+    const uint64_t handle = ctx[HLE::CpuRegister::Rdi];
+    const auto equeue = FindEqueue(handle);
+    if (!equeue) return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_FOUND);
+    const uint64_t ident = EqueueUserEventIdent(ctx);
+    std::lock_guard<std::mutex> lock(equeue->gate);
+    if (equeue->deleted) return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_FOUND);
+    equeue->registrations[{ident, kEqueueFilterUser}] =
+        EqueueRegistration{0, static_cast<uint16_t>(edge ? kEqueueFlagClear : 0)};
+    return ReturnOk(ctx);
+}
+
+int DeleteUserEventCore(HLE::CpuContext& ctx) {
+    const uint64_t handle = ctx[HLE::CpuRegister::Rdi];
+    const auto equeue = FindEqueue(handle);
+    if (!equeue) return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_FOUND);
+    const uint64_t ident = EqueueUserEventIdent(ctx);
+    std::lock_guard<std::mutex> lock(equeue->gate);
+    if (equeue->deleted) return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_FOUND);
+    if (equeue->registrations.erase({ident, kEqueueFilterUser}) == 0)
+        return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_FOUND);
+    for (auto it = equeue->pending.begin(); it != equeue->pending.end();) {
+        if (it->ident == ident && it->filter == kEqueueFilterUser) it = equeue->pending.erase(it);
+        else ++it;
+    }
+    return ReturnOk(ctx);
+}
+} // namespace
+
+int KernelExports::KernelCreateEqueue(HLE::CpuContext& ctx) {
+    const uint64_t outAddress = ctx[HLE::CpuRegister::Rdi];
+    const uint64_t nameAddress = ctx[HLE::CpuRegister::Rsi];
+    if (outAddress == 0 || nameAddress == 0)
+        return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+    std::string name;
+    if (!ctx.TryReadNullTerminatedUtf8(nameAddress, 0x400, name))
+        return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    if (name.size() >= 32)
+        return ReturnError(ctx, static_cast<HLE::OrbisGen2Result>(0x8002003Fu));
+    auto equeue = std::make_shared<HostEqueue>();
+    const uint64_t handle = AllocateSyncHandle();
+    {
+        std::lock_guard<std::mutex> lock(g_syncMutex);
+        g_equeues[handle] = equeue;
+    }
+    if (!ctx.TryWriteUInt64(outAddress, handle)) {
+        std::lock_guard<std::mutex> lock(g_syncMutex);
+        g_equeues.erase(handle);
+        return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    }
+    return ReturnOk(ctx);
+}
+
+int KernelExports::KernelDeleteEqueue(HLE::CpuContext& ctx) {
+    const uint64_t handle = ctx[HLE::CpuRegister::Rdi];
+    std::shared_ptr<HostEqueue> equeue;
+    {
+        std::lock_guard<std::mutex> lock(g_syncMutex);
+        auto found = g_equeues.find(handle);
+        if (found == g_equeues.end())
+            return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_FOUND);
+        equeue = found->second;
+        g_equeues.erase(found);
+    }
+    if (equeue) {
+        std::lock_guard<std::mutex> lock(equeue->gate);
+        equeue->deleted = true;
+        equeue->condition.notify_all();
+    }
+    return ReturnOk(ctx);
+}
+
+int KernelExports::KernelAddUserEvent(HLE::CpuContext& ctx) {
+    return RegisterUserEventCore(ctx, false);
+}
+
+int KernelExports::KernelAddUserEventEdge(HLE::CpuContext& ctx) {
+    return RegisterUserEventCore(ctx, true);
+}
+
+int KernelExports::KernelTriggerUserEvent(HLE::CpuContext& ctx) {
+    const uint64_t handle = ctx[HLE::CpuRegister::Rdi];
+    const auto equeue = FindEqueue(handle);
+    if (!equeue) return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_FOUND);
+    const uint64_t ident = EqueueUserEventIdent(ctx);
+    const uint64_t userData = ctx[HLE::CpuRegister::Rdx];
+    {
+        std::lock_guard<std::mutex> lock(equeue->gate);
+        if (equeue->deleted) return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_FOUND);
+        const auto found = equeue->registrations.find({ident, kEqueueFilterUser});
+        if (found == equeue->registrations.end())
+            return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_FOUND);
+        EqueueEvent event;
+        event.ident = ident;
+        event.filter = kEqueueFilterUser;
+        event.flags = found->second.flags;
+        event.userData = userData;
+        QueueEqueueEventLocked(*equeue, event);
+    }
+    equeue->condition.notify_all();
+    return ReturnOk(ctx);
+}
+
+int KernelExports::KernelDeleteUserEvent(HLE::CpuContext& ctx) {
+    return DeleteUserEventCore(ctx);
+}
+
+int KernelExports::KernelWaitEqueue(HLE::CpuContext& ctx) {
+    const uint64_t handle = ctx[HLE::CpuRegister::Rdi];
+    const uint64_t eventsAddress = ctx[HLE::CpuRegister::Rsi];
+    const int32_t requestedCapacity = static_cast<int32_t>(ctx[HLE::CpuRegister::Rdx]);
+    const uint64_t outCountAddress = ctx[HLE::CpuRegister::Rcx];
+    const uint64_t timeoutAddress = ctx[HLE::CpuRegister::R8];
+    const auto equeue = FindEqueue(handle);
+    if (!equeue) return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_FOUND);
+    if (eventsAddress == 0 || requestedCapacity < 1)
+        return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+    const size_t capacity = static_cast<size_t>(requestedCapacity);
+    uint32_t timeoutUsec = 0;
+    if (timeoutAddress != 0 && !ctx.TryReadUInt32(timeoutAddress, timeoutUsec))
+        return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    std::unique_lock<std::mutex> lock(equeue->gate);
+    int delivered = DequeueEqueueEventsLocked(ctx, *equeue, eventsAddress, capacity);
+    if (outCountAddress != 0 && !ctx.TryWriteUInt32(outCountAddress, static_cast<uint32_t>(delivered)))
+        return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    if (delivered > 0) return ReturnOk(ctx);
+    if (equeue->deleted) return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_DELETED);
+    if (timeoutAddress != 0 && timeoutUsec == 0)
+        return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_TIMED_OUT);
+    const bool infinite = timeoutAddress == 0;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(timeoutUsec);
+    while (!equeue->deleted && equeue->pending.empty()) {
+        if (ctx.IsCancellationRequested())
+            return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_CANCELED);
+        const auto now = std::chrono::steady_clock::now();
+        if (!infinite && now >= deadline) break;
+        FireDueHrTimersLocked(*equeue, now);
+        if (!equeue->pending.empty() || equeue->deleted) break;
+        auto wake = now + std::chrono::milliseconds(2);
+        if (!infinite && deadline < wake) wake = deadline;
+        const auto timerDeadline = NextHrTimerDeadlineLocked(*equeue);
+        if (timerDeadline && *timerDeadline < wake) wake = *timerDeadline;
+        if (wake <= now) wake = now + std::chrono::microseconds(100);
+        equeue->condition.wait_until(lock, wake);
+    }
+    if (ctx.IsCancellationRequested())
+        return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_CANCELED);
+    delivered = DequeueEqueueEventsLocked(ctx, *equeue, eventsAddress, capacity);
+    if (outCountAddress != 0 && !ctx.TryWriteUInt32(outCountAddress, static_cast<uint32_t>(delivered)))
+        return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    if (delivered > 0) return ReturnOk(ctx);
+    if (equeue->deleted) return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_DELETED);
+    return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_TIMED_OUT);
+}
+
+int KernelExports::KernelGetEventId(HLE::CpuContext& ctx) {
+    const uint64_t eventAddress = ctx[HLE::CpuRegister::Rdi];
+    ctx.SetReg(HLE::CpuRegister::Rax, ReadEventU64(ctx, eventAddress, 0x00));
+    return 0;
+}
+
+int KernelExports::KernelGetEventFilter(HLE::CpuContext& ctx) {
+    const uint64_t eventAddress = ctx[HLE::CpuRegister::Rdi];
+    const int16_t filter = static_cast<int16_t>(ReadEventU16(ctx, eventAddress, 0x08));
+    ctx.SetReg(HLE::CpuRegister::Rax, static_cast<uint64_t>(static_cast<uint32_t>(filter)));
+    return 0;
+}
+
+int KernelExports::KernelGetEventData(HLE::CpuContext& ctx) {
+    const uint64_t eventAddress = ctx[HLE::CpuRegister::Rdi];
+    ctx.SetReg(HLE::CpuRegister::Rax, ReadEventU64(ctx, eventAddress, 0x10));
+    return 0;
+}
+
+int KernelExports::KernelGetEventUserData(HLE::CpuContext& ctx) {
+    const uint64_t eventAddress = ctx[HLE::CpuRegister::Rdi];
+    ctx.SetReg(HLE::CpuRegister::Rax, ReadEventU64(ctx, eventAddress, 0x18));
+    return 0;
+}
+
+int KernelExports::KernelGetEventFflags(HLE::CpuContext& ctx) {
+    const uint64_t eventAddress = ctx[HLE::CpuRegister::Rdi];
+    ctx.SetReg(HLE::CpuRegister::Rax, static_cast<uint64_t>(ReadEventU32(ctx, eventAddress, 0x0C)));
+    return 0;
+}
+
+int KernelExports::KernelGetEventError(HLE::CpuContext& ctx) {
+    const uint64_t eventAddress = ctx[HLE::CpuRegister::Rdi];
+    const uint32_t fflags = ReadEventU32(ctx, eventAddress, 0x0C);
+    const int32_t error = fflags != 0 ? static_cast<int32_t>(0x80020000u | fflags) : 0;
+    ctx.SetReg(HLE::CpuRegister::Rax, static_cast<uint64_t>(static_cast<int64_t>(error)));
+    return 0;
+}
+
+int KernelExports::KernelGetKqueueFromEqueue(HLE::CpuContext& ctx) {
+    ctx.SetReg(HLE::CpuRegister::Rax, ctx[HLE::CpuRegister::Rdi]);
+    return 0;
+}
+
+int KernelExports::KernelAddHRTimerEvent(HLE::CpuContext& ctx) {
+    const uint64_t handle = ctx[HLE::CpuRegister::Rdi];
+    const int32_t id = static_cast<int32_t>(ctx[HLE::CpuRegister::Rsi]);
+    const uint64_t timespecAddress = ctx[HLE::CpuRegister::Rdx];
+    const uint64_t userData = ctx[HLE::CpuRegister::Rcx];
+    if (timespecAddress == 0)
+        return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    uint64_t seconds = 0, nanoseconds = 0;
+    if (!ctx.TryReadUInt64(timespecAddress, seconds) ||
+        !ctx.TryReadUInt64(timespecAddress + 8, nanoseconds))
+        return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    const auto equeue = FindEqueue(handle);
+    if (!equeue) return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_FOUND);
+    if (static_cast<int64_t>(seconds) < 0 || static_cast<int64_t>(nanoseconds) < 0 ||
+        nanoseconds >= 1000000000ULL ||
+        seconds > (static_cast<uint64_t>((std::numeric_limits<int64_t>::max)()) - nanoseconds) / 1000000000ULL)
+        return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+    const uint64_t totalNanoseconds = seconds * 1000000000ULL + nanoseconds;
+    const auto now = std::chrono::steady_clock::now();
+    const auto maxNanoseconds = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::time_point::max() - now).count();
+    if (totalNanoseconds > static_cast<uint64_t>((std::max)(int64_t{0}, maxNanoseconds)))
+        return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+    const auto deadline = now + std::chrono::nanoseconds(totalNanoseconds);
+    const uint64_t ident = static_cast<uint32_t>(id);
+    {
+        std::lock_guard<std::mutex> lock(equeue->gate);
+        if (equeue->deleted) return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_FOUND);
+        equeue->timers[{handle, id}] = HrTimerRecord{userData, deadline};
+        equeue->registrations[{ident, kEqueueFilterHrTimer}] = EqueueRegistration{
+            userData, static_cast<uint16_t>(kEqueueFlagOneShot | kEqueueFlagClear)};
+        for (auto it = equeue->pending.begin(); it != equeue->pending.end();) {
+            if (it->ident == ident && it->filter == kEqueueFilterHrTimer) it = equeue->pending.erase(it);
+            else ++it;
+        }
+    }
+    equeue->condition.notify_all();
+    return ReturnOk(ctx);
+}
+
+int KernelExports::KernelDeleteHRTimerEvent(HLE::CpuContext& ctx) {
+    const uint64_t handle = ctx[HLE::CpuRegister::Rdi];
+    const int32_t id = static_cast<int32_t>(ctx[HLE::CpuRegister::Rsi]);
+    const auto equeue = FindEqueue(handle);
+    if (!equeue) return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_FOUND);
+    std::lock_guard<std::mutex> lock(equeue->gate);
+    if (equeue->deleted) return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_FOUND);
+    if (equeue->timers.erase({handle, id}) == 0)
+        return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_FOUND);
+    const uint64_t ident = static_cast<uint32_t>(id);
+    equeue->registrations.erase({ident, kEqueueFilterHrTimer});
+    for (auto it = equeue->pending.begin(); it != equeue->pending.end();) {
+        if (it->ident == ident && it->filter == kEqueueFilterHrTimer) it = equeue->pending.erase(it);
+        else ++it;
+    }
+    return ReturnOk(ctx);
 }
 
 } // namespace Layra::Libs::Kernel
