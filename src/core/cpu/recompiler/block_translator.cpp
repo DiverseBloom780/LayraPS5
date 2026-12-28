@@ -711,7 +711,7 @@ bool IsSupportedForm(const DecodedInstruction& ins, std::string& why) {
             if (ins.operandCount == 4 && IsYmm(dst) && IsYmm(src1) &&
                 (IsXmm(ins.operands[2]) || (IsMemory(ins.operands[2]) &&
                  ins.operands[2].width == 128)) && IsImmediate(ins.operands[3])) return true;
-            why = "VINSERTI128 takes YMM destination/source, XMM/m128 lane and imm8";
+            why = "VINSERTI128/VINSERTF128 take YMM destination/source, XMM/m128 lane and imm8";
             return false;
         case VectorMiscOp::Vperm2I128:
             if (ins.operandCount == 4 && IsYmm(dst) && IsYmm(src1) &&

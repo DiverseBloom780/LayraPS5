@@ -481,6 +481,26 @@ Small correction batch driven by the local shadPS4 study (`reference code for La
 
 Tests: `LayraPS5HleTests exports` covers Done, concurrent Wait via a blocking test scheduler, invalid state EINVAL, condattr pointer/destroy shapes, sysmodule unload cases and LoadStartModule error shapes; `LayraPS5LoaderTests --pthread-once` checks the done state (1); `trace-ring` and `--direct-reset` rerun unchanged. No retail software was run.
 
+## Cycle 18 additions (VEX blend/hadd/insertf128, libSceAjm module exports)
+
+Reached blockers from `LayraPS5.log` (runs between 00:17:59 and 00:21:19):
+
+- `vblendps` (`C4 E3 79 0C` register form, PPSA03390 Atlas Fallen at `0x803881fd2`): VEX `VBLENDPS` now maps to `VectorMiscOp::Blend` with 32-bit elements (legacy `BLENDPS` already did). Blend lane masks now use imm8 bits 4..7 for the upper 128-bit lane of 256-bit `VBLENDPS`/`VBLENDPD`, and keep the per-lane `imm8[7:0]` repeat for `VPBLENDW`. Tests cover the reached VEX.128 encoding and a VEX.256 mask case.
+- `vinsertf128` (`C4 C3 1D 18 E5 01`, PPSA07426 Hello Neighbor 2 at `0x8000e347b`): VEX `VINSERTF128` now shares the `VINSERTI128` decode/validation/execution path (it decodes as `vinsertf128 ymm4,ymm12,xmm13,1`). `VEXTRACTF128` is not added (not reached). Tests cover the reached encoding.
+- `vhaddpd` (`C5 F9 7C C0`, PPSA02113 Werewolf at `0x800948d4b`): VEX `VHADDPD` now maps to `VectorMiscOp::HorizontalAdd` with double lanes. Other VEX horizontal/subtract forms are not added (not reached). Tests cover the reached encoding and upper-YMM clearing.
+
+libSceAjm exports added in `src/libs/kernel/runtime_compat_exports.h` (Gen5, default registry total 472). The PPSA03130 Sniper run hit `sceAjmModuleRegister` (`Q3dyFuwGn64`, ctx 1 codec 1), `sceAjmModuleUnregister` (`Wi7DtlLV+KI`, ctx 1 codec 0x18 then 1) and `sceAjmFinalize` (`MHur6qCsUus`, ctx 1) as unresolved traps, then hung in the audio init path. Context ids handed out by `sceAjmInitialize` are now tracked and cleared by `RuntimeCompat::ResetProcessState` along with the id counter.
+
+- `sceAjmModuleRegister`: unknown context returns `0x80930002` (INVALID_CONTEXT); codec not in the Kyty valid set {0,1,2,3,4,12,13,14,22,23,24} returns `0x80930005` (INVALID_PARAMETER); valid but unsupported codec (Kyty supported set {0,1,2,14,24}) returns `0x80930008` (CODEC_NOT_SUPPORTED); otherwise 0. The reserved word is ignored as in Kyty.
+- `sceAjmModuleUnregister`: returns 0 for every call (Kyty always succeeds; shadPS4 validates the codec bound and returns `0x8093000A` for unregistered codecs, SharpEmu checks the context). The logged codec `0x18` (24) unregister succeeds, which shadPS4's codec <= 0x16 bound would reject; Kyty/SharpEmu both accept it.
+- `sceAjmFinalize`: returns 0 and drops the context, so a later register on the same context returns `0x80930002`. Kyty returns 0; shadPS4/SharpEmu return `0x80930002` for an unknown context.
+
+Differences from shadPS4/SharpEmu kept for reference: shadPS4 rejects codecs above `0x16` and reserved != 0, tracks registered codecs (`0x80930009` ALREADY_REGISTERED, `0x8093000A` NOT_REGISTERED) and returns errors from unregister/finalize; SharpEmu tracks per-context codec sets with `0x80930009` and validates the context in finalize/unregister. Kyty is the PS5 reference and its simpler shape is used. The 60 s PPSA03130 hang after these traps was cancelled by the user; this fix only removes the unresolved traps and has not been rerun against the title.
+
+Other log runs have no new code-fixable blocker: PPSA05366, PPSA29344, PPSA23226 and PPSA16527 guest null/global faults; PPSA10635 and PPSA03016 `SELF header signature is not recognized`; PPSA14240 missing guest dependency `libRenoirCore.PS5`. These remain deferred.
+
+Tests: `LayraPS5RecompilerTests.exe vex_gaps` covers the three reached encodings (metadata and execution); `LayraPS5HleTests.exe exports` covers register/unregister/finalize success and error paths plus reset clearing. Release build and focused tests pass. No retail software was run.
+
 ## Licensing
 
 LayraPS5 source files retain their `GPL-2.0-or-later` notices. SharpEmu was used as a local architectural and symbol-reference source; Phase 2 changes do not copy SharpEmu implementation bodies. Keep attribution and license headers intact if future work ports any implementation details.

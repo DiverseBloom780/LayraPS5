@@ -1301,6 +1301,40 @@ void TestInitClusterHandlers() {
     Require(invoke("dl+4eHSzUu4") == 0 && readU32(scratch + 0x208) == firstAjmId + 1,
         "sceAjmInitialize did not hand out increasing context ids");
 
+    // sceAjmModuleRegister / ModuleUnregister / Finalize (Kyty shapes, with
+    // the exact codec calls seen in the PPSA03130 log).
+    const int32_t ajmInvalidContext = static_cast<int32_t>(0x80930002u);
+    const int32_t ajmInvalidParameter = static_cast<int32_t>(0x80930005u);
+    const int32_t ajmCodecNotSupported = static_cast<int32_t>(0x80930008u);
+    context.SetReg(HLE::CpuRegister::Rdi, firstAjmId + 100);
+    context.SetReg(HLE::CpuRegister::Rsi, 1);
+    context.SetReg(HLE::CpuRegister::Rdx, 0);
+    Require(invoke("Q3dyFuwGn64") == errorValue(ajmInvalidContext),
+        "sceAjmModuleRegister accepted an unknown context");
+    context.SetReg(HLE::CpuRegister::Rdi, firstAjmId);
+    context.SetReg(HLE::CpuRegister::Rsi, 7);
+    Require(invoke("Q3dyFuwGn64") == errorValue(ajmInvalidParameter),
+        "sceAjmModuleRegister accepted an invalid codec id");
+    context.SetReg(HLE::CpuRegister::Rsi, 3);
+    Require(invoke("Q3dyFuwGn64") == errorValue(ajmCodecNotSupported),
+        "sceAjmModuleRegister accepted an unsupported codec");
+    context.SetReg(HLE::CpuRegister::Rsi, 1);
+    Require(invoke("Q3dyFuwGn64") == 0,
+        "sceAjmModuleRegister failed for AT9 codec 1");
+    context.SetReg(HLE::CpuRegister::Rsi, 0x18);
+    Require(invoke("Wi7DtlLV+KI") == 0,
+        "sceAjmModuleUnregister failed for codec 0x18");
+    context.SetReg(HLE::CpuRegister::Rsi, 1);
+    Require(invoke("Wi7DtlLV+KI") == 0,
+        "sceAjmModuleUnregister failed for codec 1");
+    context.SetReg(HLE::CpuRegister::Rdi, firstAjmId);
+    Require(invoke("MHur6qCsUus") == 0,
+        "sceAjmFinalize failed for a live context");
+    context.SetReg(HLE::CpuRegister::Rdi, firstAjmId);
+    context.SetReg(HLE::CpuRegister::Rsi, 1);
+    Require(invoke("Q3dyFuwGn64") == errorValue(ajmInvalidContext),
+        "sceAjmModuleRegister accepted a finalized context");
+
     // Ampr command buffer constructors and SetBuffer (SharpEmu shapes).
     context.SetReg(HLE::CpuRegister::Rdi, 0);
     Require(invoke("8aI7R7WaOlc") == 0,
@@ -5171,6 +5205,14 @@ void TestProcessStateReset() {
     uint32_t ajmId = 0;
     Require(memory->TryRead(contextAddress, reinterpret_cast<uint8_t*>(&ajmId), sizeof(ajmId)) &&
             ajmId == 1, "RuntimeCompat reset did not restart the AJM context id at 1");
+    context.SetReg(HLE::CpuRegister::Rdi, 2);
+    context.SetReg(HLE::CpuRegister::Rsi, 1);
+    context.SetReg(HLE::CpuRegister::Rdx, 0);
+    Require(invoke("Q3dyFuwGn64") == errorValue(static_cast<int32_t>(0x80930002u)),
+        "RuntimeCompat reset did not clear old AJM contexts");
+    context.SetReg(HLE::CpuRegister::Rdi, ajmId);
+    Require(invoke("Q3dyFuwGn64") == 0,
+        "sceAjmModuleRegister failed for the reset context id 1");
 
     // Net pool records are cleared: a pool id created before a reset is gone.
     context.SetReg(HLE::CpuRegister::Rdi, 0);

@@ -642,6 +642,7 @@ bool MapOpcode(ZydisMnemonic mnemonic, GuestOpcode& opcode, Condition& condition
     case ZYDIS_MNEMONIC_ADDSUBPD:
     case ZYDIS_MNEMONIC_HADDPS:
     case ZYDIS_MNEMONIC_HADDPD:
+    case ZYDIS_MNEMONIC_VHADDPD:
     case ZYDIS_MNEMONIC_HSUBPS:
     case ZYDIS_MNEMONIC_HSUBPD:
     case ZYDIS_MNEMONIC_MOVSLDUP:
@@ -729,6 +730,7 @@ bool MapOpcode(ZydisMnemonic mnemonic, GuestOpcode& opcode, Condition& condition
     case ZYDIS_MNEMONIC_PMOVZXDQ:
     case ZYDIS_MNEMONIC_VPMOVZXDQ:
     case ZYDIS_MNEMONIC_BLENDPS:
+    case ZYDIS_MNEMONIC_VBLENDPS:
     case ZYDIS_MNEMONIC_BLENDPD:
     case ZYDIS_MNEMONIC_BLENDVPS:
     case ZYDIS_MNEMONIC_BLENDVPD:
@@ -802,6 +804,7 @@ bool MapOpcode(ZydisMnemonic mnemonic, GuestOpcode& opcode, Condition& condition
     case ZYDIS_MNEMONIC_VCMPPS:
     case ZYDIS_MNEMONIC_VCMPPD:
     case ZYDIS_MNEMONIC_VINSERTI128:
+    case ZYDIS_MNEMONIC_VINSERTF128:
     case ZYDIS_MNEMONIC_VEXTRACTI128:
     case ZYDIS_MNEMONIC_VPERM2I128:
         opcode = GuestOpcode::VectorMisc;
@@ -950,6 +953,7 @@ void ApplyVectorMetadata(ZydisMnemonic mnemonic, DecodedInstruction& decoded) {
         decoded.vectorMisc = VectorMiscOp::AddSub; decoded.vectorDouble = true; break;
     case ZYDIS_MNEMONIC_HADDPS: decoded.vectorMisc = VectorMiscOp::HorizontalAdd; break;
     case ZYDIS_MNEMONIC_HADDPD:
+    case ZYDIS_MNEMONIC_VHADDPD:
         decoded.vectorMisc = VectorMiscOp::HorizontalAdd; decoded.vectorDouble = true; break;
     case ZYDIS_MNEMONIC_HSUBPS: decoded.vectorMisc = VectorMiscOp::HorizontalSub; break;
     case ZYDIS_MNEMONIC_HSUBPD:
@@ -1110,6 +1114,7 @@ void ApplyVectorMetadata(ZydisMnemonic mnemonic, DecodedInstruction& decoded) {
         decoded.vectorMisc = VectorMiscOp::PmovZeroExtend;
         decoded.vectorSourceBits = 32; decoded.vectorElementBits = 64; break;
     case ZYDIS_MNEMONIC_BLENDPS:
+    case ZYDIS_MNEMONIC_VBLENDPS:
         decoded.vectorMisc = VectorMiscOp::Blend; decoded.vectorElementBits = 32; break;
     case ZYDIS_MNEMONIC_BLENDPD:
         decoded.vectorMisc = VectorMiscOp::Blend; decoded.vectorElementBits = 64; break;
@@ -1259,7 +1264,8 @@ void ApplyVectorMetadata(ZydisMnemonic mnemonic, DecodedInstruction& decoded) {
         decoded.vectorElementBits = 64;
         decoded.vectorDouble = true;
         break;
-    case ZYDIS_MNEMONIC_VINSERTI128: decoded.vectorMisc = VectorMiscOp::VinsertI128; break;
+    case ZYDIS_MNEMONIC_VINSERTI128:
+    case ZYDIS_MNEMONIC_VINSERTF128: decoded.vectorMisc = VectorMiscOp::VinsertI128; break;
     case ZYDIS_MNEMONIC_VEXTRACTI128: decoded.vectorMisc = VectorMiscOp::VextractI128; break;
     case ZYDIS_MNEMONIC_VPERM2I128: decoded.vectorMisc = VectorMiscOp::Vperm2I128; break;
     default: break;

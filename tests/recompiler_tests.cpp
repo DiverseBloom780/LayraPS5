@@ -4725,6 +4725,108 @@ void TestVexGaps() {
                 upperLow == 0xCCCCCCCCCCCCCCCCULL && upperHigh == 0xDDDDDDDDDDDDDDDDULL,
                 "legacy PMINUD memory unsigned minimum was wrong");
     }
+    // vblendps VEX.128 register form (exact PPSA03390 encoding).
+    {
+        Fixture f;
+        InstructionDecoder decoder;
+        DecodedInstruction ins;
+        std::string error;
+        f.WriteCode({0xC4,0xE3,0x79,0x0C,0xE6,0x02, 0xC3}); // vblendps xmm4,xmm0,xmm6,2; ret
+        Require(decoder.DecodeOne(*f.memory, kCode, ins, error),
+                "vblendps decode failed: " + error);
+        Require(ins.opcode == GuestOpcode::VectorMisc && ins.vex &&
+                ins.vectorMisc == VectorMiscOp::Blend && ins.vectorElementBits == 32 &&
+                ins.operandCount == 4 &&
+                ins.operands[0].kind == OperandKind::Xmm && ins.operands[0].reg == 4 &&
+                ins.operands[1].kind == OperandKind::Xmm && ins.operands[1].reg == 0 &&
+                ins.operands[2].kind == OperandKind::Xmm && ins.operands[2].reg == 6 &&
+                ins.operands[3].kind == OperandKind::Immediate &&
+                ins.operands[3].immediate == 2,
+                "vblendps decoded wrong metadata");
+        f.context.SetXmmRegister(0, Dwords(1u, 2u), Dwords(3u, 4u));
+        f.context.SetXmmRegister(6, Dwords(10u, 20u), Dwords(30u, 40u));
+        f.context.SetXmmRegister(4, 0, 0);
+        f.context.SetYmmUpper(4, 0xCCCCCCCCCCCCCCCCULL, 0xDDDDDDDDDDDDDDDDULL);
+        f.Run();
+        uint64_t low = 0, high = 0, upperLow = 0, upperHigh = 0;
+        f.context.GetXmmRegister(4, low, high);
+        f.context.GetYmmUpper(4, upperLow, upperHigh);
+        Require(low == Dwords(1u, 20u) && high == Dwords(3u, 4u),
+                "VBLENDPS imm8 lane selection was wrong");
+        Require(upperLow == 0 && upperHigh == 0,
+                "VBLENDPS VEX.128 did not clear the upper YMM half");
+    }
+    // vblendps VEX.256 register form: imm8 bits 4..7 select the upper lane.
+    {
+        Fixture f;
+        f.context.SetXmmRegister(0, Dwords(1u, 2u), Dwords(3u, 4u));
+        f.context.SetYmmUpper(0, Dwords(5u, 6u), Dwords(7u, 8u));
+        f.context.SetXmmRegister(6, Dwords(10u, 20u), Dwords(30u, 40u));
+        f.context.SetYmmUpper(6, Dwords(50u, 60u), Dwords(70u, 80u));
+        f.WriteCode({0xC4,0xE3,0x7D,0x0C,0xE6,0x82, 0xC3}); // vblendps ymm4,ymm0,ymm6,0x82; ret
+        f.Run();
+        uint64_t low = 0, high = 0, upperLow = 0, upperHigh = 0;
+        f.context.GetXmmRegister(4, low, high);
+        f.context.GetYmmUpper(4, upperLow, upperHigh);
+        Require(low == Dwords(1u, 20u) && high == Dwords(3u, 4u) &&
+                upperLow == Dwords(5u, 6u) && upperHigh == Dwords(7u, 80u),
+                "VBLENDPS 256-bit imm8 lane selection was wrong");
+    }
+    // vinsertf128 VEX.256 register form (exact PPSA07426 encoding).
+    {
+        Fixture f;
+        InstructionDecoder decoder;
+        DecodedInstruction ins;
+        std::string error;
+        f.WriteCode({0xC4,0xC3,0x1D,0x18,0xE5,0x01, 0xC3}); // vinsertf128 ymm4,ymm12,xmm13,1; ret
+        Require(decoder.DecodeOne(*f.memory, kCode, ins, error),
+                "vinsertf128 decode failed: " + error);
+        Require(ins.opcode == GuestOpcode::VectorMisc && ins.vex &&
+                ins.vectorMisc == VectorMiscOp::VinsertI128 && ins.operandCount == 4 &&
+                ins.operands[0].kind == OperandKind::Ymm && ins.operands[0].reg == 4 &&
+                ins.operands[1].kind == OperandKind::Ymm && ins.operands[1].reg == 12 &&
+                ins.operands[2].kind == OperandKind::Xmm && ins.operands[2].reg == 13 &&
+                ins.operands[3].kind == OperandKind::Immediate &&
+                ins.operands[3].immediate == 1,
+                "vinsertf128 decoded wrong metadata");
+        f.context.SetXmmRegister(12, 0x1111111111111111ULL, 0x2222222222222222ULL);
+        f.context.SetYmmUpper(12, 0x3333333333333333ULL, 0x4444444444444444ULL);
+        f.context.SetXmmRegister(13, 0xAAAAAAAAAAAAAAAAULL, 0xBBBBBBBBBBBBBBBBULL);
+        f.Run();
+        uint64_t low = 0, high = 0, upperLow = 0, upperHigh = 0;
+        f.context.GetXmmRegister(4, low, high);
+        f.context.GetYmmUpper(4, upperLow, upperHigh);
+        Require(low == 0x1111111111111111ULL && high == 0x2222222222222222ULL &&
+                upperLow == 0xAAAAAAAAAAAAAAAAULL && upperHigh == 0xBBBBBBBBBBBBBBBBULL,
+                "VINSERTF128 lane insertion was wrong");
+    }
+    // vhaddpd VEX.128 register form (exact PPSA02113 encoding).
+    {
+        Fixture f;
+        InstructionDecoder decoder;
+        DecodedInstruction ins;
+        std::string error;
+        f.WriteCode({0xC5,0xF9,0x7C,0xC0, 0xC3}); // vhaddpd xmm0,xmm0,xmm0; ret
+        Require(decoder.DecodeOne(*f.memory, kCode, ins, error),
+                "vhaddpd decode failed: " + error);
+        Require(ins.opcode == GuestOpcode::VectorMisc && ins.vex &&
+                ins.vectorMisc == VectorMiscOp::HorizontalAdd && ins.vectorDouble &&
+                ins.operandCount == 3 &&
+                ins.operands[0].kind == OperandKind::Xmm && ins.operands[0].reg == 0 &&
+                ins.operands[1].kind == OperandKind::Xmm && ins.operands[1].reg == 0 &&
+                ins.operands[2].kind == OperandKind::Xmm && ins.operands[2].reg == 0,
+                "vhaddpd decoded wrong metadata");
+        f.context.SetXmmRegister(0, DoubleBits(1.0), DoubleBits(2.0));
+        f.context.SetYmmUpper(0, 0xCCCCCCCCCCCCCCCCULL, 0xDDDDDDDDDDDDDDDDULL);
+        f.Run();
+        uint64_t low = 0, high = 0, upperLow = 0, upperHigh = 0;
+        f.context.GetXmmRegister(0, low, high);
+        f.context.GetYmmUpper(0, upperLow, upperHigh);
+        Require(low == DoubleBits(3.0) && high == DoubleBits(3.0),
+                "VHADDPD horizontal double add was wrong");
+        Require(upperLow == 0 && upperHigh == 0,
+                "VHADDPD VEX.128 did not clear the upper YMM half");
+    }
 }
 
 void TestBls() {

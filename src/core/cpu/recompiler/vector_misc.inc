@@ -624,7 +624,12 @@ bool ExecuteVectorMisc(ExecutionState* state, const DecodedInstruction* ins) {
             return false;
         }
         for (size_t i = 0; i + elementBytes <= vectorBytes; i += elementBytes) {
-            const size_t lane = (i / elementBytes) % (16 / elementBytes);
+            // VBLENDPS/VBLENDPD use imm8 bits 4..7 for the upper 128-bit
+            // lane of a 256-bit destination; VPBLENDW applies imm8[7:0] to
+            // both lanes.
+            const size_t lane = elementBytes >= 4
+                ? (i / elementBytes) & 7
+                : (i / elementBytes) % (16 / elementBytes);
             const VectorBytes& chosen = ((imm >> lane) & 1u) ? b : a;
             std::memcpy(result.data() + i, chosen.data() + i, elementBytes);
         }

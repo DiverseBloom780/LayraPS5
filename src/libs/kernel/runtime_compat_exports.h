@@ -5500,6 +5500,9 @@ inline int GetMainSocId(CpuContext& ctx) {
 
 constexpr int32_t kAmprErrorBusy = static_cast<int32_t>(0x80020010u);
 constexpr int32_t kAjmErrorInvalidArgument = static_cast<int32_t>(0x806A0001u);
+constexpr int32_t kAjmErrorInvalidContext = static_cast<int32_t>(0x80930002u);
+constexpr int32_t kAjmErrorInvalidParameter = static_cast<int32_t>(0x80930005u);
+constexpr int32_t kAjmErrorCodecNotSupported = static_cast<int32_t>(0x80930008u);
 
 inline int AudioOut2Initialize(CpuContext& ctx) {
     // SharpEmu AudioOut2Exports.cs and Kyty libAudio2.cpp both return 0 for any
@@ -5514,6 +5517,37 @@ inline std::atomic<uint32_t>& AjmNextContextId() {
     return value;
 }
 
+inline std::mutex& AjmContextMutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+inline std::unordered_map<uint32_t, bool>& AjmLiveContexts() {
+    static std::unordered_map<uint32_t, bool> contexts;
+    return contexts;
+}
+
+inline bool AjmCodecValid(uint32_t codec) {
+    // Kyty ajm.cpp AjmCodecIsValid: Gen5 accepts these codec ids.
+    switch (codec) {
+    case 0: case 1: case 2: case 3: case 4: case 12: case 13: case 14:
+    case 22: case 23: case 24:
+        return true;
+    default:
+        return false;
+    }
+}
+
+inline bool AjmCodecSupported(uint32_t codec) {
+    // Kyty ajm.cpp AjmCodecIsSupported: AT9, AAC, CELP families.
+    switch (codec) {
+    case 0: case 1: case 2: case 14: case 24:
+        return true;
+    default:
+        return false;
+    }
+}
+
 inline int AjmInitialize(CpuContext& ctx) {
     // Gen5 allows a nonzero reserved/options slot (SharpEmu AjmExports.cs).
     // Kyty returns 1 as the first context id; SharpEmu counts from 1 too.
@@ -5523,6 +5557,52 @@ inline int AjmInitialize(CpuContext& ctx) {
     const uint32_t contextId = AjmNextContextId().fetch_add(1, std::memory_order_relaxed);
     if (!Detail::Write(ctx, contextAddress, &contextId, sizeof(contextId)))
         return ctx.SetReturn(kAjmErrorInvalidArgument);
+    {
+        std::lock_guard<std::mutex> lock(AjmContextMutex());
+        AjmLiveContexts()[contextId] = true;
+    }
+    ctx.SetReg(CpuRegister::Rax, 0);
+    return 0;
+}
+
+inline int AjmModuleRegister(CpuContext& ctx) {
+    // Kyty ajm.cpp AjmModuleRegister shape: the context must be live, the
+    // codec id must be known, then it must be supported. Kyty ignores the
+    // reserved word. shadPS4/SharpEmu add duplicate/already-registered
+    // errors and reject nonzero reserved; Kyty is the PS5 reference.
+    const uint32_t contextId = static_cast<uint32_t>(ctx[CpuRegister::Rdi]);
+    const uint32_t codec = static_cast<uint32_t>(ctx[CpuRegister::Rsi]);
+    (void)ctx[CpuRegister::Rdx];
+    bool live = false;
+    {
+        std::lock_guard<std::mutex> lock(AjmContextMutex());
+        live = AjmLiveContexts().find(contextId) != AjmLiveContexts().end();
+    }
+    if (!live) return ctx.SetReturn(kAjmErrorInvalidContext);
+    if (!AjmCodecValid(codec)) return ctx.SetReturn(kAjmErrorInvalidParameter);
+    if (!AjmCodecSupported(codec)) return ctx.SetReturn(kAjmErrorCodecNotSupported);
+    ctx.SetReg(CpuRegister::Rax, 0);
+    return 0;
+}
+
+inline int AjmModuleUnregister(CpuContext& ctx) {
+    // Kyty ajm.cpp AjmModuleUnregister returns 0 for every call. shadPS4
+    // validates the codec bound and tracks registration (0x8093000A).
+    (void)ctx[CpuRegister::Rdi];
+    (void)ctx[CpuRegister::Rsi];
+    (void)ctx[CpuRegister::Rdx];
+    ctx.SetReg(CpuRegister::Rax, 0);
+    return 0;
+}
+
+inline int AjmFinalize(CpuContext& ctx) {
+    // Kyty ajm.cpp AjmFinalize returns 0. Drop the context so later register
+    // calls report INVALID_CONTEXT.
+    const uint32_t contextId = static_cast<uint32_t>(ctx[CpuRegister::Rdi]);
+    {
+        std::lock_guard<std::mutex> lock(AjmContextMutex());
+        AjmLiveContexts().erase(contextId);
+    }
     ctx.SetReg(CpuRegister::Rax, 0);
     return 0;
 }
@@ -5718,6 +5798,10 @@ inline void ResetProcessState() {
         std::lock_guard<std::mutex> lock(DirectV2::PoolMutex());
         DirectV2::PoolState() = DirectV2::Pool();
         DirectV2::NextVirtual() = DirectV2::kVirtualBase;
+    }
+    {
+        std::lock_guard<std::mutex> lock(AjmContextMutex());
+        AjmLiveContexts().clear();
     }
     AjmNextContextId().store(1, std::memory_order_relaxed);
 }
@@ -5925,6 +6009,9 @@ inline void Register(ModuleManager& manager) {
     // SharpEmu and KytyPS5 only.
     manager.RegisterExport({"g2tViFIohHE", "sceAudioOut2Initialize", "libSceAudioOut2", Generation::Gen5, AudioOut2Initialize});
     manager.RegisterExport({"dl+4eHSzUu4", "sceAjmInitialize", "libSceAjm", Generation::Gen5, AjmInitialize});
+    manager.RegisterExport({"Q3dyFuwGn64", "sceAjmModuleRegister", "libSceAjm", Generation::Gen5, AjmModuleRegister});
+    manager.RegisterExport({"Wi7DtlLV+KI", "sceAjmModuleUnregister", "libSceAjm", Generation::Gen5, AjmModuleUnregister});
+    manager.RegisterExport({"MHur6qCsUus", "sceAjmFinalize", "libSceAjm", Generation::Gen5, AjmFinalize});
     manager.RegisterExport({"8aI7R7WaOlc", "sceAmprCommandBufferConstructor", "libSceAmpr", Generation::Gen5, AmprCommandBufferConstructor});
     manager.RegisterExport({"a8uLzYY--tM", "sceAmprAprCommandBufferConstructor", "libSceAmpr", Generation::Gen5, AmprAprCommandBufferConstructor});
     manager.RegisterExport({"N-FSPA4S3nI", "sceAmprCommandBufferSetBuffer", "libSceAmpr", Generation::Gen5, AmprCommandBufferSetBuffer});
