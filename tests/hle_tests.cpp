@@ -5244,7 +5244,8 @@ void TestHleTraceRing() {
         Core::Loader::ProgramHeaderFlags::Write | Core::Loader::ProgramHeaderFlags::Execute;
     auto memory = std::make_shared<Core::Memory::NativeVirtualMemory>();
     memory->Map(kCode, 0x2000, 0, nullptr, 0, flags);
-    const std::array<uint64_t, 3> stubs{kImports, kImports + 0x1000, kImports + 0x2000};
+    const std::array<uint64_t, 4> stubs{kImports, kImports + 0x1000, kImports + 0x2000,
+        kImports + 0x3000};
     const uint8_t trap[] = {0x0F, 0x0B};
     for (uint64_t stub : stubs) {
         memory->Map(stub, 0x1000, 0, nullptr, 0, flags);
@@ -5258,14 +5259,20 @@ void TestHleTraceRing() {
     Require(modules->RegisterExport({"traceSecondNid", "TraceSecond", "libTrace", HLE::Generation::Gen5,
         [](HLE::CpuContext& context) { return context.SetReturn(0x2222); }}),
         "could not register TraceSecond");
+    Require(modules->RegisterExport({"traceFailNid", "TraceFail", "libTrace", HLE::Generation::Gen5,
+        [](HLE::CpuContext& context) { return context.SetReturn(static_cast<int32_t>(
+            HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_FOUND)); }}),
+        "could not register TraceFail");
     modules->Freeze();
     const std::unordered_map<uint64_t, std::string> imports{
         {stubs[0], "traceFirstNid"},
         {stubs[1], "traceSecondNid"},
         {stubs[2], "traceMissingNid"},
+        {stubs[3], "traceFailNid"},
     };
 
-    auto buildProgram = [&](bool includeUnresolved, bool faultAfter) {
+    auto buildProgram = [&](bool includeUnresolved, bool faultAfter, int errorCalls = 0,
+                            int unresolvedCalls = 1) {
         std::vector<uint8_t> code;
         auto emit = [&](std::initializer_list<uint8_t> bytes) {
             code.insert(code.end(), bytes.begin(), bytes.end());
@@ -5294,8 +5301,14 @@ void TestHleTraceRing() {
         movEdi(0xAA); movEsi(0xBB);
         movRaxAbs(stubs[1]); alignedCallRax();
         if (includeUnresolved) {
-            movEdi(0xCC);
-            movRaxAbs(stubs[2]); alignedCallRax();
+            for (int index = 0; index < unresolvedCalls; ++index) {
+                movEdi(0xCC);
+                movRaxAbs(stubs[2]); alignedCallRax();
+            }
+        }
+        for (int index = 0; index < errorCalls; ++index) {
+            movEdi(0xDD);
+            movRaxAbs(stubs[3]); alignedCallRax();
         }
         if (faultAfter) {
             emit({0x31, 0xC0});             // xor eax, eax
@@ -5404,6 +5417,59 @@ void TestHleTraceRing() {
             thirdLine.find("traceMissingNid") != std::string::npos &&
             thirdLine.find("ret=0xffffffff80020002") != std::string::npos,
         "fault dump unresolved line is wrong: " + thirdLine);
+
+    // Phase C: launch summary groups unresolved hits and HLE error returns.
+    ring.Reset();
+    log.Clear();
+    const auto summaryCode = buildProgram(true, false, 2, 2);
+    Require(memory->TryWrite(kCode, summaryCode.data(), summaryCode.size()),
+        "could not write summary trace-ring program");
+    const auto summaryResult = dispatcher.DispatchFunction(
+        kCode, HLE::Generation::Gen5, imports, {}, options);
+    Require(summaryResult == HLE::OrbisGen2Result::ORBIS_GEN2_OK,
+        "summary trace-ring guest failed: " + dispatcher.LastError());
+    Require(ring.LastEntries(50).size() == 6,
+        "summary run did not record six calls");
+    const std::array<uint64_t, 6> summaryArgs{};
+    ring.RecordUnresolved(42, "traceKnownMissingNid", summaryArgs, notFoundValue,
+        "TraceKnownMissing");
+    log.Clear();
+    ring.DumpLast("synthetic summary", 50);
+    const auto summaryLog = log.Snapshot();
+    size_t summaryHeader = summaryLog.size();
+    for (size_t index = 0; index < summaryLog.size(); ++index) {
+        if (summaryLog[index].category == "HLE_TRACE" &&
+            summaryLog[index].message == "HLE trace dump (synthetic summary) entries=7") {
+            summaryHeader = index;
+            break;
+        }
+    }
+    Require(summaryHeader < summaryLog.size(), "synthetic summary dump was not logged");
+    auto findSummary = [&](const std::string& needle) {
+        for (size_t index = summaryHeader + 1; index < summaryLog.size(); ++index) {
+            if (summaryLog[index].category == "HLE_TRACE" &&
+                summaryLog[index].message.find(needle) != std::string::npos) return index;
+        }
+        return summaryLog.size();
+    };
+    const size_t unresolvedSummary = findSummary(
+        "HLE trace summary: unresolved hits=3 unique_nids=2");
+    const size_t missingSummary = findSummary(
+        "HLE trace summary: unresolved nid=traceMissingNid name=<unknown> count=2");
+    const size_t knownSummary = findSummary(
+        "HLE trace summary: unresolved nid=traceKnownMissingNid name=TraceKnownMissing count=1");
+    const size_t errorSummary = findSummary(
+        "HLE trace summary: HLE error returns=2 unique_exports=1");
+    const size_t failSummary = findSummary(
+        "HLE trace summary: HLE error name=TraceFail nid=traceFailNid lib=libTrace count=2 returns=0xffffffff80020002:2");
+    Require(unresolvedSummary < summaryLog.size() && missingSummary < summaryLog.size() &&
+            knownSummary < summaryLog.size() && errorSummary < summaryLog.size() &&
+            failSummary < summaryLog.size(),
+        "synthetic summary lines are missing");
+    Require(unresolvedSummary > summaryHeader + 7 && errorSummary > unresolvedSummary &&
+            missingSummary > unresolvedSummary && knownSummary > unresolvedSummary,
+        "synthetic summary was not printed after the ring entries");
+    Require(failSummary > errorSummary, "error detail was not printed after its summary header");
 
     // Ring capacity and unresolved dump dedup.
     ring.Reset();

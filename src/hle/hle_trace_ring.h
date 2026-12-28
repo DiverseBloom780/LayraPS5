@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -137,6 +138,9 @@ public:
         lastHleName_.clear();
         unresolvedDumped_.clear();
         liveThreads_.clear();
+        unresolvedSummary_.clear();
+        errorReturnSummary_.clear();
+        knownNames_.clear();
     }
 
     void RecordResolved(uint64_t threadId, const std::string& libraryName,
@@ -146,15 +150,27 @@ public:
         AppendLocked(threadId, nid, name, libraryName, args, returnValue, false);
         hleCallCount_.fetch_add(1, std::memory_order_relaxed);
         lastHleName_ = name.empty() ? "-" : name;
+        if (!nid.empty() && !name.empty()) knownNames_[nid] = name;
+        if (IsErrorReturn(returnValue)) {
+            ErrorReturnSummary& summary = errorReturnSummary_[{nid, name}];
+            if (summary.name.empty()) summary.name = name;
+            if (summary.libraryName.empty()) summary.libraryName = libraryName;
+            ++summary.count;
+            ++summary.returns[returnValue];
+        }
     }
 
     void RecordUnresolved(uint64_t threadId, const std::string& nid,
-                          const std::array<uint64_t, 6>& args, uint64_t returnValue) {
+                          const std::array<uint64_t, 6>& args, uint64_t returnValue,
+                          const std::string& knownName = {}) {
         std::lock_guard<std::mutex> lock(mutex_);
-        AppendLocked(threadId, nid, "<unresolved>", "<unknown-library>",
-            args, returnValue, true);
+        AppendLocked(threadId, nid, knownName.empty() ? "<unresolved>" : knownName,
+            "<unknown-library>", args, returnValue, true);
         hleCallCount_.fetch_add(1, std::memory_order_relaxed);
         lastHleName_ = "<unresolved:" + nid + ">";
+        UnresolvedSummary& summary = unresolvedSummary_[nid];
+        ++summary.count;
+        if (!knownName.empty()) summary.name = knownName;
     }
 
     void AddInstructions(uint64_t count) {
@@ -203,16 +219,84 @@ public:
     }
 
     void DumpLast(const std::string& reason, size_t maxCount = kDumpCount) {
+        struct UnresolvedLine {
+            std::string nid;
+            std::string name;
+            uint64_t count = 0;
+        };
+        struct ErrorLine {
+            std::string nid;
+            std::string name;
+            std::string libraryName;
+            uint64_t count = 0;
+            std::vector<std::pair<uint64_t, uint64_t>> returns;
+        };
         std::vector<HleTraceEntry> entries;
+        std::vector<UnresolvedLine> unresolved;
+        std::vector<ErrorLine> errorReturns;
+        uint64_t unresolvedHits = 0;
+        uint64_t errorHits = 0;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             const size_t count = (std::min)(maxCount, entries_.size());
             entries.assign(entries_.end() - static_cast<std::ptrdiff_t>(count), entries_.end());
+            for (const auto& [nid, summary] : unresolvedSummary_) {
+                std::string name = summary.name;
+                if (name.empty()) {
+                    const auto known = knownNames_.find(nid);
+                    if (known != knownNames_.end()) name = known->second;
+                }
+                unresolved.push_back({nid, name, summary.count});
+                unresolvedHits += summary.count;
+            }
+            for (const auto& [key, summary] : errorReturnSummary_) {
+                ErrorLine line;
+                line.nid = key.first;
+                line.name = summary.name.empty() ? key.second : summary.name;
+                line.libraryName = summary.libraryName;
+                line.count = summary.count;
+                line.returns.assign(summary.returns.begin(), summary.returns.end());
+                errorHits += summary.count;
+                errorReturns.push_back(std::move(line));
+            }
         }
+        std::sort(unresolved.begin(), unresolved.end(),
+            [](const UnresolvedLine& left, const UnresolvedLine& right) {
+                if (left.count != right.count) return left.count > right.count;
+                return left.nid < right.nid;
+            });
+        std::sort(errorReturns.begin(), errorReturns.end(),
+            [](const ErrorLine& left, const ErrorLine& right) {
+                if (left.count != right.count) return left.count > right.count;
+                if (left.nid != right.nid) return left.nid < right.nid;
+                return left.name < right.name;
+            });
         LOG_INFO("HLE_TRACE", "HLE trace dump (" + reason + ") entries=" +
             std::to_string(entries.size()));
         for (const auto& entry : entries) {
             LOG_INFO("HLE_TRACE", FormatEntry(entry));
+        }
+        LOG_INFO("HLE_TRACE", "HLE trace summary: unresolved hits=" +
+            std::to_string(unresolvedHits) + " unique_nids=" +
+            std::to_string(unresolved.size()));
+        for (const auto& line : unresolved) {
+            LOG_INFO("HLE_TRACE", "HLE trace summary: unresolved nid=" + line.nid +
+                " name=" + (line.name.empty() ? "<unknown>" : line.name) +
+                " count=" + std::to_string(line.count));
+        }
+        LOG_INFO("HLE_TRACE", "HLE trace summary: HLE error returns=" +
+            std::to_string(errorHits) + " unique_exports=" +
+            std::to_string(errorReturns.size()));
+        for (const auto& line : errorReturns) {
+            std::ostringstream returns;
+            for (size_t index = 0; index < line.returns.size(); ++index) {
+                if (index != 0) returns << ',';
+                returns << TraceHex(line.returns[index].first) << ':' << line.returns[index].second;
+            }
+            LOG_INFO("HLE_TRACE", "HLE trace summary: HLE error name=" +
+                (line.name.empty() ? "-" : line.name) + " nid=" + line.nid +
+                " lib=" + (line.libraryName.empty() ? "-" : line.libraryName) +
+                " count=" + std::to_string(line.count) + " returns=" + returns.str());
         }
     }
 
@@ -234,6 +318,25 @@ public:
     }
 
 private:
+    struct UnresolvedSummary {
+        uint64_t count = 0;
+        std::string name;
+    };
+
+    struct ErrorReturnSummary {
+        std::string name;
+        std::string libraryName;
+        uint64_t count = 0;
+        std::map<uint64_t, uint64_t> returns;
+    };
+
+    /// SCE/ORBIS errors are negative int32 values sign-extended into RAX, or
+    /// zero-extended 32-bit codes with bit 31 set.
+    static bool IsErrorReturn(uint64_t value) {
+        if (static_cast<int64_t>(value) < 0) return true;
+        return (value >> 32) == 0 && (value & 0x80000000ULL) != 0;
+    }
+
     void AppendLocked(uint64_t threadId, const std::string& nid,
                       const std::string& name, const std::string& libraryName,
                       const std::array<uint64_t, 6>& args, uint64_t returnValue,
@@ -275,6 +378,9 @@ private:
     std::deque<HleTraceEntry> entries_;
     uint64_t nextSequence_ = 1;
     std::unordered_set<std::string> unresolvedDumped_;
+    std::map<std::string, UnresolvedSummary> unresolvedSummary_;
+    std::map<std::pair<std::string, std::string>, ErrorReturnSummary> errorReturnSummary_;
+    std::unordered_map<std::string, std::string> knownNames_;
     std::unordered_map<uint64_t, std::shared_ptr<LiveThread>> liveThreads_;
     std::atomic<uint64_t> totalInstructions_{0};
     std::atomic<uint64_t> hleCallCount_{0};
