@@ -19,6 +19,7 @@ struct ParamInfo {
     std::string title;
     std::string titleId;
     std::string version;
+    bool supportsPs5Pro = false; // attribute3 PS5 Pro Enhanced flag (0x00400000)
 };
 
 /// Reads PS5 game metadata from param.json.

@@ -3,6 +3,7 @@
 
 #include "param_loader.h"
 #include <nlohmann/json.hpp>
+#include <cstdint>
 #include <cstdio>
 
 namespace Layra::Core::Loader {
@@ -105,6 +106,18 @@ std::optional<ParamInfo> Ps5ParamJsonReader::TryReadPs5Param(const std::vector<u
         if (info.version.empty()) info.version = GetString(root, "targetContentVersion");
 
         info.title = ExtractTitleName(root);
+
+        // PS5 Pro Enhanced titles carry bit 0x00400000 in attribute3.
+        if (root.contains("attribute3")) {
+            const auto& attribute = root["attribute3"];
+            if (attribute.is_number_unsigned()) {
+                info.supportsPs5Pro = (attribute.get<uint64_t>() & 0x00400000ULL) != 0;
+            } else if (attribute.is_number_integer()) {
+                const int64_t value = attribute.get<int64_t>();
+                info.supportsPs5Pro = value >= 0 &&
+                    (static_cast<uint64_t>(value) & 0x00400000ULL) != 0;
+            }
+        }
 
         return info;
     } catch (const json::exception&) {

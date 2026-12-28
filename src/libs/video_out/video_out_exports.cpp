@@ -45,6 +45,7 @@ constexpr int32_t kMaxPorts = 4; // Matches the reference's MaxOpenPorts.
 // submitProcessTimeCounter follows the 0x40-byte Gen4-shaped prefix.
 constexpr size_t kFlipStatusSize = 0x80;
 constexpr size_t kResolutionStatusSize = 0x30;
+constexpr size_t kOutputStatusSize = 0x30;
 constexpr size_t kBufferAttributeSize = 0x20;
 constexpr size_t kBufferAttribute2Size = 0x28;
 constexpr size_t kBufferEntry2Size = 0x10;
@@ -447,6 +448,27 @@ int32_t VideoOutService::GetResolutionStatus(int32_t handle, HLE::CpuContext& co
     return kOk;
 }
 
+int32_t VideoOutService::GetOutputStatus(int32_t handle, HLE::CpuContext& context,
+                                         uint64_t address) {
+    if (address == 0) return kErrInvalidAddress;
+    // Verified 0x30-byte output status layout (Kyty/SharpEmu): resolution class
+    // at +0x00, dynamic range at +0x04, refresh-rate code at +0x08, HDR flags
+    // at +0x10, then 0x18 reserved bytes. Match Layra's existing display model:
+    // 1080p class, SDR dynamic range, 59.94 Hz code, no HDR flags.
+    std::array<uint8_t, kOutputStatusSize> status{};
+    WriteI32(status.data() + 0x00, 1);
+    WriteI32(status.data() + 0x04, 1);
+    WriteU64(status.data() + 0x08, 3);
+    WriteU64(status.data() + 0x10, 0);
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!FindPortLocked(handle)) return kErrInvalidHandle;
+    if (!context.Memory().TryWrite(address, status.data(), status.size())) {
+        return kErrMemoryFault;
+    }
+    return kOk;
+}
+
 // --- HLE handlers -----------------------------------------------------------
 
 void VideoOutExports::RegisterExports(HLE::ModuleManager& manager) {
@@ -467,6 +489,7 @@ void VideoOutExports::RegisterExports(HLE::ModuleManager& manager) {
         {"U46NwOiJpys", "sceVideoOutSubmitFlip", &VideoOutExports::VideoOutSubmitFlip},
         {"SbU3dwp80lQ", "sceVideoOutGetFlipStatus", &VideoOutExports::VideoOutGetFlipStatus},
         {"6kPnj51T62Y", "sceVideoOutGetResolutionStatus", &VideoOutExports::VideoOutGetResolutionStatus},
+        {"utPrVdxio-8", "sceVideoOutGetOutputStatus", &VideoOutExports::VideoOutGetOutputStatus},
     };
 
     int registered = 0;
@@ -634,6 +657,14 @@ int VideoOutExports::VideoOutGetResolutionStatus(HLE::CpuContext& ctx) {
     const auto handle = static_cast<int32_t>(ctx[HLE::CpuRegister::Rdi]);
     const auto address = ctx[HLE::CpuRegister::Rsi];
     const int32_t result = VideoOutService::Instance().GetResolutionStatus(handle, ctx, address);
+    ctx.SetReturn(result);
+    return result;
+}
+
+int VideoOutExports::VideoOutGetOutputStatus(HLE::CpuContext& ctx) {
+    const auto handle = static_cast<int32_t>(ctx[HLE::CpuRegister::Rdi]);
+    const auto address = ctx[HLE::CpuRegister::Rsi];
+    const int32_t result = VideoOutService::Instance().GetOutputStatus(handle, ctx, address);
     ctx.SetReturn(result);
     return result;
 }

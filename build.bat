@@ -17,7 +17,7 @@ call "%VSDIR%\VC\Auxiliary\Build\vcvars64.bat"
 if errorlevel 1 exit /b 1
 
 rem All builds use this one build tree inside the project folder.
-set "BUILD_DIR=%~dp0build-cycle12"
+set "BUILD_DIR=%~dp0build"
 
 cmake -S "%~dp0." -B "%BUILD_DIR%" -G "Visual Studio 18 2026" -A x64
 if errorlevel 1 exit /b 1

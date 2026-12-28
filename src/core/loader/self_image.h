@@ -91,7 +91,8 @@ public:
         uint64_t tlsImageAddress = 0,
         uint64_t tlsFileSize = 0,
         uint64_t tlsAlignment = 0,
-        std::vector<uint8_t> tlsImage = {})
+        std::vector<uint8_t> tlsImage = {},
+        bool supportsPs5Pro = false)
         : isSelf_(isSelf)
         , elfHeader_(elfHeader)
         , programHeaders_(std::move(programHeaders))
@@ -117,6 +118,7 @@ public:
         , tlsFileSize_(tlsFileSize)
         , tlsAlignment_(tlsAlignment)
         , tlsImage_(std::move(tlsImage))
+        , supportsPs5Pro_(supportsPs5Pro)
     {}
 
     // --- Accessors ---
@@ -140,6 +142,7 @@ public:
     const std::string& Title() const { return title_; }
     const std::string& TitleId() const { return titleId_; }
     const std::string& Version() const { return version_; }
+    bool SupportsPs5Pro() const { return supportsPs5Pro_; }
     uint32_t TlsModuleId() const { return tlsModuleId_; }
     uint64_t TlsMemorySize() const { return tlsMemorySize_; }
 
@@ -169,6 +172,7 @@ private:
     std::string title_;
     std::string titleId_;
     std::string version_;
+    bool supportsPs5Pro_;
     uint32_t tlsModuleId_;
     uint64_t tlsMemorySize_;
     uint64_t tlsStaticOffset_;

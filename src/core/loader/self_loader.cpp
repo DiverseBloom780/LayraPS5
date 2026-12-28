@@ -360,7 +360,8 @@ std::shared_ptr<SelfImage> SelfLoader::LoadCore(
         tlsInfo.imageAddress,
         tlsInfo.fileSize,
         tlsInfo.alignment,
-        std::move(tlsImage)
+        std::move(tlsImage),
+        paramInfo && paramInfo->supportsPs5Pro
     );
 }
 
@@ -428,7 +429,8 @@ std::optional<ParamInfo> SelfLoader::TryLoadParamJson(
             LOG_INFO("LOADER", "Loading param.json at " + path);
             auto info = Ps5ParamJsonReader::TryReadPs5Param(*fs, path);
             if (info) {
-                LOG_INFO("LOADER", "Title: " + info->title + ", TitleId: " + info->titleId + ", Version: " + info->version);
+                LOG_INFO("LOADER", "Title: " + info->title + ", TitleId: " + info->titleId +
+                    ", Version: " + info->version + (info->supportsPs5Pro ? ", PS5 Pro Enhanced" : ""));
             }
             return info;
         }

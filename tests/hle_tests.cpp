@@ -106,6 +106,65 @@ void TestRegistry() {
         "ambiguous name lookup did not deterministically retain the first export");
 }
 
+void TestDirectMemoryBudget() {
+    constexpr uint64_t kBaseDirect = 12ull * 1024ull * 1024ull * 1024ull;
+    constexpr uint64_t kProDirect = kBaseDirect + 1216ull * 1024ull * 1024ull;
+    Libs::Kernel::RuntimeCompat::DirectV2::ResetDirectMemoryBudget();
+    HLE::ModuleManager manager;
+    Libs::Kernel::RuntimeCompat::Register(manager);
+    TestMemory memory;
+    memory.Map(TestMemory::kBase, 0x1000, 0, nullptr, 0,
+        Core::Loader::ProgramHeaderFlags::Read | Core::Loader::ProgramHeaderFlags::Write);
+    HLE::CpuContext context(memory, HLE::Generation::Gen5);
+    const auto invoke = [&](const char* nid) {
+        HLE::ExportedFunction function;
+        Require(manager.TryGetExport(nid, HLE::Generation::Gen5, function),
+            std::string("missing direct-memory export ") + nid);
+        const auto result = HLE::InvokeHleHandler(function, context);
+        Require(!result.threw, std::string("direct-memory export threw: ") + nid);
+        return result.guestRax;
+    };
+    const auto getFreeDirect = [&](uint64_t slot) {
+        context.SetReg(HLE::CpuRegister::Rdi, slot);
+        context.SetReg(HLE::CpuRegister::Rsi, 0);
+        context.SetReg(HLE::CpuRegister::Rdx, 0);
+        context.SetReg(HLE::CpuRegister::Rcx, 0);
+        context.SetReg(HLE::CpuRegister::R8, 0);
+        Require(invoke("C0f7TJcbfac") == 0, "sceKernelAvailableDirectMemorySize failed");
+        uint64_t available = 0;
+        Require(memory.TryRead(slot, reinterpret_cast<uint8_t*>(&available), sizeof(available)),
+            "available direct-memory output was not written");
+        return available;
+    };
+
+    Require(invoke("pO96TwzOm5E") == kBaseDirect,
+        "sceKernelGetDirectMemorySize did not report the 12 GiB base title budget");
+    const uint64_t freeSlot = TestMemory::kBase + 0x100;
+    Require(getFreeDirect(freeSlot) == kBaseDirect,
+        "available direct memory did not match the initial 12 GiB pool");
+
+    const uint64_t physicalSlot = TestMemory::kBase + 0x200;
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    context.SetReg(HLE::CpuRegister::Rsi, 0);
+    context.SetReg(HLE::CpuRegister::Rdx, 0x4000);
+    context.SetReg(HLE::CpuRegister::Rcx, 0x4000);
+    context.SetReg(HLE::CpuRegister::R8, 3);
+    context.SetReg(HLE::CpuRegister::R9, physicalSlot);
+    Require(invoke("rTXw65xmLIA") == 0, "direct-memory allocation failed");
+    int64_t physical = -1;
+    Require(memory.TryRead(physicalSlot, reinterpret_cast<uint8_t*>(&physical), sizeof(physical)) &&
+        physical == 0, "direct-memory allocation did not return offset zero");
+    Require(getFreeDirect(freeSlot) == kBaseDirect - 0x4000,
+        "available direct memory did not decrease with the live allocation");
+
+    Libs::Kernel::RuntimeCompat::DirectV2::ConfigureTitleBudget(true);
+    Require(invoke("pO96TwzOm5E") == kProDirect,
+        "PS5 Pro title budget did not report 13,504 MiB");
+    Require(getFreeDirect(freeSlot) == kProDirect,
+        "available direct memory did not follow the PS5 Pro pool budget");
+    Libs::Kernel::RuntimeCompat::DirectV2::ResetDirectMemoryBudget();
+}
+
 void TestRegisteredExports() {
     HLE::ModuleManager manager;
     Libs::Kernel::KernelExports::RegisterExports(manager);
@@ -164,8 +223,8 @@ void TestRegisteredExports() {
                                  directSizeExport),
             "sceKernelGetDirectMemorySize compatibility export was not registered");
     result = HLE::InvokeHleHandler(directSizeExport, context);
-    Require(!result.threw && result.guestRax == 16ull * 1024ull * 1024ull * 1024ull,
-            "direct memory size did not report the 16 GiB reference window");
+    Require(!result.threw && result.guestRax == 12ull * 1024ull * 1024ull * 1024ull,
+            "direct memory size did not report the 12 GiB PS5 base title budget");
 
     // clock_gettime writes {tv_sec, tv_nsec} for realtime and monotonic clocks
     // and fails with -1 plus errno for a null/bad pointer or bad clock id.
@@ -3512,7 +3571,7 @@ void TestLibcInternalServices() {
                 offset >= 0, "window allocation output was unreadable");
         return static_cast<uint64_t>(offset);
     };
-    const uint64_t windowStart = 0x300000000ULL;
+    const uint64_t windowStart = 0x300000000ULL - 0x200000ULL;
     const uint64_t windowEnd = windowStart + 0x80000ULL;
     setEnv("LAYRA_DIRECT_ALLOC_NEXT_FIT", "0");
     {
@@ -4864,10 +4923,10 @@ void TestAbiAndGuestMemory() {
 void TestVideoOutRegistry() {
     HLE::ModuleManager manager;
     Libs::VideoOut::VideoOutExports::RegisterExports(manager);
-    const std::array<const char*, 9> nids{
+    const std::array<const char*, 10> nids{
         "Up36PTk687E", "uquVH4-Du78", "CBiu4mCE1DA", "w3BY+tAEiQY",
         "rKBUtgRrtbk", "N5KDtkIjjJ4", "U46NwOiJpys", "SbU3dwp80lQ",
-        "6kPnj51T62Y"};
+        "6kPnj51T62Y", "utPrVdxio-8"};
     for (const char* nid : nids) {
         HLE::ExportedFunction function;
         Require(manager.TryGetExport(nid, HLE::Generation::Gen5, function),
@@ -5125,6 +5184,32 @@ void TestVideoOutHandlers() {
     SetVideoOutArgs(ctx, static_cast<uint64_t>(handle), 0x1);
     Require(VideoOutExports::VideoOutGetResolutionStatus(ctx) == kVideoOutInvalidAddress,
         "GetResolutionStatus reported the wrong error for an unwritable destination");
+
+    const uint64_t outputStatusAddress = kStructs + 0x480;
+    SetVideoOutArgs(ctx, static_cast<uint64_t>(handle), outputStatusAddress);
+    Require(VideoOutExports::VideoOutGetOutputStatus(ctx) == 0,
+        "GetOutputStatus failed for a live port");
+    std::array<uint8_t, 0x30> outputStatus{};
+    Require(memory->TryRead(outputStatusAddress, outputStatus.data(), outputStatus.size()),
+        "could not read the output status");
+    int32_t outputResolution = 0, outputDynamicRange = 0;
+    uint64_t outputRefreshCode = 0, outputFlags = ~0ULL;
+    std::memcpy(&outputResolution, outputStatus.data() + 0x00, 4);
+    std::memcpy(&outputDynamicRange, outputStatus.data() + 0x04, 4);
+    std::memcpy(&outputRefreshCode, outputStatus.data() + 0x08, 8);
+    std::memcpy(&outputFlags, outputStatus.data() + 0x10, 8);
+    Require(outputResolution == 1 && outputDynamicRange == 1 &&
+            outputRefreshCode == 3 && outputFlags == 0,
+        "output status did not report 1080p SDR at the 59.94 Hz code");
+    SetVideoOutArgs(ctx, 999, outputStatusAddress);
+    Require(VideoOutExports::VideoOutGetOutputStatus(ctx) == kVideoOutInvalidHandle,
+        "GetOutputStatus accepted an unknown handle");
+    SetVideoOutArgs(ctx, static_cast<uint64_t>(handle), 0);
+    Require(VideoOutExports::VideoOutGetOutputStatus(ctx) == kVideoOutInvalidAddress,
+        "GetOutputStatus accepted a null destination");
+    SetVideoOutArgs(ctx, static_cast<uint64_t>(handle), 0x1);
+    Require(VideoOutExports::VideoOutGetOutputStatus(ctx) == kVideoOutMemoryFault,
+        "GetOutputStatus reported the wrong error for an unwritable destination");
 
     std::array<uint8_t, 0x80> status{};
     uint64_t flipCount = 0;
@@ -6060,6 +6145,7 @@ int main(int argc, char** argv) {
         const std::string selected = argc > 1 ? argv[1] : "all";
         if (selected == "all" || selected == "registry") TestRegistry();
         if (selected == "all" || selected == "data-symbols") TestHleDataSymbols();
+        if (selected == "all" || selected == "budget") TestDirectMemoryBudget();
         if (selected == "all" || selected == "libc-internal") TestLibcInternalServices();
         if (selected == "all" || selected == "libc-internal") TestKernelCompatAdditions();
         if (selected == "all" || selected == "exports" || selected == "batch-map")
@@ -6100,7 +6186,7 @@ int main(int argc, char** argv) {
         if (selected == "all" || selected == "videoout-guest") TestVideoOutGuestFrame();
         #endif
         if (selected != "all" && selected != "registry" && selected != "data-symbols" &&
-            selected != "libc-internal" && selected != "abi" && selected != "exports"
+            selected != "budget" && selected != "libc-internal" && selected != "abi" && selected != "exports"
             && selected != "batch-map" && selected != "ledger" && selected != "time" && selected != "module-info"
             && selected != "kernel-module" && selected != "dlsym"
             && selected != "tls" && selected != "videoout" && selected != "rwlock"

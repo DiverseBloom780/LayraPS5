@@ -1181,9 +1181,9 @@ void TestModuleInitializerCrossModuleHleDispatch() {
         Require(memory->TryRead(moduleA->loadBias + 0x900,
                     reinterpret_cast<uint8_t*>(&returned), sizeof(returned)),
             "could not read the cross-module HLE return value");
-        constexpr uint64_t kDirectMemoryBytes = 16ULL * 1024ULL * 1024ULL * 1024ULL;
+        constexpr uint64_t kDirectMemoryBytes = 12ULL * 1024ULL * 1024ULL * 1024ULL;
         Require(returned == kDirectMemoryBytes,
-            "sceKernelGetDirectMemorySize did not return the 16 GiB direct memory size");
+            "sceKernelGetDirectMemorySize did not return the 12 GiB base title budget");
         memory.reset();
         runtime.reset();
         RequireGuestImageReleased();
@@ -4024,9 +4024,9 @@ void TestDirectMemoryResetBetweenRuns() {
                     return result.guestRax;
                 };
                 if (firstRun) {
-                    // Fill the whole 16 GiB direct pool, then confirm the next
+                    // Fill the whole 12 GiB base direct pool, then confirm the next
                     // allocation fails with TRY_AGAIN (0x80020023).
-                    results.run1First = invoke(0x400000000ULL);
+                    results.run1First = invoke(0x300000000ULL);
                     results.run1Second = invoke(0x20c000ULL);
                     results.calls += 2;
                 } else {
@@ -4052,6 +4052,99 @@ void TestDirectMemoryResetBetweenRuns() {
             "direct memory pool was not reset between launches; second run returned " +
                 std::to_string(results.run2First));
     } catch (...) {
+        std::filesystem::remove_all(root, ignored);
+        throw;
+    }
+    runtime.reset();
+    memory.reset();
+    modules.reset();
+    std::filesystem::remove_all(root, ignored);
+}
+
+void TestPs5ProTitleDirectMemoryBudget() {
+    using Runtime::ExecutionOutcome;
+    const auto parseParam = [](const char* text) {
+        const std::string json(text);
+        return Loader::Ps5ParamJsonReader::TryReadPs5Param(
+            std::vector<uint8_t>(json.begin(), json.end()));
+    };
+    const auto baseline = parseParam(R"({"titleId":"PPSA00000","attribute3":0})");
+    Require(baseline && !baseline->supportsPs5Pro,
+        "param.json without the Pro Enhanced flag was treated as PS5 Pro");
+    const auto proTitle = parseParam(R"({"titleId":"PPSA00000","attribute3":4194304})");
+    Require(proTitle && proTitle->supportsPs5Pro,
+        "param.json attribute3 PS5 Pro Enhanced flag was not detected");
+
+    const auto root = std::filesystem::current_path() / "layra_ps5pro_budget";
+    std::error_code ignored;
+    std::filesystem::remove_all(root, ignored);
+    std::filesystem::create_directories(root / "sce_sys");
+    const auto path = root / "eboot.bin";
+    WriteFixture(path, MakeRunnableSyntheticElf());
+    {
+        std::ofstream param(root / "sce_sys" / "param.json");
+        Require(param.is_open(), "could not create PS5 Pro title param.json");
+        param << "{\"titleId\":\"PPSA00000\",\"attribute3\":4194304,"
+                 "\"localizedParameters\":{\"defaultLanguage\":\"en-US\","
+                 "\"en-US\":{\"titleName\":\"Budget Test\"}}}";
+        Require(param.good(), "could not write PS5 Pro title param.json");
+    }
+    constexpr uint64_t kProDirect = (12288ULL + 1216ULL) * 1024ULL * 1024ULL;
+    struct Results {
+        uint64_t size = 0;
+        uint64_t available = 0;
+        bool threw = false;
+    } results;
+    auto runtime = Runtime::LayraRuntime::CreateDefault();
+    runtime->SetModuleSearchPaths({root.string()});
+    auto memory = runtime->GetVirtualMemory();
+    auto modules = runtime->GetModuleManager();
+    Layra::HLE::ExportedFunction directSize;
+    Layra::HLE::ExportedFunction directAvailable;
+    Require(modules->TryGetExport("pO96TwzOm5E", Layra::HLE::Generation::Gen5, directSize),
+        "sceKernelGetDirectMemorySize export was not registered");
+    Require(modules->TryGetExport("C0f7TJcbfac", Layra::HLE::Generation::Gen5, directAvailable),
+        "sceKernelAvailableDirectMemorySize export was not registered");
+    runtime->SetBeforeProcessEntryHookForTesting(
+        [&results, memory, directSize, directAvailable](
+            Cpu::CpuDispatcher&, Loader::GuestTlsManager&) {
+            Loader::LoadedModule mainModule;
+            if (!Loader::ModuleRegistry::Instance().TryGetModuleByName("eboot.bin", mainModule)) {
+                results.threw = true;
+                return;
+            }
+            const uint64_t outAddress = mainModule.imageBase + 0x830;
+            Layra::HLE::CpuContext context(*memory, Layra::HLE::Generation::Gen5);
+            auto invoke = [&](const Layra::HLE::ExportedFunction& function) {
+                const auto result = Layra::HLE::InvokeHleHandler(function, context);
+                if (result.threw) results.threw = true;
+                return result.guestRax;
+            };
+            results.size = invoke(directSize);
+            context.SetReg(Layra::HLE::CpuRegister::Rdi, outAddress);
+            context.SetReg(Layra::HLE::CpuRegister::Rsi, 0);
+            context.SetReg(Layra::HLE::CpuRegister::Rdx, 0);
+            context.SetReg(Layra::HLE::CpuRegister::Rcx, 0);
+            context.SetReg(Layra::HLE::CpuRegister::R8, 0);
+            if (invoke(directAvailable) != 0 ||
+                !memory->TryRead(outAddress, reinterpret_cast<uint8_t*>(&results.available),
+                    sizeof(results.available))) {
+                results.threw = true;
+            }
+        });
+    try {
+        const auto result = runtime->RunDetailed(path.string());
+        Require(result.outcome == ExecutionOutcome::GuestReturned && !results.threw,
+            "PS5 Pro title budget run did not complete: " + result.diagnostic);
+        Require(results.size == kProDirect,
+            "PS5 Pro title direct size was " + std::to_string(results.size) +
+            " instead of " + std::to_string(kProDirect));
+        Require(results.available == kProDirect,
+            "available direct memory did not match the PS5 Pro pool state");
+    } catch (...) {
+        runtime.reset();
+        memory.reset();
+        modules.reset();
         std::filesystem::remove_all(root, ignored);
         throw;
     }
@@ -4198,6 +4291,11 @@ int main(int argc, char** argv) {
         if (argc > 1 && std::string(argv[1]) == "--direct-reset") {
             TestDirectMemoryResetBetweenRuns();
             std::cout << "LayraPS5 direct memory reset between runs test passed.\n";
+            return 0;
+        }
+        if (argc > 1 && std::string(argv[1]) == "--title-budget") {
+            TestPs5ProTitleDirectMemoryBudget();
+            std::cout << "LayraPS5 PS5 Pro title direct budget test passed.\n";
             return 0;
         }
         if (argc > 1 && std::string(argv[1]) == "--pthread-once") {

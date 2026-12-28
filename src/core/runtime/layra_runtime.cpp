@@ -434,6 +434,7 @@ void LayraRuntime::EmitImageDiagnostics(const Loader::SelfImage& image) {
         {"title", image.Title()},
         {"title_id", image.TitleId()},
         {"version", image.Version()},
+        {"ps5_pro_enhanced", image.SupportsPs5Pro() ? "true" : "false"},
     });
 
     const size_t kMaxUnresolvedEvents = 4096;
@@ -1135,6 +1136,7 @@ RuntimeExecutionResult LayraRuntime::ExecuteReserved(
             {{"path", ebootPath}});
         auto process = LoadImage(ebootPath);
         auto image = process.mainImage;
+        Libs::Kernel::RuntimeCompat::DirectV2::ConfigureTitleBudget(image->SupportsPs5Pro());
         stillLoading = false;
         // Bind the main image's real proc_param block for this run before any
         // dependency initializer can call sceKernelGetProcParam. The size at

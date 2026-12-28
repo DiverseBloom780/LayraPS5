@@ -4116,28 +4116,33 @@ inline int AvailableFlexibleMemorySize(CpuContext& ctx) {
 
 namespace DirectV2 {
 
-// Reference layout (SharpEmu GuestMemoryLayout): 16 GiB direct memory plus
-// 448 MiB flexible memory. The values are guest physical accounting, not host
-// commit charge; the backing store commits pages only when they are touched.
-// LAYRA_DIRECT_MEMORY_SIZE is a diagnostic-only override (bytes, decimal or
-// 0x hex) and leaves the default at 16 GiB when unset or invalid.
-constexpr uint64_t kDirectBytes = 16ull * 1024ull * 1024ull * 1024ull;
+// Reference layout (SharpEmu GuestMemoryLayout.TitleMemoryBudget): the base
+// PS5 title budget is 12,288 MiB direct memory after the 448 MiB flexible
+// reserve and the 64 MiB system reservation. PS5 Pro-enhanced titles add
+// 1,216 MiB when sce_sys/param.json attribute3 has the Pro Enhanced flag
+// (0x00400000). LAYRA_DIRECT_MEMORY_SIZE is a diagnostic-only override
+// (bytes, decimal or 0x hex); when unset or invalid the title budget applies.
+constexpr uint64_t kBaseDirectBytes = 12288ull * 1024ull * 1024ull;
+constexpr uint64_t kProExtraBytes = 1216ull * 1024ull * 1024ull;
 constexpr uint64_t kFlexibleBytes = 448ull * 1024ull * 1024ull;
-inline uint64_t ParseDirectBytes() {
+inline uint64_t ParseDirectBytes(uint64_t fallback) {
     const char* text = std::getenv("LAYRA_DIRECT_MEMORY_SIZE");
-    if (text == nullptr || text[0] == '\0') return kDirectBytes;
+    if (text == nullptr || text[0] == '\0') return fallback;
     errno = 0;
     char* end = nullptr;
     const unsigned long long parsed = std::strtoull(text, &end, 0);
     if (errno != 0 || end == text || *end != '\0' || parsed == 0 ||
         parsed > (std::numeric_limits<uint64_t>::max)() - kFlexibleBytes) {
-        return kDirectBytes;
+        return fallback;
     }
     return static_cast<uint64_t>(parsed);
 }
-inline uint64_t DirectBytes() {
-    static const uint64_t value = ParseDirectBytes();
+inline std::atomic<uint64_t>& DirectBudgetBytes() {
+    static std::atomic<uint64_t> value{ParseDirectBytes(kBaseDirectBytes)};
     return value;
+}
+inline uint64_t DirectBytes() {
+    return DirectBudgetBytes().load(std::memory_order_relaxed);
 }
 inline uint64_t BackingBytes() {
     return DirectBytes() + kFlexibleBytes;
@@ -4219,6 +4224,28 @@ inline Pool& PoolState() {
 inline uint64_t& NextVirtual() {
     static uint64_t value = kVirtualBase;
     return value;
+}
+
+inline void ResetDirectMemoryBudget() {
+    const uint64_t budget = ParseDirectBytes(kBaseDirectBytes);
+    std::lock_guard<std::mutex> lock(PoolMutex());
+    DirectBudgetBytes().store(budget, std::memory_order_relaxed);
+    PoolState() = Pool();
+    NextVirtual() = kVirtualBase;
+}
+
+inline void ConfigureTitleBudget(bool supportsPs5Pro) {
+    const uint64_t preferred = kBaseDirectBytes + (supportsPs5Pro ? kProExtraBytes : 0);
+    const uint64_t budget = ParseDirectBytes(preferred);
+    {
+        std::lock_guard<std::mutex> lock(PoolMutex());
+        DirectBudgetBytes().store(budget, std::memory_order_relaxed);
+        PoolState() = Pool();
+        NextVirtual() = kVirtualBase;
+    }
+    LOG_INFO("KERNEL", "Direct memory budget: " +
+        std::to_string(budget / (1024ull * 1024ull)) + " MiB (" +
+        (supportsPs5Pro ? "PS5 Pro title" : "PS5 base title") + ")");
 }
 
 inline bool IsAligned(uint64_t value, uint64_t alignment) {
@@ -5887,11 +5914,7 @@ inline void ResetProcessState() {
         Detail::GuestRangeNext() = 0;
     }
     Detail::BatchMapCallCount().store(0, std::memory_order_relaxed);
-    {
-        std::lock_guard<std::mutex> lock(DirectV2::PoolMutex());
-        DirectV2::PoolState() = DirectV2::Pool();
-        DirectV2::NextVirtual() = DirectV2::kVirtualBase;
-    }
+    DirectV2::ResetDirectMemoryBudget();
     {
         std::lock_guard<std::mutex> lock(AjmContextMutex());
         AjmLiveContexts().clear();

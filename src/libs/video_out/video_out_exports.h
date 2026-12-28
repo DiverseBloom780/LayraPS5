@@ -92,6 +92,7 @@ public:
                        int64_t flipArg, HLE::CpuContext& context);
     int32_t GetFlipStatus(int32_t handle, HLE::CpuContext& context, uint64_t address);
     int32_t GetResolutionStatus(int32_t handle, HLE::CpuContext& context, uint64_t address);
+    int32_t GetOutputStatus(int32_t handle, HLE::CpuContext& context, uint64_t address);
 
 private:
     VideoOutService() = default;
@@ -138,6 +139,7 @@ public:
     static int VideoOutSubmitFlip(HLE::CpuContext& ctx);
     static int VideoOutGetFlipStatus(HLE::CpuContext& ctx);
     static int VideoOutGetResolutionStatus(HLE::CpuContext& ctx);
+    static int VideoOutGetOutputStatus(HLE::CpuContext& ctx);
 };
 
 } // namespace Layra::Libs::VideoOut
