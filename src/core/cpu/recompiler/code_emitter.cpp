@@ -2450,6 +2450,28 @@ bool ExecuteX87(ExecutionState* state, const DecodedInstruction* ins) {
         }
         break;
     }
+    case X87Op::Fnstenv: {
+        // FNSTENV m28byte stores the 64-bit-mode x87 environment: control,
+        // status and tag words at 0/4/8 with 0xFFFF reserved words at
+        // 2/6/10/26. The x87 pointer fields are not tracked by this model,
+        // so FIP/FDP stay zero; FCS/FOP/FDS are also zero in 64-bit mode.
+        if (count < 1 || op0.kind != OperandKind::Memory || op0.width != 224) return false;
+        const uint64_t address = CalculateEffectiveAddress(state, ins, op0, true);
+        uint8_t environment[28]{};
+        auto write16 = [&](size_t offset, uint16_t value) {
+            environment[offset] = static_cast<uint8_t>(value & 0xFF);
+            environment[offset + 1] = static_cast<uint8_t>(value >> 8);
+        };
+        write16(0, state->x87ControlWord);
+        write16(2, 0xFFFF);
+        write16(4, state->x87StatusWord);
+        write16(6, 0xFFFF);
+        write16(8, state->x87TagWord);
+        write16(10, 0xFFFF);
+        write16(26, 0xFFFF);
+        if (!X87StoreMemoryBytes(state, address, environment, sizeof(environment))) return false;
+        break;
+    }
     case X87Op::Fnop:
     case X87Op::Fwait:
         break;

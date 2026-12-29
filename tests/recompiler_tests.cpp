@@ -6688,6 +6688,54 @@ void TestX87() {
                 "FILD/FIADD/FISTP integer arithmetic was wrong");
     }
     {
+        // FNSTENV [rbp-0x28] stores the 28-byte 64-bit-mode environment.
+        Fixture f;
+        const double value = 12.5;
+        const uint16_t cw = 0x0B7F;
+        const uint64_t cwAddress = kData + 0x100;
+        const uint64_t valueAddress = kData + 0x108;
+        const uint64_t frame = kData + 0x300;
+        const uint64_t envAddress = frame - 0x28;
+        uint8_t guard[32];
+        std::memset(guard, 0xCC, sizeof(guard));
+        Require(f.memory->TryWrite(cwAddress, reinterpret_cast<const uint8_t*>(&cw), 2) &&
+                f.memory->TryWrite(valueAddress, reinterpret_cast<const uint8_t*>(&value), 8) &&
+                f.memory->TryWrite(envAddress, guard, sizeof(guard)),
+                "could not write FNSTENV fixture");
+        f.context.SetReg(CpuRegister::Rbx, cwAddress);
+        f.context.SetReg(CpuRegister::Rcx, valueAddress);
+        f.context.SetReg(CpuRegister::Rbp, frame);
+        // fldcw [rbx]; fld qword [rcx]; fnstenv [rbp-0x28]; ret
+        f.WriteCode({0xD9,0x2B, 0xDD,0x01, 0xD9,0x75,0xD8, 0xC3});
+        f.Run();
+        uint8_t environment[28]{};
+        Require(f.memory->TryRead(envAddress, environment, sizeof(environment)),
+                "could not read FNSTENV output");
+        auto word = [&](size_t offset) {
+            return static_cast<uint16_t>(environment[offset] |
+                (static_cast<uint16_t>(environment[offset + 1]) << 8));
+        };
+        Require(word(0) == cw, "FNSTENV control word was wrong");
+        Require(word(4) == 0x3800, "FNSTENV status word TOP was wrong");
+        Require(word(8) == 0x3FFF, "FNSTENV tag word was wrong");
+        Require(word(2) == 0xFFFF && word(6) == 0xFFFF &&
+                word(10) == 0xFFFF && word(26) == 0xFFFF,
+                "FNSTENV reserved words were not 0xFFFF");
+        for (size_t offset = 12; offset < 26; ++offset)
+            Require(environment[offset] == 0, "FNSTENV pointer fields were not zero");
+        uint8_t tail = 0;
+        Require(f.memory->TryRead(envAddress + 28, &tail, 1) && tail == 0xCC,
+                "FNSTENV wrote past the 28-byte environment");
+        InstructionDecoder decoder;
+        DecodedInstruction ins;
+        std::string error;
+        Require(decoder.DecodeOne(*f.memory, kCode + 4, ins, error) &&
+                ins.opcode == GuestOpcode::X87 && ins.x87 == X87Op::Fnstenv &&
+                ins.operandCount == 1 && ins.operands[0].kind == OperandKind::Memory &&
+                ins.operands[0].width == 224,
+                "FNSTENV did not decode as a 28-byte x87 memory store: " + error);
+    }
+    {
         Fixture f;
         const double pi = 3.14159265358979323846;
         const uint64_t out = kData + 0x110;

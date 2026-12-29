@@ -584,6 +584,12 @@ bool IsSupportedForm(const DecodedInstruction& ins, std::string& why) {
         why = "CLD/STD do not take operands";
         return false;
     case GuestOpcode::X87: {
+        if (ins.x87 == X87Op::Fnstenv) {
+            if (ins.operandCount == 1 && IsMemory(ins.operands[0]) &&
+                ins.operands[0].width == 224) return true;
+            why = "FNSTENV requires one 28-byte memory operand";
+            return false;
+        }
         if (ins.operandCount > 2) break;
         for (uint8_t i = 0; i < ins.operandCount; ++i) {
             const auto& operand = ins.operands[i];

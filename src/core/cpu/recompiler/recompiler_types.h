@@ -205,6 +205,7 @@ enum class X87Op : uint8_t {
     Fstcw,
     Fldcw,
     Fstsw,
+    Fnstenv,
     Fnop,
     Fwait,
 };
