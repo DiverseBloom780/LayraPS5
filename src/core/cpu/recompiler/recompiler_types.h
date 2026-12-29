@@ -332,6 +332,8 @@ struct DecodedInstruction {
     bool vectorSqrt = false;
     bool vectorShiftLeft = false;
     bool vectorShiftArithmetic = false;
+    /// Whole-register byte shift (VPSLLDQ/VPSRLDQ) instead of per-lane shift.
+    bool vectorShiftBytes = false;
     uint8_t vectorElementBits = 32;
     bool vectorGreater = false;
     bool vectorScalar = false;

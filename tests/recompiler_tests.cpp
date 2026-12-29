@@ -4566,6 +4566,67 @@ void TestVexGaps() {
         InstructionDecoder decoder;
         DecodedInstruction ins;
         std::string error;
+        f.WriteCode({0xC5,0xF1,0x73,0xF9,0x08, 0xC3}); // vpslldq xmm1,xmm1,8; ret
+        Require(decoder.DecodeOne(*f.memory, kCode, ins, error),
+                "vpslldq decode failed: " + error);
+        Require(ins.opcode == GuestOpcode::VectorShift && ins.vex &&
+                ins.vectorShiftBytes && ins.vectorShiftLeft &&
+                ins.vectorWidth == 128 && ins.operandCount == 3 &&
+                ins.operands[0].kind == OperandKind::Xmm && ins.operands[0].reg == 1 &&
+                ins.operands[1].kind == OperandKind::Xmm && ins.operands[1].reg == 1 &&
+                ins.operands[2].kind == OperandKind::Immediate &&
+                ins.operands[2].immediate == 8,
+                "vpslldq decoded wrong metadata");
+        f.WriteCode({0xC5,0xF1,0x73,0xD9,0x08, 0xC3}); // vpsrldq xmm1,xmm1,8; ret
+        Require(decoder.DecodeOne(*f.memory, kCode, ins, error),
+                "vpsrldq decode failed: " + error);
+        Require(ins.opcode == GuestOpcode::VectorShift && ins.vex &&
+                ins.vectorShiftBytes && !ins.vectorShiftLeft &&
+                ins.operandCount == 3 &&
+                ins.operands[2].kind == OperandKind::Immediate &&
+                ins.operands[2].immediate == 8,
+                "vpsrldq decoded wrong metadata");
+    }
+    {
+        Fixture f;
+        f.context.SetXmmRegister(1, 0x0706050403020100ULL, 0x0F0E0D0C0B0A0908ULL);
+        f.context.SetYmmUpper(1, 0xAAAAAAAAAAAAAAAAULL, 0xBBBBBBBBBBBBBBBBULL);
+        f.WriteCode({0xC5,0xF1,0x73,0xF9,0x08, 0xC3}); // vpslldq xmm1,xmm1,8; ret
+        f.Run();
+        uint64_t low = 0, high = 0, upperLow = 0, upperHigh = 0;
+        f.context.GetXmmRegister(1, low, high);
+        f.context.GetYmmUpper(1, upperLow, upperHigh);
+        Require(low == 0 && high == 0x0706050403020100ULL,
+                "VPSLLDQ did not shift the 128-bit register left by bytes");
+        Require(upperLow == 0 && upperHigh == 0,
+                "VEX.128 VPSLLDQ did not zero the upper YMM half");
+    }
+    {
+        Fixture f;
+        f.context.SetXmmRegister(1, 0x0706050403020100ULL, 0x0F0E0D0C0B0A0908ULL);
+        f.WriteCode({0xC5,0xF1,0x73,0xD9,0x08, 0xC3}); // vpsrldq xmm1,xmm1,8; ret
+        f.Run();
+        uint64_t low = 0, high = 0;
+        f.context.GetXmmRegister(1, low, high);
+        Require(low == 0x0F0E0D0C0B0A0908ULL && high == 0,
+                "VPSRLDQ did not shift the 128-bit register right by bytes");
+    }
+    {
+        Fixture f;
+        f.context.SetXmmRegister(0, 0x1111111111111111ULL, 0x2222222222222222ULL);
+        f.context.SetXmmRegister(1, 0x0706050403020100ULL, 0x0F0E0D0C0B0A0908ULL);
+        f.WriteCode({0xC5,0xF9,0x73,0xF9,0x10, 0xC3}); // vpslldq xmm0,xmm1,0x10; ret
+        f.Run();
+        uint64_t low = 0, high = 0;
+        f.context.GetXmmRegister(0, low, high);
+        Require(low == 0 && high == 0,
+                "VPSLLDQ shift count of 16 bytes did not clear the destination");
+    }
+    {
+        Fixture f;
+        InstructionDecoder decoder;
+        DecodedInstruction ins;
+        std::string error;
         f.WriteCode({0xC5,0xF9,0xD7,0xD0, 0xC3}); // vpmovmskb edx,xmm0; ret
         Require(decoder.DecodeOne(*f.memory, kCode, ins, error),
                 "vpmovmskb decode failed: " + error);

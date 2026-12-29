@@ -465,11 +465,13 @@ bool MapOpcode(ZydisMnemonic mnemonic, GuestOpcode& opcode, Condition& condition
     case ZYDIS_MNEMONIC_VPSLLW:
     case ZYDIS_MNEMONIC_VPSLLD:
     case ZYDIS_MNEMONIC_VPSLLQ:
+    case ZYDIS_MNEMONIC_VPSLLDQ:
         opcode = GuestOpcode::VectorShift;
         return true;
     case ZYDIS_MNEMONIC_VPSRLW:
     case ZYDIS_MNEMONIC_VPSRLD:
     case ZYDIS_MNEMONIC_VPSRLQ:
+    case ZYDIS_MNEMONIC_VPSRLDQ:
         opcode = GuestOpcode::VectorShift;
         return true;
     case ZYDIS_MNEMONIC_VPSRAW:
@@ -956,6 +958,10 @@ void ApplyVectorMetadata(ZydisMnemonic mnemonic, DecodedInstruction& decoded) {
         decoded.vectorElementBits = 16; decoded.vectorShiftArithmetic = true; break;
     case ZYDIS_MNEMONIC_VPSRAD:
         decoded.vectorElementBits = 32; decoded.vectorShiftArithmetic = true; break;
+    case ZYDIS_MNEMONIC_VPSLLDQ:
+        decoded.vectorShiftBytes = true; decoded.vectorShiftLeft = true; break;
+    case ZYDIS_MNEMONIC_VPSRLDQ:
+        decoded.vectorShiftBytes = true; break;
     case ZYDIS_MNEMONIC_ADDSUBPS: decoded.vectorMisc = VectorMiscOp::AddSub; break;
     case ZYDIS_MNEMONIC_ADDSUBPD:
         decoded.vectorMisc = VectorMiscOp::AddSub; decoded.vectorDouble = true; break;

@@ -328,8 +328,14 @@ bool IsSupportedForm(const DecodedInstruction& ins, std::string& why) {
         if (!ins.vex || ins.operandCount != 3) break;
         const auto& dst = ins.operands[0];
         const auto& src = ins.operands[1];
-        if (!IsVector(dst) || !IsVector(src) || dst.width != src.width) break;
         if (ins.operands[2].kind != OperandKind::Immediate) break;
+        if (ins.vectorShiftBytes) {
+            // VPSLLDQ/VPSRLDQ are VEX.128 whole-register byte shifts with an
+            // XMM register source.
+            if (IsXmm(dst) && IsXmm(src)) return true;
+            break;
+        }
+        if (!IsVector(dst) || !IsVector(src) || dst.width != src.width) break;
         return true;
     }
     case GuestOpcode::VectorRcpSqrt: {

@@ -3334,7 +3334,14 @@ bool EmitVexAlu(Assembler& a, const DecodedInstruction& ins, std::string& error)
         }
         EmitVexLoadTo(a, ins, src1, width, xmm0, ymm0);
         const uint8_t count = static_cast<uint8_t>(ins.operands[2].immediate & 0xFF);
-        if (ins.vectorShiftLeft) {
+        if (ins.vectorShiftBytes) {
+            if (width != 128) {
+                error = "VPSLLDQ/VPSRLDQ require a VEX.128 XMM destination";
+                return false;
+            }
+            if (ins.vectorShiftLeft) a.vpslldq(v0, v0, imm(count));
+            else a.vpsrldq(v0, v0, imm(count));
+        } else if (ins.vectorShiftLeft) {
             if (ins.vectorElementBits == 16) a.vpsllw(v0, v0, imm(count));
             else if (ins.vectorElementBits == 32) a.vpslld(v0, v0, imm(count));
             else a.vpsllq(v0, v0, imm(count));
