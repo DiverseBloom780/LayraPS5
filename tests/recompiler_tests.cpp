@@ -3256,6 +3256,89 @@ void TestVexSqrtss() {
     }
 }
 
+void TestVexBlendVariable() {
+    if (!HostSupportsAvx()) {
+        std::cout << "SKIP: host CPU does not expose AVX state\n";
+        return;
+    }
+    auto Dwords = [](uint32_t lane0, uint32_t lane1) {
+        return static_cast<uint64_t>(lane0) |
+            (static_cast<uint64_t>(lane1) << 32);
+    };
+    // Exact Hello Neighbor 2 encoding: c4 e3 61 4a d0 20 =
+    // vblendvps xmm2, xmm3, xmm0, xmm2.
+    {
+        Fixture f;
+        InstructionDecoder decoder;
+        DecodedInstruction ins;
+        std::string error;
+        f.WriteCode({0xC4,0xE3,0x61,0x4A,0xD0,0x20, 0xC3});
+        Require(decoder.DecodeOne(*f.memory, kCode, ins, error),
+                "vblendvps decode failed: " + error);
+        Require(ins.opcode == GuestOpcode::VectorMisc && ins.vex &&
+                ins.vectorMisc == VectorMiscOp::BlendVariable &&
+                ins.vectorElementBits == 32 && ins.operandCount == 4 &&
+                ins.operands[0].kind == OperandKind::Xmm && ins.operands[0].reg == 2 &&
+                ins.operands[1].kind == OperandKind::Xmm && ins.operands[1].reg == 3 &&
+                ins.operands[2].kind == OperandKind::Xmm && ins.operands[2].reg == 0 &&
+                ins.operands[3].kind == OperandKind::Xmm && ins.operands[3].reg == 2,
+                "vblendvps decoded wrong metadata");
+        f.context.SetXmmRegister(3, Dwords(100u, 200u), Dwords(300u, 400u));
+        f.context.SetXmmRegister(0, Dwords(1u, 2u), Dwords(3u, 4u));
+        f.context.SetXmmRegister(2, Dwords(0u, 0x80000000u),
+                                Dwords(0xFFFFFFFFu, 0u));
+        f.context.SetYmmUpper(2, 0xCCCCCCCCCCCCCCCCULL, 0xDDDDDDDDDDDDDDDDULL);
+        f.Run();
+        uint64_t low = 0, high = 0, upperLow = 0, upperHigh = 0;
+        f.context.GetXmmRegister(2, low, high);
+        f.context.GetYmmUpper(2, upperLow, upperHigh);
+        Require(low == Dwords(100u, 2u) && high == Dwords(3u, 400u),
+                "VBLENDVPS sign-bit lane selection was wrong");
+        Require(upperLow == 0 && upperHigh == 0,
+                "VBLENDVPS VEX.128 did not clear the upper YMM half");
+    }
+    // Exact Werewolf: The Apocalypse - Earthblood encoding:
+    // c4 e3 69 4a c8 10 = vblendvps xmm1, xmm2, xmm0, xmm1. The mask is
+    // also the destination, so the mask must be read before the write.
+    {
+        Fixture f;
+        f.WriteCode({0xC4,0xE3,0x69,0x4A,0xC8,0x10, 0xC3});
+        f.context.SetXmmRegister(2, Dwords(10u, 20u), Dwords(30u, 40u));
+        f.context.SetXmmRegister(0, Dwords(1u, 2u), Dwords(3u, 4u));
+        f.context.SetXmmRegister(1, Dwords(0x80000000u, 0u),
+                                Dwords(0x7FFFFFFFu, 0xFFFFFFFFu));
+        f.context.SetYmmUpper(1, 0xAAAAAAAAAAAAAAAAULL, 0xBBBBBBBBBBBBBBBBULL);
+        f.Run();
+        uint64_t low = 0, high = 0, upperLow = 0, upperHigh = 0;
+        f.context.GetXmmRegister(1, low, high);
+        f.context.GetYmmUpper(1, upperLow, upperHigh);
+        Require(low == Dwords(1u, 20u) && high == Dwords(30u, 4u),
+                "VBLENDVPS destination-as-mask selection was wrong");
+        Require(upperLow == 0 && upperHigh == 0,
+                "VBLENDVPS VEX.128 destination did not clear the upper YMM half");
+    }
+    // VEX.256 register form: vblendvps ymm4, ymm1, ymm2, ymm3.
+    {
+        Fixture f;
+        f.WriteCode({0xC4,0xE3,0x75,0x4A,0xE2,0x30, 0xC3});
+        f.context.SetXmmRegister(1, Dwords(100u, 200u), Dwords(300u, 400u));
+        f.context.SetYmmUpper(1, Dwords(500u, 600u), Dwords(700u, 800u));
+        f.context.SetXmmRegister(2, Dwords(1u, 2u), Dwords(3u, 4u));
+        f.context.SetYmmUpper(2, Dwords(5u, 6u), Dwords(7u, 8u));
+        f.context.SetXmmRegister(3, Dwords(0u, 0x80000000u),
+                                Dwords(0u, 0x80000000u));
+        f.context.SetYmmUpper(3, Dwords(0x80000000u, 0u),
+                              Dwords(0x80000000u, 0u));
+        f.Run();
+        uint64_t low = 0, high = 0, upperLow = 0, upperHigh = 0;
+        f.context.GetXmmRegister(4, low, high);
+        f.context.GetYmmUpper(4, upperLow, upperHigh);
+        Require(low == Dwords(100u, 2u) && high == Dwords(300u, 4u) &&
+                upperLow == Dwords(5u, 600u) && upperHigh == Dwords(7u, 800u),
+                "VBLENDVPS 256-bit sign-bit lane selection was wrong");
+    }
+}
+
 void TestVexScalarConvert() {
     if (!HostSupportsAvx()) {
         std::cout << "SKIP: host CPU does not expose AVX state\n";
@@ -6601,6 +6684,7 @@ int main(int argc, char** argv) {
         else if (test == "avx") TestAvx();
         else if (test == "vcvt") TestVexScalarConvert();
         else if (test == "vsqrtss") TestVexSqrtss();
+        else if (test == "vblendvps") TestVexBlendVariable();
         else if (test == "threading") TestGuestThreads();
         else if (test == "mutex") TestPthreadMutexObjectModel();
         else if (test == "cond") TestPthreadCondObjectModel();

@@ -735,6 +735,7 @@ bool MapOpcode(ZydisMnemonic mnemonic, GuestOpcode& opcode, Condition& condition
     case ZYDIS_MNEMONIC_VBLENDPS:
     case ZYDIS_MNEMONIC_BLENDPD:
     case ZYDIS_MNEMONIC_BLENDVPS:
+    case ZYDIS_MNEMONIC_VBLENDVPS:
     case ZYDIS_MNEMONIC_BLENDVPD:
     case ZYDIS_MNEMONIC_PBLENDW:
     case ZYDIS_MNEMONIC_PBLENDVB:
@@ -1128,6 +1129,7 @@ void ApplyVectorMetadata(ZydisMnemonic mnemonic, DecodedInstruction& decoded) {
     case ZYDIS_MNEMONIC_PBLENDW:
         decoded.vectorMisc = VectorMiscOp::Blend; decoded.vectorElementBits = 16; break;
     case ZYDIS_MNEMONIC_BLENDVPS:
+    case ZYDIS_MNEMONIC_VBLENDVPS:
         decoded.vectorMisc = VectorMiscOp::BlendVariable; decoded.vectorElementBits = 32; break;
     case ZYDIS_MNEMONIC_BLENDVPD:
         decoded.vectorMisc = VectorMiscOp::BlendVariable; decoded.vectorElementBits = 64; break;
