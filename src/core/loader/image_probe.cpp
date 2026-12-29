@@ -62,7 +62,7 @@ ImageProbe ProbeImageBytes(std::span<const uint8_t> bytes) {
             probe.error = "SELF header is truncated";
             return probe;
         }
-        if (!self.HasKnownLayout() || self.unknown != 0x22) {
+        if (!self.HasKnownLayout()) {
             probe.error = "SELF header signature is not recognized";
             return probe;
         }

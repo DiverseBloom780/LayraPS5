@@ -459,7 +459,7 @@ SelfLoader::LoadContext SelfLoader::ParseLayout(const std::span<const uint8_t>& 
 
     if (magic == kSelfMagic || magic == kPs5SelfMagic) {
         auto selfHeader = ReadUnmanaged<SelfHeader>(imageData, 0);
-        if (!selfHeader.HasKnownLayout() || selfHeader.unknown != 0x22) {
+        if (!selfHeader.HasKnownLayout()) {
             throw std::invalid_argument("SELF header signature is not recognized.");
         }
 

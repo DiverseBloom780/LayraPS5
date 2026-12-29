@@ -3,6 +3,7 @@
 
 #include "core/library/game_library_scanner.h"
 #include "core/loader/elf_header.h"
+#include "core/loader/image_probe.h"
 #include "core/loader/self_header.h"
 #include "core/loader/program_header.h"
 
@@ -48,15 +49,17 @@ std::vector<uint8_t> MakeElf() {
     return bytes;
 }
 
-std::vector<uint8_t> MakeSelf(bool encrypted) {
+std::vector<uint8_t> MakeSelf(bool encrypted, bool retailHeader = false) {
     std::vector<uint8_t> bytes(0x400);
     Loader::SelfHeader self{};
-    const uint8_t ident[12] = {0x54, 0x14, 0xF5, 0xEE, 0x00, 0x01,
-                               0x01, 0x12, 0x01, 0x01, 0x00, 0x00};
-    std::memcpy(self.ident, ident, sizeof(ident));
+    const uint8_t legacyIdent[12] = {0x54, 0x14, 0xF5, 0xEE, 0x00, 0x01,
+                                     0x01, 0x12, 0x01, 0x01, 0x00, 0x00};
+    const uint8_t retailIdent[12] = {0x54, 0x14, 0xF5, 0xEE, 0x10, 0x01,
+                                     0x01, 0x12, 0x01, 0x01, 0x00, 0x10};
+    std::memcpy(self.ident, retailHeader ? retailIdent : legacyIdent, sizeof(self.ident));
     self.fileSize = bytes.size();
     self.segmentCount = 1;
-    self.unknown = 0x22;
+    self.unknown = retailHeader ? 0x32 : 0x22;
     Store(bytes, 0, self);
 
     Loader::SelfSegment segment{};
@@ -163,8 +166,42 @@ void TestInstallationRootsAndDecryptedFallback() {
     Require(fakeGame != nullptr && fakeGame->supported,
         "unencrypted fake-signed SELF was reported unsupported");
 
+    // Retail PS5 SELF headers use the 0x10/0x32 signing variant.
+    const fs::path retailSigned = root / "PPSA00006";
+    WriteParam(retailSigned, "PPSA00006", "01.000.000", "Retail Signed");
+    WriteFile(retailSigned / "eboot.bin", MakeSelf(false, true));
+    const auto retailResult = Library::GameLibraryScanner::Scan(root);
+    const auto* retailGame = FindGame(retailResult, "PPSA00006");
+    Require(retailGame != nullptr && retailGame->supported,
+        "retail-variant fake-signed SELF was reported unsupported: " +
+            (retailGame == nullptr ? std::string("missing") : retailGame->status));
+
     std::error_code error;
     fs::remove_all(root, error);
+}
+
+void TestSelfHeaderStructuralValidation() {
+    const auto retail = MakeSelf(false, true);
+    const auto retailProbe = Loader::ProbeImageBytes(retail);
+    Require(retailProbe.recognized && retailProbe.executable,
+        "retail SELF header variant was not recognized: " + retailProbe.error);
+
+    const auto legacy = MakeSelf(false);
+    const auto legacyProbe = Loader::ProbeImageBytes(legacy);
+    Require(legacyProbe.recognized && legacyProbe.executable,
+        "legacy SELF header variant was not recognized: " + legacyProbe.error);
+
+    struct HeaderMutation { size_t offset; uint8_t value; };
+    for (const auto& mutation : {HeaderMutation{5, 0x00}, HeaderMutation{6, 0x02},
+                                 HeaderMutation{7, 0x00}}) {
+        auto invalid = retail;
+        invalid[mutation.offset] = mutation.value;
+        const auto probe = Loader::ProbeImageBytes(invalid);
+        Require(!probe.recognized &&
+                    probe.error.find("SELF header signature is not recognized") != std::string::npos,
+            "SELF structural byte mutation was accepted at offset " +
+                std::to_string(mutation.offset));
+    }
 }
 
 void TestDlcAndIncompleteClassification() {
@@ -248,6 +285,7 @@ int main(int argc, char** argv) {
     }
     try {
         TestInstallationRootsAndDecryptedFallback();
+        TestSelfHeaderStructuralValidation();
         TestDlcAndIncompleteClassification();
         TestRefreshRemovesStaleEntries();
         std::cout << "LayraPS5 game library scanner tests passed.\n";

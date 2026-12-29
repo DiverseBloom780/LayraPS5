@@ -1869,6 +1869,54 @@ void TestObservedSceDependencyMetadata() {
     Require(rejected, "packed dependency with an out-of-range name offset was accepted");
 }
 
+void TestSelfHeaderVariantsInLoader() {
+    using namespace Loader;
+    const auto elf = MakeGuestModuleElf({{"libselfvariant.sprx"}, {}, {}, false, 0, true});
+    const auto makeSelf = [&](uint8_t version, uint8_t keyTail, uint16_t flags,
+                              uint8_t structuralByte5) {
+        const size_t headerSize = sizeof(SelfHeader);
+        const size_t segmentSize = sizeof(SelfSegment);
+        std::vector<uint8_t> bytes(headerSize + segmentSize + elf.size());
+        SelfHeader header{};
+        const uint8_t ident[12] = {0x54, 0x14, 0xF5, 0xEE, version,
+                                   structuralByte5, 0x01, 0x12, 0x01, 0x01, 0x00, keyTail};
+        std::memcpy(header.ident, ident, sizeof(ident));
+        header.fileSize = bytes.size();
+        header.segmentCount = 1;
+        header.unknown = flags;
+        Store(bytes, 0, header);
+        SelfSegment segment{};
+        segment.type = 0x800;
+        segment.offset = headerSize + segmentSize;
+        segment.compressedSize = elf.size();
+        segment.decompressedSize = elf.size();
+        Store(bytes, headerSize, segment);
+        std::memcpy(bytes.data() + segment.offset, elf.data(), elf.size());
+        return bytes;
+    };
+
+    SelfLoader loader;
+    const auto legacy = makeSelf(0x00, 0x00, 0x22, 0x01);
+    const auto retail = makeSelf(0x10, 0x10, 0x32, 0x01);
+    for (const auto* image : {&legacy, &retail}) {
+        const auto dependencies = loader.DiscoverNeededLibraries(*image);
+        Require(dependencies == std::vector<std::string>{"libselfvariant.sprx"},
+            "SELF header variant was not parsed by the loader");
+    }
+
+    const auto invalid = makeSelf(0x10, 0x10, 0x32, 0x00);
+    bool rejected = false;
+    std::string message;
+    try {
+        (void)loader.DiscoverNeededLibraries(invalid);
+    } catch (const std::exception& exception) {
+        rejected = true;
+        message = exception.what();
+    }
+    Require(rejected && message.find("SELF header signature is not recognized") != std::string::npos,
+        "invalid SELF structural byte was accepted by the loader: " + message);
+}
+
 void TestMainImageReservationPreventsModuleOverlap() {
     const auto root = std::filesystem::current_path() / "layra_phase3b_main_reservation";
     std::filesystem::create_directories(root);
@@ -4250,6 +4298,11 @@ int main(int argc, char** argv) {
         }
         if (argc > 2 && std::string(argv[1]) == "--unresponsive-child") {
             return RunUnresponsiveGuestChild(std::filesystem::path(argv[2]));
+        }
+        if (argc > 1 && std::string(argv[1]) == "--self-header") {
+            TestSelfHeaderVariantsInLoader();
+            std::cout << "LayraPS5 SELF header variant loader tests passed.\n";
+            return 0;
         }
         if (argc > 1 && std::string(argv[1]) == "--multi-module") {
             TestObservedSceDependencyMetadata();

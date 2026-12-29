@@ -24,19 +24,15 @@ struct SelfHeader {
     uint16_t unknown;
     uint32_t padding;
 
-    /// Validate the magic/version signature bytes.
+    /// Validate the structural layout bytes.
+    /// Version, key type, and flags vary across valid SELF images (SharpEmu).
     [[nodiscard]] bool HasKnownLayout() const {
         const bool isPs4Self = ident[0] == 0x4F && ident[1] == 0x15 && ident[2] == 0x3D && ident[3] == 0x1D;
         const bool isPs5Self = ident[0] == 0x54 && ident[1] == 0x14 && ident[2] == 0xF5 && ident[3] == 0xEE;
         return (isPs4Self || isPs5Self) &&
-               ident[4]  == 0x00 &&
-               ident[5]  == 0x01 &&
-               ident[6]  == 0x01 &&
-               ident[7]  == 0x12 &&
-               ident[8]  == 0x01 &&
-               ident[9]  == 0x01 &&
-               ident[10] == 0x00 &&
-               ident[11] == 0x00;
+               ident[5] == 0x01 &&
+               ident[6] == 0x01 &&
+               ident[7] == 0x12;
     }
 };
 
