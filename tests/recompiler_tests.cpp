@@ -6736,6 +6736,89 @@ void TestX87() {
                 "FNSTENV did not decode as a 28-byte x87 memory store: " + error);
     }
     {
+        // FLDENV [rbp-0x28] restores the 28-byte 64-bit-mode environment.
+        Fixture f;
+        const uint64_t frame = kData + 0x300;
+        const uint64_t envAddress = frame - 0x28;
+        uint8_t environment[28]{};
+        auto put16 = [&](size_t offset, uint16_t value) {
+            environment[offset] = static_cast<uint8_t>(value & 0xFF);
+            environment[offset + 1] = static_cast<uint8_t>(value >> 8);
+        };
+        put16(0, 0x0B7F);
+        put16(2, 0xFFFF);
+        put16(4, 0x6800); // TOP=5, C3=1
+        put16(6, 0xFFFF);
+        put16(8, 0x3FFF);
+        put16(10, 0xFFFF);
+        put16(26, 0xFFFF);
+        for (size_t offset = 12; offset < 26; ++offset) environment[offset] = 0x5A;
+        Require(f.memory->TryWrite(envAddress, environment, sizeof(environment)),
+                "could not write FLDENV fixture");
+        f.context.SetReg(CpuRegister::Rbp, frame);
+        // fldenv [rbp-0x28]; ret
+        f.WriteCode({0xD9,0x65,0xD8, 0xC3});
+        f.Run();
+        Require(f.context.fpuControlWord == 0x0B7F, "FLDENV control word was wrong");
+        Require(f.context.fpuStatusWord == 0x6800, "FLDENV status word was wrong");
+        Require(f.context.fpuTagWord == 0x3FFF, "FLDENV tag word was wrong");
+        Require(f.context.fpuTop == 5, "FLDENV did not restore TOP from the status word");
+        InstructionDecoder decoder;
+        DecodedInstruction ins;
+        std::string error;
+        Require(decoder.DecodeOne(*f.memory, kCode, ins, error) &&
+                ins.opcode == GuestOpcode::X87 && ins.x87 == X87Op::Fldenv &&
+                ins.operandCount == 1 && ins.operands[0].kind == OperandKind::Memory &&
+                ins.operands[0].width == 224,
+                "FLDENV did not decode as a 28-byte x87 memory load: " + error);
+    }
+    {
+        // FLDENV masks reserved control bits and derives ES/B from exceptions.
+        const uint64_t frame = kData + 0x300;
+        const uint64_t envAddress = frame - 0x28;
+        {
+            Fixture f;
+            uint8_t environment[28]{};
+            auto put16 = [&](size_t offset, uint16_t value) {
+                environment[offset] = static_cast<uint8_t>(value & 0xFF);
+                environment[offset + 1] = static_cast<uint8_t>(value >> 8);
+            };
+            put16(0, 0xFFFF);
+            put16(4, 0xFFFF);
+            put16(8, 0xFFFF);
+            Require(f.memory->TryWrite(envAddress, environment, sizeof(environment)),
+                    "could not write masked FLDENV fixture");
+            f.context.SetReg(CpuRegister::Rbp, frame);
+            f.WriteCode({0xD9,0x65,0xD8, 0xC3}); // fldenv [rbp-0x28]; ret
+            f.Run();
+            Require(f.context.fpuControlWord == 0x1F7F,
+                    "FLDENV did not mask reserved control-word bits");
+            Require(f.context.fpuStatusWord == 0x7F7F,
+                    "FLDENV did not clear ES/B for masked exceptions");
+            Require(f.context.fpuTagWord == 0xFFFF && f.context.fpuTop == 7,
+                    "FLDENV masked case restored the wrong tag word or TOP");
+        }
+        {
+            Fixture g;
+            uint8_t unmasked[28]{};
+            auto putUnmasked16 = [&](size_t offset, uint16_t value) {
+                unmasked[offset] = static_cast<uint8_t>(value & 0xFF);
+                unmasked[offset + 1] = static_cast<uint8_t>(value >> 8);
+            };
+            putUnmasked16(0, 0x0B7E); // IE unmasked
+            putUnmasked16(4, 0x0001); // IE pending
+            putUnmasked16(8, 0xFFFF);
+            Require(g.memory->TryWrite(envAddress, unmasked, sizeof(unmasked)),
+                    "could not write unmasked FLDENV fixture");
+            g.context.SetReg(CpuRegister::Rbp, frame);
+            g.WriteCode({0xD9,0x65,0xD8, 0xC3});
+            g.Run();
+            Require(g.context.fpuControlWord == 0x0B7E &&
+                    g.context.fpuStatusWord == 0x8081,
+                    "FLDENV did not set ES/B for an unmasked exception");
+        }
+    }
+    {
         Fixture f;
         const double pi = 3.14159265358979323846;
         const uint64_t out = kData + 0x110;

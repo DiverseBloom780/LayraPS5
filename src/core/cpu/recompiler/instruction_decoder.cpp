@@ -350,6 +350,7 @@ bool MapOpcode(ZydisMnemonic mnemonic, GuestOpcode& opcode, Condition& condition
     case ZYDIS_MNEMONIC_FLDCW:
     case ZYDIS_MNEMONIC_FNSTSW:
     case ZYDIS_MNEMONIC_FNSTENV:
+    case ZYDIS_MNEMONIC_FLDENV:
     case ZYDIS_MNEMONIC_FNOP:
     case ZYDIS_MNEMONIC_FWAIT:
         opcode = GuestOpcode::X87; return true;
@@ -1369,6 +1370,7 @@ void ApplyX87Metadata(ZydisMnemonic mnemonic, DecodedInstruction& decoded) {
     case ZYDIS_MNEMONIC_FLDCW: decoded.x87 = X87Op::Fldcw; break;
     case ZYDIS_MNEMONIC_FNSTSW: decoded.x87 = X87Op::Fstsw; break;
     case ZYDIS_MNEMONIC_FNSTENV: decoded.x87 = X87Op::Fnstenv; break;
+    case ZYDIS_MNEMONIC_FLDENV: decoded.x87 = X87Op::Fldenv; break;
     case ZYDIS_MNEMONIC_FNOP: decoded.x87 = X87Op::Fnop; break;
     case ZYDIS_MNEMONIC_FWAIT: decoded.x87 = X87Op::Fwait; break;
     default: break;

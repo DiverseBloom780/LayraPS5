@@ -2472,6 +2472,28 @@ bool ExecuteX87(ExecutionState* state, const DecodedInstruction* ins) {
         if (!X87StoreMemoryBytes(state, address, environment, sizeof(environment))) return false;
         break;
     }
+    case X87Op::Fldenv: {
+        // FLDENV m28byte loads the 64-bit-mode x87 environment from the
+        // control/status/tag words at 0/4/8. Hardware masks the control word
+        // (bit 6 reads as one) and derives ES/B from unmasked exception flags.
+        if (count < 1 || op0.kind != OperandKind::Memory || op0.width != 224) return false;
+        const uint64_t address = CalculateEffectiveAddress(state, ins, op0, true);
+        uint8_t environment[28]{};
+        if (!X87LoadMemoryBytes(state, address, environment, sizeof(environment))) return false;
+        auto read16 = [&](size_t offset) {
+            return static_cast<uint16_t>(environment[offset] |
+                (static_cast<uint16_t>(environment[offset + 1]) << 8));
+        };
+        const uint16_t controlWord = static_cast<uint16_t>((read16(0) & 0x1F3F) | 0x0040);
+        const uint16_t status = read16(4);
+        uint16_t statusWord = static_cast<uint16_t>(status & 0x7F7F);
+        if ((status & ~controlWord & 0x3F) != 0) statusWord |= 0x8080;
+        state->x87ControlWord = controlWord;
+        state->x87StatusWord = statusWord;
+        state->x87TagWord = read16(8);
+        state->x87Top = static_cast<uint8_t>((statusWord >> 11) & 7u);
+        break;
+    }
     case X87Op::Fnop:
     case X87Op::Fwait:
         break;
