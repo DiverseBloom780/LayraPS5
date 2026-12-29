@@ -39,6 +39,7 @@ struct GuestThreadHeartbeatStatus {
     std::string name;
     std::string state;
     uint64_t rip = 0;
+    std::string reason;
 };
 
 inline std::string TraceHex(uint64_t value) {
@@ -390,7 +391,8 @@ private:
 inline std::string FormatHeartbeatLine(
     uint64_t totalInstructions, uint64_t hleCalls,
     const std::string& lastHleName,
-    const std::vector<GuestThreadHeartbeatStatus>& threads) {
+    const std::vector<GuestThreadHeartbeatStatus>& threads,
+    bool frozen = false, uint64_t failedThreads = 0) {
     std::vector<GuestThreadHeartbeatStatus> sorted = threads;
     std::sort(sorted.begin(), sorted.end(),
         [](const GuestThreadHeartbeatStatus& left, const GuestThreadHeartbeatStatus& right) {
@@ -400,6 +402,8 @@ inline std::string FormatHeartbeatLine(
     out << "instructions=" << totalInstructions
         << " hle_calls=" << hleCalls
         << " last_hle=" << (lastHleName.empty() ? "<none>" : lastHleName);
+    if (frozen) out << " frozen=1";
+    if (failedThreads != 0) out << " failed_threads=" << failedThreads;
     const size_t shown = (std::min)(sorted.size(), size_t{16});
     out << " threads=" << sorted.size() << " [";
     for (size_t index = 0; index < shown; ++index) {
@@ -412,6 +416,19 @@ inline std::string FormatHeartbeatLine(
             << " name=" << name
             << " state=" << (sorted[index].state.empty() ? "unknown" : sorted[index].state)
             << " rip=" << TraceHex(sorted[index].rip);
+        if (!sorted[index].reason.empty()) {
+            std::string reason = sorted[index].reason;
+            for (char& character : reason) {
+                if (character == ' ' || character == '\t' || character == '\n' ||
+                    character == '\r' || character == ';' || character == ']')
+                    character = '_';
+            }
+            if (reason.size() > 180) {
+                reason.resize(180);
+                reason += "...";
+            }
+            out << " reason=" << reason;
+        }
     }
     if (sorted.size() > shown) {
         out << "; +" << (sorted.size() - shown) << " more";

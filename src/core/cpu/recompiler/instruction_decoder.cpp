@@ -1504,19 +1504,24 @@ bool InstructionDecoder::DecodeOne(const Memory::IVirtualMemory& memory, uint64_
             if (!memory.TryRead(address + available, &bytes[available], 1)) break;
         }
     }
-    if (!available) {
-        error = "Guest instruction fetch failed at RIP 0x";
-        std::ostringstream out; out << std::hex << address; error += out.str();
+    size_t reportedLength = available;
+    auto fail = [&](const std::string& reason) {
+        std::ostringstream out;
+        out << "Decode failure at RIP 0x" << std::hex << address << " bytes=";
+        if (reportedLength == 0) out << "<unavailable>";
+        else out << BytesText(bytes.data(), reportedLength);
+        out << " reason=" << reason;
+        error = out.str();
         return false;
-    }
+    };
+    if (!available) return fail("Guest instruction fetch failed");
 
     static thread_local ZydisDecoder decoder{};
     static thread_local bool decoderReady = false;
     if (!decoderReady) {
         if (!ZYAN_SUCCESS(ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64,
                                           ZYDIS_STACK_WIDTH_64))) {
-            error = "Zydis decoder initialization failed.";
-            return false;
+            return fail("Zydis decoder initialization failed");
         }
         decoderReady = true;
     }
@@ -1524,33 +1529,27 @@ bool InstructionDecoder::DecodeOne(const Memory::IVirtualMemory& memory, uint64_
     std::array<ZydisDecodedOperand, ZYDIS_MAX_OPERAND_COUNT> operands{};
     if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder, bytes.data(), available,
                                             &ins, operands.data()))) {
-        std::ostringstream out;
-        out << (bytes[0] == 0xF0 ? "Invalid LOCK-prefixed guest instruction at RIP 0x"
-                                 : "Invalid or truncated guest instruction at RIP 0x")
-            << std::hex << address << " bytes=" << BytesText(bytes.data(), available);
-        error = out.str();
-        return false;
+        return fail(bytes[0] == 0xF0
+            ? "Invalid LOCK-prefixed guest instruction"
+            : "Invalid or truncated guest instruction");
     }
+    reportedLength = ins.length;
 
     if (ins.attributes & (ZYDIS_ATTRIB_HAS_EVEX | ZYDIS_ATTRIB_HAS_MVEX)) {
-        error = "EVEX/MVEX guest instructions are not implemented.";
-        return false;
+        return fail("EVEX/MVEX guest instructions are not implemented");
     }
 
     GuestOpcode opcode{};
     Condition condition = Condition::Equal;
     if (!MapOpcode(ins.mnemonic, opcode, condition)) {
-        std::ostringstream out;
-        out << "Unsupported guest opcode at RIP 0x" << std::hex << address
-            << " bytes=" << BytesText(bytes.data(), ins.length)
-            << " mnemonic=" << (ZydisMnemonicGetString(ins.mnemonic)
-                ? ZydisMnemonicGetString(ins.mnemonic) : "<unknown>");
-        error = out.str();
-        return false;
+        std::ostringstream reason;
+        reason << "Unsupported guest opcode mnemonic="
+               << (ZydisMnemonicGetString(ins.mnemonic)
+                   ? ZydisMnemonicGetString(ins.mnemonic) : "<unknown>");
+        return fail(reason.str());
     }
     if (ins.operand_count_visible > 4) {
-        error = "Guest instructions with more than four operands are unsupported.";
-        return false;
+        return fail("Guest instructions with more than four operands are unsupported");
     }
 
     decoded = {};
@@ -1614,8 +1613,7 @@ bool InstructionDecoder::DecodeOne(const Memory::IVirtualMemory& memory, uint64_
         else decoded.fenceKind = 0;
     }
     if (address > UINT64_MAX - ins.length) {
-        error = "Guest instruction address overflows the address space.";
-        return false;
+        return fail("Guest instruction address overflows the address space");
     }
     decoded.address = address;
     decoded.length = ins.length;
@@ -1655,74 +1653,63 @@ bool InstructionDecoder::DecodeOne(const Memory::IVirtualMemory& memory, uint64_
         decoded.controlFlow = true;
         if (opcode == GuestOpcode::Call || opcode == GuestOpcode::Jmp) {
             if (ins.operand_count_visible != 1) {
-                error = "CALL/JMP must have exactly one target operand.";
-                return false;
+                return fail("CALL/JMP must have exactly one target operand");
             }
             const ZydisDecodedOperand& target = operands[0];
             if (target.type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
                 if (!target.imm.is_relative) {
-                    error = "Only relative immediate CALL/JMP targets are supported.";
-                    return false;
+                    return fail("Only relative immediate CALL/JMP targets are supported");
                 }
             } else if (target.type != ZYDIS_OPERAND_TYPE_REGISTER &&
                        target.type != ZYDIS_OPERAND_TYPE_MEMORY) {
-                error = "CALL/JMP supports relative, register, or memory targets only.";
-                return false;
+                return fail("CALL/JMP supports relative, register, or memory targets only");
             }
         } else if (ins.operand_count_visible != 1 ||
                    operands[0].type != ZYDIS_OPERAND_TYPE_IMMEDIATE ||
                    !operands[0].imm.is_relative) {
-            error = "Conditional branches support relative immediate targets only.";
-            return false;
+            return fail("Conditional branches support relative immediate targets only");
         }
     } else if (opcode == GuestOpcode::Ret) {
         decoded.controlFlow = true;
         if (decoded.operandCount != 0) {
-            error = "RET with an immediate stack adjustment is unsupported.";
-            return false;
+            return fail("RET with an immediate stack adjustment is unsupported");
         }
     } else if (opcode == GuestOpcode::Trap) {
         decoded.controlFlow = true;
         if (decoded.operandCount != 0) {
-            error = "UD2 unexpectedly reported operands.";
-            return false;
+            return fail("UD2 unexpectedly reported operands");
         }
     } else if (opcode == GuestOpcode::Movntdq) {
         if ((ins.attributes & ZYDIS_ATTRIB_HAS_VEX) == 0 ||
             ins.operand_count_visible != 2 ||
             operands[0].type != ZYDIS_OPERAND_TYPE_MEMORY || operands[0].size != 128 ||
             operands[1].type != ZYDIS_OPERAND_TYPE_REGISTER || operands[1].size != 128) {
-            error = "VMOVNTDQ requires a VEX.128 XMM source and a 128-bit memory destination.";
-            return false;
+            return fail("VMOVNTDQ requires a VEX.128 XMM source and a 128-bit memory destination");
         }
     } else if (opcode == GuestOpcode::Movntdqa) {
         if (ins.operand_count_visible != 2 ||
             operands[0].type != ZYDIS_OPERAND_TYPE_REGISTER || operands[0].size != 128 ||
             operands[1].type != ZYDIS_OPERAND_TYPE_MEMORY || operands[1].size != 128 ||
             ((ins.attributes & ZYDIS_ATTRIB_HAS_VEX) != 0 && ins.raw.vex.L != 0)) {
-            error = "MOVNTDQA/VMOVNTDQA requires a 128-bit memory load into an XMM register.";
-            return false;
+            return fail("MOVNTDQA/VMOVNTDQA requires a 128-bit memory load into an XMM register");
         }
     } else if (opcode == GuestOpcode::Cvtss2sd || opcode == GuestOpcode::Cvtsd2ss) {
         if ((ins.attributes & ZYDIS_ATTRIB_HAS_VEX) != 0 &&
             (ins.raw.vex.L != 0 || ins.operand_count_visible != 3)) {
-            error = "VCVTSS2SD/VCVTSD2SS require a VEX.128 encoding with three operands.";
-            return false;
+            return fail("VCVTSS2SD/VCVTSD2SS require a VEX.128 encoding with three operands");
         }
     } else if (ins.mnemonic == ZYDIS_MNEMONIC_VSQRTSS) {
         if ((ins.attributes & ZYDIS_ATTRIB_HAS_VEX) == 0 ||
             ins.raw.vex.L != 0 || ins.operand_count_visible != 3) {
-            error = "VSQRTSS requires a VEX.128 encoding with three operands.";
-            return false;
+            return fail("VSQRTSS requires a VEX.128 encoding with three operands");
         }
     }
     for (uint8_t i = 0; i < decoded.operandCount; ++i) {
         uint64_t branchTarget = 0;
         if (!ConvertOperand(ins, operands[i], address, decoded.operands[i], branchTarget, error)) {
-            std::ostringstream out;
-            out << error << " at RIP 0x" << std::hex << address << " (" << decoded.text << ")";
-            error = out.str();
-            return false;
+            std::ostringstream reason;
+            reason << error << " (" << decoded.text << ")";
+            return fail(reason.str());
         }
         if (operands[i].type == ZYDIS_OPERAND_TYPE_IMMEDIATE && operands[i].imm.is_relative)
             decoded.branchTarget = branchTarget;

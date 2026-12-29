@@ -503,48 +503,135 @@ int InitRwlockStorage(HLE::CpuContext& ctx, uint64_t nameAddress) {
     return ReturnOk(ctx);
 }
 
-// The sysmodule IDs observed in PPSA03390 startup (26 distinct IDs), mapped
-// to public PS5 sysmodule library names. 0xba and 0x112 stay accepted from the
-// earlier baseline. Unknown IDs still return NOT_FOUND. Known export stubs
-// are registered separately by RegisterSysmoduleExportStubs; ID 0x115
-// (libSceNpCppWebApi) is a deferred real-PRX load case.
-bool IsKnownSysmoduleId(uint64_t moduleId) {
-    switch (moduleId & 0xFFFF) {
-    case 0x06:  // libSceFiber
-    case 0x07:  // libSceUlt (WILD HEARTS loads this before 0xb/0x88)
-    case 0x0b:  // libSceNgs2 (PPSA07837 imports libSceNgs2 NIDs)
-    case 0x19:  // libSceNpUtility
-    case 0x1b:  // libSceVoiceQos
-    case 0x83:  // libScePlayGo
-    case 0x88:  // libSceAudiodec
-    case 0x8c:  // libScePngDec (loaded by PPSA03130 CryEngine init)
-    case 0x95:  // libSceIme
-    case 0x96:  // libSceImeDialog
-    case 0x9d:  // libSceNpAuth
-    case 0xa0:  // libSceSaveDataDialog
-    case 0xa4:  // libSceMsgDialog
-    case 0xa5:  // libSceAvPlayer
-    case 0xa6:  // libSceContentExport
-    case 0xa8:  // libSceNpCommerce
-    case 0xab:  // libSceWebBrowserDialog
-    case 0xac:  // libSceErrorDialog
-    case 0xb4:  // libSceAppContent
-    case 0xba:  // libSceRandom (earlier baseline)
-    case 0xcc:  // libSceGameUpdate
-    case 0xcf:  // libSceVideodec2
-    case 0xe7:  // libSceJson2
-    case 0x105: // libSceNpUniversalDataSystem
-    case 0x10b: // libSceAcm
-    case 0x10d: // libScePlayerInvitationDialog
-    case 0x10f: // libSceShare
-    case 0x110: // libSceNpTrophy2
-    case 0x112: // libSceNpSessionSignaling (earlier init-cluster baseline)
-    case 0x113: // libSceNpEntitlementAccess
-    case 0x115: // libSceNpCppWebApi (real PRX loading deferred)
-        return true;
-    default:
-        return false;
+// All named sysmodule IDs from shadPS4's sysmodule_table.h plus the three
+// Layra baseline IDs that table omits (libSceAcm, libSceShare, libSceNpTrophy2).
+// Matching IDs are stub-loaded; unnamed IDs still return NOT_FOUND so real
+// gaps surface as unresolved exports instead of load-time failures. Known
+// export stubs are registered separately by RegisterSysmoduleExportStubs.
+struct SysmoduleIdName {
+    uint32_t id;
+    const char* name;
+};
+
+constexpr SysmoduleIdName kSysmoduleIdNames[] = {
+    {0x6, "libSceFiber"}, {0x7, "libSceUlt"}, {0xB, "libSceNgs2"}, {0x17, "libSceXml"},
+    {0x19, "libSceNpUtility"}, {0x1A, "libSceVoice"}, {0x1B, "libSceVoiceQos"}, {0x1C, "libSceNpMatching2"},
+    {0x1E, "libSceNpScoreRanking"}, {0x21, "libSceRudp"}, {0x2C, "libSceNpTus"}, {0x38, "libSceFace"},
+    {0x39, "libSceSmart"}, {0x80, "libSceJson"}, {0x81, "libSceGameLiveStreaming"},
+    {0x82, "libSceCompanionUtil"}, {0x83, "libScePlayGo"}, {0x84, "libSceFont"},
+    {0x85, "libSceVideoRecording"}, {0x86, "libSceS3DConversion"}, {0x88, "libSceAudiodec"},
+    {0x8A, "libSceJpegDec"}, {0x8B, "libSceJpegEnc"}, {0x8C, "libScePngDec"}, {0x8D, "libScePngEnc"},
+    {0x8E, "libSceVideodec"}, {0x8F, "libSceMove"}, {0x91, "libScePadTracker"}, {0x92, "libSceDepth"},
+    {0x93, "libSceHand"}, {0x95, "libSceIme"}, {0x96, "libSceImeDialog"}, {0x97, "libSceNpParty"},
+    {0x98, "libSceFontFt"}, {0x99, "libSceFreeTypeOt"}, {0x9A, "libSceFreeTypeOl"},
+    {0x9B, "libSceFreeTypeOptOl"}, {0x9C, "libSceScreenShot"}, {0x9D, "libSceNpAuth"},
+    {0x9F, "libSceSulpha"}, {0xA0, "libSceSaveDataDialog"}, {0xA2, "libSceInvitationDialog"},
+    {0xA3, "libSceKeyboard"}, {0xA4, "libSceMsgDialog"}, {0xA5, "libSceAvPlayer"},
+    {0xA6, "libSceContentExport"}, {0xA7, "libSceAudio3d"}, {0xA8, "libSceNpCommerce"},
+    {0xA9, "libSceMouse"}, {0xAA, "libSceCompanionHttpd"}, {0xAB, "libSceWebBrowserDialog"},
+    {0xAC, "libSceErrorDialog"}, {0xAD, "libSceNpTrophy"}, {0xAE, "libSceVideoCoreInterface"},
+    {0xAF, "libSceVideoCoreServerInterface"}, {0xB0, "libSceNpSnsFacebookDialog"},
+    {0xB1, "libSceMoveTracker"}, {0xB2, "libSceNpProfileDialog"}, {0xB3, "libSceNpFriendListDialog"},
+    {0xB4, "libSceAppContent"}, {0xB5, "libSceNpSignaling"}, {0xB6, "libSceRemoteplay"},
+    {0xB7, "libSceUsbd"}, {0xB8, "libSceGameCustomDataDialog"}, {0xB9, "libSceNpEulaDialog"},
+    {0xBA, "libSceRandom"}, {0xBC, "libSceM4aacEnc"}, {0xBD, "libSceAudiodecCpu"},
+    {0xBE, "libSceAudiodecCpuDdp"}, {0xC0, "libSceAudiodecCpuM4aac"}, {0xC1, "libSceBemp2sys"},
+    {0xC2, "libSceBeisobmf"}, {0xC3, "libScePlayReady"}, {0xC4, "libSceVideoNativeExtEssential"},
+    {0xC5, "libSceZlib"}, {0xC6, "libSceDtcpIp"}, {0xC7, "libSceContentSearch"},
+    {0xC8, "libSceShareUtility"}, {0xC9, "libSceAudiodecCpuDtsHdLbr"}, {0xCA, "libSceDeci4h"},
+    {0xCB, "libSceHeadTracker"}, {0xCC, "libSceGameUpdate"}, {0xCD, "libSceAutoMounterClient"},
+    {0xCE, "libSceSystemGesture"}, {0xCF, "libSceVideodec2"}, {0xD0, "libSceVdecwrap"},
+    {0xD1, "libSceAt9Enc"}, {0xD2, "libSceConvertKeycode"}, {0xD3, "libSceSharePlay"}, {0xD4, "libSceHmd"},
+    {0xD5, "libSceUsbStorage"}, {0xD6, "libSceUsbStorageDialog"}, {0xD7, "libSceDiscMap"},
+    {0xD8, "libSceFaceTracker"}, {0xD9, "libSceHandTracker"}, {0xDA, "libSceNpSnsYouTubeDialog"},
+    {0xDC, "libSceProfileCacheExternal"}, {0xDD, "libSceMusicPlayerService"},
+    {0xDE, "libSceSpSysCallWrapper"}, {0xDF, "libScePs2EmuMenuDialog"},
+    {0xE0, "libSceNpSnsDailyMotionDialog"}, {0xE1, "libSceAudiodecCpuHevag"}, {0xE2, "libSceLoginDialog"},
+    {0xE3, "libSceLoginService"}, {0xE4, "libSceSigninDialog"}, {0xE5, "libSceVdecsw"},
+    {0xE6, "libSceCustomMusicCore"}, {0xE7, "libSceJson2"}, {0xE8, "libSceAudioLatencyEstimation"},
+    {0xE9, "libSceWkFontConfig"}, {0xEA, "libSceVorbisDec"}, {0xEB, "libSceHmdSetupDialog"},
+    {0xED, "libSceVrTracker"}, {0xEE, "libSceContentDelete"}, {0xEF, "libSceImeBackend"},
+    {0xF0, "libSceNetCtlApDialog"}, {0xF1, "libScePlayGoDialog"}, {0xF2, "libSceSocialScreen"},
+    {0xF3, "libSceEditMp4"}, {0xF5, "libScePsmKitSystem"}, {0xF6, "libSceTextToSpeech"},
+    {0xF7, "libSceNpToolkit"}, {0xF8, "libSceCustomMusicService"}, {0xF9, "libSceClSysCallWrapper"},
+    {0xFA, "libSceSystemLogger"}, {0xFB, "libSceBluetoothHid"}, {0xFC, "libSceVideoDecoderArbitration"},
+    {0xFD, "libSceVrServiceDialog"}, {0xFE, "libSceJobManager"}, {0xFF, "libSceShareFactoryUtil"},
+    {0x100, "libSceSocialScreenDialog"}, {0x101, "libSceNpSnsDialog"}, {0x102, "libSceNpToolkit2"},
+    {0x103, "libSceSrcUtl"}, {0x104, "libSceDiscId"}, {0x105, "libSceNpUniversalDataSystem"},
+    {0x106, "libSceKeyboard"}, {0x107, "libSceGic"}, {0x108, "libScePlayReady2"},
+    {0x109, "libSceHdrScopes"}, {0x10B, "libSceAcm"}, {0x10C, "libSceCesCs"},
+    {0x10D, "libScePlayerInvitationDialog"}, {0x10F, "libSceShare"}, {0x110, "libSceNpTrophy2"},
+    {0x112, "libSceNpSessionSignaling"}, {0x113, "libSceNpEntitlementAccess"}, {0x115, "libSceNpCppWebApi"},
+    {0x116, "libSceHubAppUtil"}, {0x11A, "libSceNpPartner001"}, {0x12F, "libSceFontGs"},
+    {0x135, "libSceFontGsm"}, {0x138, "libSceNpPartnerSubscription"},
+    {0x139, "libSceNpAuthAuthorizedAppDialog"}, {0x80000001, "libSceAudioOut"},
+    {0x80000002, "libSceAudioIn"}, {0x80000003, "libSceAvcap"}, {0x80000004, "libSceSysCore"},
+    {0x80000007, "libSceCdlgUtilServer"}, {0x80000009, "libSceNetCtl"}, {0x8000000A, "libSceHttp"},
+    {0x8000000B, "libSceSsl2"}, {0x8000000C, "libSceNpCommon"}, {0x8000000D, "libSceNpManager"},
+    {0x8000000E, "libSceNpWebApi"}, {0x8000000F, "libSceSaveData"}, {0x80000010, "libSceSystemService"},
+    {0x80000011, "libSceUserService"}, {0x80000012, "libSceVisionManager"}, {0x80000013, "libSceAc3Enc"},
+    {0x80000014, "libSceAppInstUtil"}, {0x80000015, "libSceVdecCore"}, {0x80000016, "libSceVencCore"},
+    {0x80000017, "libSceHidControl"}, {0x80000018, "libSceCommonDialog"}, {0x80000019, "libScePerf"},
+    {0x8000001A, "libSceCamera"}, {0x8000001B, "libSceNpSns"}, {0x8000001C, "libSceNet"},
+    {0x8000001D, "libSceIpmi"}, {0x8000001E, "libSceMbus"}, {0x8000001F, "libSceRegMgr"},
+    {0x80000020, "libSceRtc"}, {0x80000021, "libSceAvSetting"}, {0x80000022, "libSceVideoOut"},
+    {0x80000023, "libSceAjm"}, {0x80000024, "libScePad"}, {0x80000025, "libSceDbg"},
+    {0x80000026, "libSceSysUtil"}, {0x80000027, "libSceMarlin"}, {0x80000028, "libSceDtsEnc"},
+    {0x80000029, "libSceDipsw"}, {0x8000002A, "libSceBgft"}, {0x8000002B, "libSceAudiodecCpuDts"},
+    {0x8000002D, "libSceAudiodecCpuDtsHdMa"}, {0x8000002E, "libSceAudiodecCpuLpcm"},
+    {0x8000002F, "libSceIduUtil"}, {0x80000030, "libScePsm"}, {0x80000031, "libSceKbEmulate"},
+    {0x80000032, "libSceAppChecker"}, {0x80000033, "libSceNpGriefReport"}, {0x80000034, "libSceWeb"},
+    {0x80000035, "libSceVdecSavc"}, {0x80000036, "libSceVdecSavc2"}, {0x80000037, "libSceVshctl"},
+    {0x80000039, "libSceGpuException"}, {0x8000003A, "libSceAudiodReport"}, {0x8000003B, "libSceSulphaDrv"},
+    {0x8000003C, "libSceVdecShevc"}, {0x8000003D, "libSceDbgAssist"}, {0x8000003E, "libSceOttvCapture"},
+    {0x8000003F, "libSceBackupRestoreUtil"}, {0x80000041, "libSceTtsCoreEnUs"},
+    {0x80000042, "libSceTtsCoreJp"}, {0x80000043, "libSceOpusCeltEnc"}, {0x80000044, "libSceOpusCeltDec"},
+    {0x80000045, "libSceLoginMgrServer"}, {0x80000046, "libSceVideoOutSecondary"},
+    {0x80000047, "libSceGnmResourceRegistration"}, {0x80000048, "libSceMat"}, {0x80000049, "libSceScm"},
+    {0x80000050, "libSceAvPlayerStreaming"}, {0x80000051, "libSceAudiodecCpuAlac"},
+    {0x80000052, "libSceGnmDriver"}, {0x80000053, "libSceAudiodecCpuFlac"}, {0x80000055, "libSceS3da"},
+    {0x80000056, "libSceDseehx"}, {0x80000057, "libSceDataTransfer"}, {0x80000058, "libSceAbstractStorage"},
+    {0x80000059, "libSceImageUtil"}, {0x8000005A, "libSceMetadataReaderWriter"},
+    {0x8000005B, "libSceJpegParser"}, {0x8000005C, "libSceGvMp4Parser"}, {0x8000005D, "libScePngParser"},
+    {0x8000005E, "libSceGifParser"}, {0x8000005F, "libSceAbstractLocal"},
+    {0x80000060, "libSceAbstractFacebook"}, {0x80000061, "libSceAbstractYoutube"},
+    {0x80000062, "libSceAbstractTwitter"}, {0x80000063, "libSceAbstractDailymotion"},
+    {0x80000064, "libScePrecompiledShaders"}, {0x80000065, "libSceLibreSsl"},
+    {0x80000066, "libSceFsInternalForVsh"}, {0x80000067, "libSceDolbyVision"},
+    {0x80000068, "libSceOpusSilkEnc"}, {0x80000069, "libSceOpusDec"}, {0x8000006A, "libSceWebKit2"},
+    {0x8000006B, "libSceWebKit2Secure"}, {0x8000006C, "libSceJscCompiler"},
+    {0x8000006D, "libSceOrbisCompat"}, {0x8000006E, "libSceJitBridge"}, {0x8000006F, "libSceJitBridge"},
+    {0x80000070, "libSceJscCompiler"}, {0x80000071, "libSceOrbisCompat"}, {0x80000072, "libSceWeb"},
+    {0x80000073, "libSceWebKit2"}, {0x80000074, "libSceWebKit2Secure"}, {0x80000075, "libSceRazorCpu_debug"},
+    {0x80000076, "libSceRnpsAppMgr"}, {0x80000077, "libSceAsyncStorageInternal"},
+    {0x80000078, "libSceHttpCache"}, {0x80000079, "libSceNKWeb"}, {0x8000007A, "libSceNKWebKit"},
+    {0x8000007C, "libSceVnaInternal"}, {0x8000007D, "libSceVnaWebsocket"}, {0x8000008A, "libSceComposite"},
+    {0x8000008B, "libSceCompositeExt"}, {0x8000008C, "libSceHttp2"}, {0x8000008D, "libSceNpGameIntent"},
+    {0x8000008F, "libSceNpWebApi2"}, {0x80000098, "libScePosixForWebKit"},
+    {0x8000009A, "libSceNpRemotePlaySessionSignaling"}, {0x800000AA, "libicu"}, {0x800000AB, "libpng16"},
+    {0x800000AC, "libcairo"}, {0x800000B1, "libcurl"}, {0x800000B8, "libSceLibreSsl3"},
+    {0x800000C0, "libSceGLSlimClientVSH"}, {0x800000C1, "libSceGLSlimServerVSH"},
+};
+
+static_assert(sizeof(kSysmoduleIdNames) / sizeof(kSysmoduleIdNames[0]) == 279,
+    "sysmodule reference table entry count changed");
+
+const char* FindSysmoduleName(uint32_t moduleId) {
+    size_t low = 0;
+    size_t high = sizeof(kSysmoduleIdNames) / sizeof(kSysmoduleIdNames[0]);
+    while (low < high) {
+        const size_t middle = low + (high - low) / 2;
+        if (kSysmoduleIdNames[middle].id < moduleId) low = middle + 1;
+        else high = middle;
     }
+    const size_t count = sizeof(kSysmoduleIdNames) / sizeof(kSysmoduleIdNames[0]);
+    if (low < count && kSysmoduleIdNames[low].id == moduleId)
+        return kSysmoduleIdNames[low].name;
+    return nullptr;
+}
+
+bool IsKnownSysmoduleId(uint64_t moduleId) {
+    return FindSysmoduleName(static_cast<uint32_t>(moduleId)) != nullptr;
 }
 
 int SysmoduleSuccessStub(HLE::CpuContext& ctx) {
@@ -1097,20 +1184,23 @@ int KernelExports::Getpid(HLE::CpuContext& ctx) {
 
 int KernelExports::SysmoduleLoadModule(HLE::CpuContext& ctx) {
     const uint64_t moduleId = ctx[HLE::CpuRegister::Rdi];
+    const uint32_t publicId = static_cast<uint32_t>(moduleId & 0xFFFFu);
     uint64_t caller = 0;
     (void)ctx.TryReadUInt64(ctx[HLE::CpuRegister::Rsp], caller);
-    const bool known = IsKnownSysmoduleId(moduleId);
+    const char* moduleName = FindSysmoduleName(publicId);
+    const bool known = moduleName != nullptr;
     std::ostringstream message;
     message << "sceSysmoduleLoadModule hit (NID g8cM39EUZ6o): module_id=0x"
-            << std::hex << (moduleId & 0xFFFF) << " args=" << std::hex
+            << std::hex << publicId << " name=" << (known ? moduleName : "(unknown)")
+            << " args=" << std::hex
             << ctx[HLE::CpuRegister::Rdi] << "," << ctx[HLE::CpuRegister::Rsi] << ","
             << ctx[HLE::CpuRegister::Rdx] << "," << ctx[HLE::CpuRegister::Rcx] << ","
             << ctx[HLE::CpuRegister::R8] << "," << ctx[HLE::CpuRegister::R9]
-            << " caller=0x" << caller << (known ? " -> OK" : " -> NOT_FOUND");
+            << " caller=0x" << caller << (known ? " -> OK (stub)" : " -> NOT_FOUND");
     HLE::HleDiagnostics::WriteInfo(HLE::HleDiagnostic::ImportResolution, message.str());
     if (known) {
         Core::Loader::ModuleRegistry::Instance().MarkSysmoduleLoaded(
-            static_cast<int32_t>(moduleId & 0xFFFFu));
+            static_cast<int32_t>(publicId));
         ctx.SetReg(HLE::CpuRegister::Rax, 0);
         return 0;
     }
@@ -1126,12 +1216,12 @@ int KernelExports::SysmoduleLoadModuleInternal(HLE::CpuContext& ctx) {
     // invalid (SCE_SYSMODULE_ERROR_INVALID_VALUE); otherwise bit 31 selects the
     // internal module table and index 0x1f is libSceRegMgr, which libSceAgc
     // loads during startup. Public IDs share the existing accepted table.
+    const char* moduleName = (moduleId & 0x7FFFFFFFu) == 0
+        ? nullptr : FindSysmoduleName(moduleId);
     int32_t result = static_cast<int32_t>(HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_NOT_FOUND);
     if ((moduleId & 0x7FFFFFFFu) == 0) {
         result = static_cast<int32_t>(0x805A1000); // SCE_SYSMODULE_ERROR_INVALID_VALUE
-    } else if ((moduleId & 0x80000000u) != 0) {
-        if ((moduleId & 0x7FFFFFFFu) == 0x1Fu) result = 0; // 0x8000001f libSceRegMgr
-    } else if (IsKnownSysmoduleId(moduleId)) {
+    } else if (moduleName != nullptr) {
         result = 0;
     }
     if (result == 0) {
@@ -1140,9 +1230,10 @@ int KernelExports::SysmoduleLoadModuleInternal(HLE::CpuContext& ctx) {
     }
     std::ostringstream message;
     message << "sceSysmoduleLoadModuleInternal hit (NID 39iV5E1HoCk): module_id=0x"
-            << std::hex << moduleId << " caller=0x" << caller;
+            << std::hex << moduleId << " name=" << (moduleName ? moduleName : "(unknown)")
+            << " caller=0x" << caller;
     if (result == 0) {
-        message << " -> OK";
+        message << " -> OK (stub)";
     } else {
         message << " -> error=0x" << std::hex << static_cast<uint32_t>(result);
     }
@@ -1161,18 +1252,20 @@ int KernelExports::SysmoduleUnloadModule(HLE::CpuContext& ctx) {
     // ORBIS_SYSMODULE_ERROR_UNLOADED (0x805A1001).
     int32_t result = 0;
     auto& modules = Core::Loader::ModuleRegistry::Instance();
+    const char* moduleName = moduleId == 0 ? nullptr : FindSysmoduleName(moduleId);
     if (moduleId == 0) {
         result = static_cast<int32_t>(0x805A1000u);
     } else if (modules.MarkSysmoduleUnloaded(static_cast<int32_t>(moduleId))) {
         result = 0;
-    } else if (IsKnownSysmoduleId(moduleId) || moduleId == 0x8000001Fu) {
+    } else if (moduleName != nullptr) {
         result = static_cast<int32_t>(0x805A1001u);
     } else {
         result = static_cast<int32_t>(0x805A1000u);
     }
     std::ostringstream message;
     message << "sceSysmoduleUnloadModule hit (NID eR2bZFAAU0Q): module_id=0x"
-            << std::hex << moduleId << " caller=0x" << caller;
+            << std::hex << moduleId << " name=" << (moduleName ? moduleName : "(unknown)")
+            << " caller=0x" << caller;
     if (result == 0) {
         message << " -> OK";
     } else {

@@ -157,6 +157,35 @@ void TestDirectMemoryBudget() {
     Require(getFreeDirect(freeSlot) == kBaseDirect - 0x4000,
         "available direct memory did not decrease with the live allocation");
 
+    // Releasing a direct allocation and allocating the same physical range
+    // again records ALLOC_REMAP with the release and allocation sources.
+    Layra::Logging::Log::Instance().Clear();
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    context.SetReg(HLE::CpuRegister::Rsi, 0x4000);
+    Require(invoke("MBuItvba6z8") == 0, "direct-memory release failed");
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    context.SetReg(HLE::CpuRegister::Rsi, 0);
+    context.SetReg(HLE::CpuRegister::Rdx, 0x4000);
+    context.SetReg(HLE::CpuRegister::Rcx, 0x4000);
+    context.SetReg(HLE::CpuRegister::R8, 3);
+    context.SetReg(HLE::CpuRegister::R9, physicalSlot);
+    Require(invoke("rTXw65xmLIA") == 0,
+        "direct-memory reallocation after release failed");
+    bool sawDirectReuse = false;
+    for (const auto& entry : Layra::Logging::Log::Instance().Snapshot()) {
+        if (entry.message.find("ALLOC_REMAP kind=direct") != std::string::npos &&
+            entry.message.find("old=[physical=0x0 length=0x4000 type=0x3") != std::string::npos &&
+            entry.message.find("source=sceKernelReleaseDirectMemory") != std::string::npos &&
+            entry.message.find(
+                "new=[physical=0x0 length=0x4000 type=0x3 source=sceKernelAllocateDirectMemory]") !=
+                std::string::npos) {
+            sawDirectReuse = true;
+            break;
+        }
+    }
+    Require(sawDirectReuse,
+        "direct physical offset reuse after release was not logged as ALLOC_REMAP");
+
     Libs::Kernel::RuntimeCompat::DirectV2::ConfigureTitleBudget(true);
     Require(invoke("pO96TwzOm5E") == kProDirect,
         "PS5 Pro title budget did not report 13,504 MiB");
@@ -1104,13 +1133,14 @@ void TestInitClusterHandlers() {
     // sceSysmoduleLoadModule: all 26 observed module IDs plus the two earlier
     // baseline IDs succeed, unknown IDs still fail with NOT_FOUND, and known
     // module exports exist as success stubs.
-    for (uint64_t moduleId : {uint64_t{0x06}, uint64_t{0x07}, uint64_t{0x0b}, uint64_t{0x19}, uint64_t{0x1b},
-                              uint64_t{0x83}, uint64_t{0x88}, uint64_t{0x95},
+    for (uint64_t moduleId : {uint64_t{0x06}, uint64_t{0x07}, uint64_t{0x0b}, uint64_t{0x17},
+                              uint64_t{0x19}, uint64_t{0x1a}, uint64_t{0x1b}, uint64_t{0x1c},
+                              uint64_t{0x83}, uint64_t{0x88}, uint64_t{0x8e}, uint64_t{0x95},
                               uint64_t{0x96}, uint64_t{0x9d}, uint64_t{0xa0},
-                              uint64_t{0xa4}, uint64_t{0xa5}, uint64_t{0xa6},
+                              uint64_t{0xa3}, uint64_t{0xa4}, uint64_t{0xa5}, uint64_t{0xa6},
                               uint64_t{0xa8}, uint64_t{0xab}, uint64_t{0xac},
                               uint64_t{0xb4}, uint64_t{0xba}, uint64_t{0xcc},
-                              uint64_t{0xcf}, uint64_t{0xe7}, uint64_t{0x105},
+                              uint64_t{0xcf}, uint64_t{0xe7}, uint64_t{0x100}, uint64_t{0x105},
                               uint64_t{0x10b}, uint64_t{0x10d}, uint64_t{0x10f},
                               uint64_t{0x110}, uint64_t{0x112}, uint64_t{0x113},
                               uint64_t{0x115}}) {
@@ -1118,6 +1148,17 @@ void TestInitClusterHandlers() {
         Require(invoke("g8cM39EUZ6o") == 0,
             "sceSysmoduleLoadModule rejected a known module ID");
     }
+    Require(Core::Loader::ModuleRegistry::Instance().IsSysmoduleLoaded(0x1a),
+        "sceSysmoduleLoadModule did not mark libSceVoice (0x1a) loaded");
+    bool sawVoiceName = false;
+    for (const auto& entry : Layra::Logging::Log::Instance().Snapshot()) {
+        if (entry.message.find("module_id=0x1a name=libSceVoice") != std::string::npos) {
+            sawVoiceName = true;
+            break;
+        }
+    }
+    Require(sawVoiceName,
+        "sceSysmoduleLoadModule did not log the module ID and name for 0x1a");
     // Explicit newly added ID: 277 (0x115) libSceNpCppWebApi; acceptance is
     // tracked here while real PRX loading stays deferred.
     context.SetReg(HLE::CpuRegister::Rdi, 277);
@@ -1144,6 +1185,12 @@ void TestInitClusterHandlers() {
     context.SetReg(HLE::CpuRegister::Rdi, 0x8000001f);
     Require(invoke("39iV5E1HoCk") == 0,
         "sceSysmoduleLoadModuleInternal rejected libSceRegMgr (0x8000001f)");
+    context.SetReg(HLE::CpuRegister::Rdi, 0x80000022);
+    Require(invoke("39iV5E1HoCk") == 0,
+        "sceSysmoduleLoadModuleInternal rejected libSceVideoOut (0x80000022)");
+    context.SetReg(HLE::CpuRegister::Rdi, 0x80001234);
+    Require(invoke("39iV5E1HoCk") == errorValue(notFound),
+        "sceSysmoduleLoadModuleInternal accepted an unknown internal module ID");
     context.SetReg(HLE::CpuRegister::Rdi, 0x83);
     Require(invoke("39iV5E1HoCk") == 0,
         "sceSysmoduleLoadModuleInternal rejected a known public module ID");
@@ -1906,6 +1953,80 @@ void TestInitClusterHandlers() {
     context.SetReg(HLE::CpuRegister::Rsi, 0x600000000000ULL);
     Require(invoke("fZo48un7LK4") == errorValue(memoryFault),
         "SystemServiceParamGetInt accepted an unwritable output pointer");
+
+    // Atlas SystemService shapes: null -> PARAMETER, empty queue -> NO_EVENT,
+    // queued event copy, and GetStatus event_num + cpu-mode-normal byte.
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    Require(invoke("656LMQSrg6U") == errorValue(static_cast<int32_t>(0x80A10003u)),
+        "sceSystemServiceReceiveEvent accepted a null event pointer");
+    const uint64_t eventAddress = scratch + 0x800;
+    context.SetReg(HLE::CpuRegister::Rdi, eventAddress);
+    Require(invoke("656LMQSrg6U") == errorValue(static_cast<int32_t>(0x80A10004u)),
+        "sceSystemServiceReceiveEvent did not return NO_EVENT for an empty queue");
+    const uint64_t statusAddress = scratch + 0x3040;
+    const uint8_t zeroStatus[12]{};
+    Require(memory->TryWrite(statusAddress, zeroStatus, sizeof(zeroStatus)),
+        "status scratch was not writable");
+    context.SetReg(HLE::CpuRegister::Rdi, statusAddress);
+    Require(invoke("rPo6tV8D9bM") == 0 && readU32(statusAddress) == 0,
+        "sceSystemServiceGetStatus failed before any event");
+    uint8_t statusBytes[12]{};
+    Require(memory->TryRead(statusAddress, statusBytes, sizeof(statusBytes)) &&
+            statusBytes[6] == 1,
+        "sceSystemServiceGetStatus did not set is_cpu_mode7_cpu_normal");
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    Require(invoke("rPo6tV8D9bM") == errorValue(static_cast<int32_t>(0x80A10003u)),
+        "sceSystemServiceGetStatus accepted a null pointer");
+
+    // AppContentInitialize queues the Kyty entitlement-update event; no
+    // reference queues it at emulator boot without that call.
+    const uint64_t bootParamAddress = scratch + 0x3000;
+    std::array<uint8_t, 40> bootSentinel{};
+    bootSentinel.fill(0xAA);
+    Require(memory->TryWrite(bootParamAddress, bootSentinel.data(), bootSentinel.size()),
+        "boot param scratch was not writable");
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    context.SetReg(HLE::CpuRegister::Rsi, bootParamAddress);
+    Require(invoke("R9lA82OraNs") == 0, "sceAppContentInitialize failed");
+    std::array<uint8_t, 40> bootRead{};
+    Require(memory->TryRead(bootParamAddress, bootRead.data(), bootRead.size()) &&
+            bootRead == std::array<uint8_t, 40>{},
+        "sceAppContentInitialize did not clear the 40-byte boot param");
+    context.SetReg(HLE::CpuRegister::Rdi, statusAddress);
+    Require(invoke("rPo6tV8D9bM") == 0 && readU32(statusAddress) == 1,
+        "sceSystemServiceGetStatus did not report the queued event");
+    context.SetReg(HLE::CpuRegister::Rdi, eventAddress);
+    Require(invoke("656LMQSrg6U") == 0 && readU32(eventAddress) == 0x10000003u,
+        "sceSystemServiceReceiveEvent did not copy event 0x10000003");
+    context.SetReg(HLE::CpuRegister::Rdi, eventAddress);
+    Require(invoke("656LMQSrg6U") == errorValue(static_cast<int32_t>(0x80A10004u)),
+        "sceSystemServiceReceiveEvent did not pop the queued event");
+
+    // NpCheckCallback and NetCtlCheckCallback return 0; NpPollAsync writes the
+    // stored offline result and rejects a null result pointer.
+    Require(invoke("3Zl8BePTh9Y") == 0, "sceNpCheckCallback did not return 0");
+    Require(invoke("iQw3iQPhvUQ") == 0, "sceNetCtlCheckCallback did not return 0");
+    const uint64_t pollResultAddress = scratch + 0x3100;
+    writeI32(pollResultAddress, 0);
+    context.SetReg(HLE::CpuRegister::Rdi, firstRequestId);
+    context.SetReg(HLE::CpuRegister::Rsi, pollResultAddress);
+    Require(invoke("uqcPJLWL08M") == 0 && readU32(pollResultAddress) == 0x80550006u,
+        "sceNpPollAsync did not write the signed-out reachability result");
+    context.SetReg(HLE::CpuRegister::Rdi, firstRequestId);
+    context.SetReg(HLE::CpuRegister::Rsi, 0);
+    Require(invoke("uqcPJLWL08M") == errorValue(static_cast<int32_t>(0x80550003u)),
+        "sceNpPollAsync accepted a null result pointer");
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    context.SetReg(HLE::CpuRegister::Rsi, pollResultAddress);
+    Require(invoke("uqcPJLWL08M") == errorValue(static_cast<int32_t>(0x80550003u)),
+        "sceNpPollAsync accepted a non-positive request id");
+
+    // KernelSetGPO/KernelGetGPI share the 32-bit GPO state mask.
+    context.SetReg(HLE::CpuRegister::Rdi, 0xA5);
+    Require(invoke("ca7v6Cxulzs") == 0, "sceKernelSetGPO failed");
+    Require(invoke("4oXYe9Xmk0Q") == 0xA5, "sceKernelGetGPI did not return the GPO mask");
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    Require(invoke("ca7v6Cxulzs") == 0, "sceKernelSetGPO clear failed");
 
     // KernelIsAddressSanitizerEnabled always reports disabled.
     Require(manager.TryGetExport("jh+8XiK4LeE", HLE::Generation::Gen5, stub),
@@ -4276,6 +4397,22 @@ void TestAllocationLedger() {
     memory->MapSourced(0x5A004000, 0x4000, 0, nullptr, 0, flags, 0xF2, 0x0C, "MapDirect");
     Require(!findMessage("ALLOC_OVERLAP"),
         "remap after unmap logged ALLOC_OVERLAP");
+    bool sawVaRemap = false;
+    for (const auto& entry : log.Snapshot()) {
+        if (entry.message.find("ALLOC_REMAP new=[va=0x5A004000") == std::string::npos) continue;
+        sawVaRemap = true;
+        Require(entry.message.find(
+                "offset=0x0 length=0x4000 prot=0xF2 type=0xC source=MapDirect") !=
+            std::string::npos, "ALLOC_REMAP did not report the new source/offset/protection");
+        Require(entry.message.find(
+                "old=[va=0x5A004000 offset=0x0 length=0x4000 prot=0xF2 type=0xC source=BatchMap op=0") !=
+            std::string::npos, "ALLOC_REMAP did not report the old source/offset/protection");
+        Require(entry.message.find("unmappedBy=Munmap") != std::string::npos,
+            "ALLOC_REMAP did not report the unmap source");
+        Require(entry.message.find("sameOffset=1") != std::string::npos,
+            "ALLOC_REMAP did not report sameOffset=1");
+    }
+    Require(sawVaRemap, "VA remap after unmap did not log ALLOC_REMAP");
 
     // Unmapping a range that was never live logs ALLOC_UNMAP_NOT_LIVE.
     log.Clear();
@@ -4342,6 +4479,8 @@ void TestAllocationLedger() {
             std::string::npos, "ALLOC_ALIAS did not report the physical range");
     }
     Require(sawAlias, "second live virtual mapping did not log ALLOC_ALIAS");
+    Require(findMessage("ALLOC_ALIAS_EXPECTED expected=1"),
+        "direct-memory alias was not tagged as expected");
     Require(memory->UnmapSourced(0x5F000000, 0x4000, "Munmap") &&
             memory->UnmapSourced(0x5F010000, 0x4000, "Munmap"),
         "direct alias unmap failed");
@@ -4858,6 +4997,26 @@ void TestKernelBatchMap() {
     context.SetReg(HLE::CpuRegister::Rdi, directTarget2);
     context.SetReg(HLE::CpuRegister::Rsi, 0x10000);
     Require(invoke("cQke9UuBQOk") == 0, "batch-map cleanup unmap failed");
+
+    // Calls beyond the per-entry detail limit are summarized instead of
+    // silently dropped.
+    for (int index = 0; index < 260; ++index) {
+        context.SetReg(HLE::CpuRegister::Rdi, entries);
+        context.SetReg(HLE::CpuRegister::Rsi, 0);
+        context.SetReg(HLE::CpuRegister::Rdx, processedSlot);
+        Require(invoke("2SKEx6bSq-4") == 0, "zero-entry BatchMap call failed");
+    }
+    bool sawBatchSummary = false;
+    for (const auto& entry : Layra::Logging::Log::Instance().Snapshot()) {
+        if (entry.category == "BATCHMAP" &&
+            entry.message.find("summary=periodic") != std::string::npos &&
+            entry.message.find("detail_omitted_calls=") != std::string::npos) {
+            sawBatchSummary = true;
+            break;
+        }
+    }
+    Require(sawBatchSummary,
+        "BatchMap calls beyond the detail limit were not summarized");
     context.SetReg(HLE::CpuRegister::Rdi, static_cast<uint64_t>(physical));
     context.SetReg(HLE::CpuRegister::Rsi, 0x20000);
     Require(invoke("hwVSPCmp5tM") == 0, "batch-map cleanup release failed");
@@ -4967,6 +5126,16 @@ void TestHeartbeatFormat() {
     Require(none.find("last_hle=<none>") != std::string::npos &&
             none.find("threads=0") != std::string::npos,
         "heartbeat empty state formatting failed");
+    threads[1].reason =
+        "Decode failure at RIP 0x80802360C bytes=0f 05 reason=Unsupported guest opcode";
+    const std::string frozen = HLE::FormatHeartbeatLine(
+        123456, 78, "scePthreadGetspecific", threads, true, 1);
+    Require(frozen.find(" frozen=1") != std::string::npos &&
+            frozen.find(" failed_threads=1") != std::string::npos,
+        "heartbeat did not flag a frozen instruction count or failed thread count");
+    Require(frozen.find("reason=Decode_failure_at_RIP_0x80802360C_bytes=0f_05_reason=Unsupported_guest_opcode") !=
+            std::string::npos,
+        "heartbeat did not include the dead thread reason");
 }
 
 #ifdef _WIN32

@@ -117,7 +117,8 @@ private:
         std::vector<HLE::GuestThreadHeartbeatStatus> threads;
         std::unordered_map<uint64_t, size_t> indexById;
         const auto addOrUpdate = [&](uint64_t threadId, std::string name,
-                                     std::string state, uint64_t rip) {
+                                     std::string state, uint64_t rip,
+                                     std::string reason = {}) {
             if (threadId == 0) return;
             const auto found = indexById.find(threadId);
             if (found == indexById.end()) {
@@ -125,29 +126,43 @@ private:
                     name = threadId == 1 ? "main" : "thread-" + std::to_string(threadId);
                 }
                 indexById.emplace(threadId, threads.size());
-                threads.push_back({threadId, std::move(name), std::move(state), rip});
+                threads.push_back({threadId, std::move(name), std::move(state), rip,
+                                   std::move(reason)});
                 return;
             }
             auto& status = threads[found->second];
             if (!state.empty()) status.state = std::move(state);
+            if (!reason.empty()) status.reason = std::move(reason);
             status.rip = rip;
         };
         if (scheduler_) {
             for (const auto& thread : scheduler_->SnapshotThreads()) {
-                addOrUpdate(thread.threadHandle, thread.name, thread.state, thread.rip);
+                addOrUpdate(thread.threadHandle, thread.name, thread.state, thread.rip,
+                            thread.blockReason);
             }
         }
         for (const auto& live : ring.SnapshotLiveThreads()) {
             addOrUpdate(live.threadId, live.name, live.state, live.rip);
         }
+        uint64_t failedThreads = 0;
+        for (const auto& thread : threads) {
+            if (thread.state == "failed" || !thread.reason.empty()) ++failedThreads;
+        }
+        const uint64_t instructions = ring.TotalInstructions();
+        const uint64_t hleCalls = ring.HleCallCount();
+        const bool frozen = havePreviousCounts_ &&
+            instructions == lastInstructions_ && hleCalls == lastHleCalls_;
         const uint64_t elapsedSeconds = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::seconds>(
                 std::chrono::steady_clock::now() - start_).count());
         const std::string line = "beat=" + std::to_string(beat_++) +
             " elapsed_s=" + std::to_string(elapsedSeconds) + " " +
-            HLE::FormatHeartbeatLine(ring.TotalInstructions(), ring.HleCallCount(),
-                ring.LastHleName(), threads);
+            HLE::FormatHeartbeatLine(instructions, hleCalls,
+                ring.LastHleName(), threads, frozen, failedThreads);
         LOG_INFO("HEARTBEAT", line);
+        lastInstructions_ = instructions;
+        lastHleCalls_ = hleCalls;
+        havePreviousCounts_ = true;
     }
 
     std::shared_ptr<HLE::IGuestThreadScheduler> scheduler_;
@@ -157,6 +172,9 @@ private:
     std::condition_variable cv_;
     bool stop_ = false;
     uint64_t beat_ = 1;
+    uint64_t lastInstructions_ = 0;
+    uint64_t lastHleCalls_ = 0;
+    bool havePreviousCounts_ = false;
     std::thread thread_;
 };
 

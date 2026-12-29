@@ -3,6 +3,7 @@
 
 #include "block_translator.h"
 
+#include <iomanip>
 #include <sstream>
 
 namespace Layra::Core::Cpu::Recompiler {
@@ -872,7 +873,12 @@ bool BlockTranslator::Translate(const Memory::IVirtualMemory& memory, uint64_t a
         if (!IsSupportedForm(ins, formError)) {
             std::ostringstream out;
             out << "Unsupported guest instruction at RIP 0x" << std::hex << ins.address
-                << " (" << ins.text << "): " << formError;
+                << " bytes=";
+            for (uint8_t index = 0; index < ins.length; ++index) {
+                if (index) out << ' ';
+                out << std::setw(2) << std::setfill('0') << unsigned(ins.bytes[index]);
+            }
+            out << " (" << ins.text << "): " << formError;
             error = out.str();
             return false;
         }

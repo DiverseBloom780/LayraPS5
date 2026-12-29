@@ -137,7 +137,7 @@ bool RecompilerBackend::TryExecute(
             }
             lastError_ = why + dump;
             HLE::HleTraceRing::Instance().DumpLast(
-                "unsupported opcode at RIP " + RipText(state.rip),
+                "unsupported opcode at RIP " + RipText(state.rip) + " " + why,
                 HLE::HleTraceRing::kCapacity);
         } else {
             lastError_ = why;

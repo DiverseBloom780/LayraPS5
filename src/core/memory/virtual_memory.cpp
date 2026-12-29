@@ -402,7 +402,7 @@ bool NativeVirtualMemory::ReserveSourced(uint64_t virtualAddress, uint64_t memor
             regions_.insert_or_assign(merged.virtualAddress, MappedRegion{merged});
         }
     }
-    RecordMapLocked(start, end - start, 0, 0, true, source);
+    RecordMapLocked(start, end - start, 0, 0, 0, true, source);
     return true;
 }
 
@@ -535,8 +535,8 @@ bool NativeVirtualMemory::MapBackedSourced(uint64_t virtualAddress, uint64_t mem
     VirtualMemoryRegion region(start, end - start, 0, 0, protection, false, true,
                                regionBacking);
     regions_.insert_or_assign(start, MappedRegion{region});
-    RecordMapLocked(requestStart, requestEnd - requestStart, protectionValue,
-                    memoryType, false, source);
+    RecordMapLocked(requestStart, requestEnd - requestStart, requestPhysical,
+                    protectionValue, memoryType, false, source);
     // A remap at the same virtual address replaces its previous view and is
     // not an alias. Trim that view first so only other live virtual addresses
     // can produce ALLOC_ALIAS.
@@ -592,6 +592,7 @@ bool NativeVirtualMemory::UnmapSourced(uint64_t virtualAddress, uint64_t memoryS
         RemoveRangeLocked(virtualAddress, virtualAddress + memorySize);
         TrimLedgerLocked(virtualAddress, virtualAddress + memorySize);
         TrimPhysicalLedgerLocked(virtualAddress, virtualAddress + memorySize);
+        RecordHistoryUnmapLocked(virtualAddress, memorySize, source);
         return true;
     }
 #ifdef _WIN32
@@ -615,6 +616,7 @@ bool NativeVirtualMemory::UnmapSourced(uint64_t virtualAddress, uint64_t memoryS
     RemoveRangeLocked(virtualAddress, unmappedEnd);
     TrimLedgerLocked(virtualAddress, unmappedEnd);
     TrimPhysicalLedgerLocked(virtualAddress, unmappedEnd);
+    RecordHistoryUnmapLocked(virtualAddress, unmappedEnd - virtualAddress, source);
     // Release complete reservations that no longer back any region.
     for (auto reservation = fixedGranuleReservations_.begin();
          reservation != fixedGranuleReservations_.end();) {
@@ -844,8 +846,8 @@ void NativeVirtualMemory::MapSourced(uint64_t virtualAddress, uint64_t memorySiz
     VirtualMemoryRegion region(mergedStart, mergedEnd - mergedStart,
                                fileOffset, fileDataSize, mergedProtection);
     regions_.insert_or_assign(mergedStart, MappedRegion{region});
-    RecordMapLocked(mapStart, mapEnd - mapStart, protectionValue, memoryType,
-                    false, source);
+    RecordMapLocked(mapStart, mapEnd - mapStart, fileOffset, protectionValue,
+                    memoryType, false, source);
 }
 
 std::vector<VirtualMemoryRegion> NativeVirtualMemory::SnapshotRegions() const {
@@ -985,7 +987,125 @@ std::vector<AllocationLedgerEntry> NativeVirtualMemory::SnapshotAllocationLedger
 void NativeVirtualMemory::ResetLedgerLocked() {
     allocationLedger_.clear();
     physicalLedger_.clear();
+    rangeHistory_.clear();
+    loggedExpectedAliases_.clear();
     nextLedgerSequence_ = 0;
+    nextHistorySequence_ = 0;
+}
+
+void NativeVirtualMemory::RecordHistoryMapLocked(uint64_t start, uint64_t length,
+                                                 uint64_t offset, uint32_t protection,
+                                                 uint32_t memoryType, bool reserved,
+                                                 const std::string& source) {
+    if (length == 0 || start > UINT64_MAX - length) return;
+    const uint64_t end = start + length;
+    const uint64_t sequence = ++nextHistorySequence_;
+    std::vector<std::pair<uint64_t, VirtualRangeHistoryEntry>> overlaps;
+    auto it = rangeHistory_.lower_bound(start);
+    if (it != rangeHistory_.begin()) {
+        auto previous = std::prev(it);
+        if (previous->first + previous->second.length > start) it = previous;
+    }
+    while (it != rangeHistory_.end() && it->first < end) {
+        if (it->first + it->second.length > start) overlaps.push_back(*it);
+        ++it;
+    }
+    for (const auto& overlap : overlaps) rangeHistory_.erase(overlap.first);
+    for (const auto& [entryStart, entry] : overlaps) {
+        const uint64_t entryEnd = entryStart + entry.length;
+        if (entryStart < start) {
+            VirtualRangeHistoryEntry left = entry;
+            left.length = start - entryStart;
+            rangeHistory_[entryStart] = std::move(left);
+        }
+        if (entryEnd > end) {
+            VirtualRangeHistoryEntry right = entry;
+            right.start = end;
+            right.length = entryEnd - end;
+            right.offset += end - entryStart;
+            rangeHistory_[end] = std::move(right);
+        }
+        const uint64_t overlapStart = (std::max)(entryStart, start);
+        const uint64_t overlapEnd = (std::min)(entryEnd, end);
+        if (overlapEnd <= overlapStart) continue;
+        if (!reserved && !entry.reserved && !entry.live) {
+            const uint64_t oldOffset = entry.offset + (overlapStart - entryStart);
+            const uint64_t newOffset = offset + (overlapStart - start);
+            LOG_INFO("MEMORY",
+                "ALLOC_REMAP new=[va=0x" + Hex(overlapStart) +
+                " offset=0x" + Hex(newOffset) +
+                " length=0x" + Hex(overlapEnd - overlapStart) +
+                " prot=0x" + Hex(protection) +
+                " type=0x" + Hex(memoryType) +
+                " source=" + source +
+                " seq=" + std::to_string(sequence) +
+                "] old=[va=0x" + Hex(overlapStart) +
+                " offset=0x" + Hex(oldOffset) +
+                " length=0x" + Hex(overlapEnd - overlapStart) +
+                " prot=0x" + Hex(entry.protection) +
+                " type=0x" + Hex(entry.memoryType) +
+                " source=" + entry.source +
+                " seq=" + std::to_string(entry.sequence) +
+                " unmappedBy=" + entry.unmapSource +
+                " unmapSeq=" + std::to_string(entry.unmapSequence) +
+                "] sameOffset=" + (oldOffset == newOffset ? "1" : "0"));
+        }
+    }
+    VirtualRangeHistoryEntry mapped;
+    mapped.start = start;
+    mapped.length = length;
+    mapped.offset = offset;
+    mapped.protection = protection;
+    mapped.memoryType = memoryType;
+    mapped.sequence = sequence;
+    mapped.live = true;
+    mapped.reserved = reserved;
+    mapped.source = source;
+    rangeHistory_[start] = std::move(mapped);
+}
+
+void NativeVirtualMemory::RecordHistoryUnmapLocked(uint64_t start, uint64_t length,
+                                                   const std::string& source) {
+    if (length == 0 || start > UINT64_MAX - length) return;
+    const uint64_t end = start + length;
+    const uint64_t sequence = ++nextHistorySequence_;
+    std::vector<std::pair<uint64_t, VirtualRangeHistoryEntry>> overlaps;
+    auto it = rangeHistory_.lower_bound(start);
+    if (it != rangeHistory_.begin()) {
+        auto previous = std::prev(it);
+        if (previous->first + previous->second.length > start) it = previous;
+    }
+    while (it != rangeHistory_.end() && it->first < end) {
+        if (it->first + it->second.length > start) overlaps.push_back(*it);
+        ++it;
+    }
+    for (const auto& overlap : overlaps) rangeHistory_.erase(overlap.first);
+    for (const auto& [entryStart, entry] : overlaps) {
+        const uint64_t entryEnd = entryStart + entry.length;
+        if (entryStart < start) {
+            VirtualRangeHistoryEntry left = entry;
+            left.length = start - entryStart;
+            rangeHistory_[entryStart] = std::move(left);
+        }
+        if (entryEnd > end) {
+            VirtualRangeHistoryEntry right = entry;
+            right.start = end;
+            right.length = entryEnd - end;
+            right.offset += end - entryStart;
+            rangeHistory_[end] = std::move(right);
+        }
+        const uint64_t overlapStart = (std::max)(entryStart, start);
+        const uint64_t overlapEnd = (std::min)(entryEnd, end);
+        if (overlapEnd <= overlapStart) continue;
+        VirtualRangeHistoryEntry unmapped = entry;
+        unmapped.start = overlapStart;
+        unmapped.length = overlapEnd - overlapStart;
+        unmapped.offset = entry.offset + (overlapStart - entryStart);
+        unmapped.live = false;
+        unmapped.unmapSequence = sequence;
+        unmapped.unmapSource = source;
+        rangeHistory_[unmapped.start] = std::move(unmapped);
+    }
 }
 
 void NativeVirtualMemory::TrimLedgerLocked(uint64_t start, uint64_t end) {
@@ -1057,15 +1177,23 @@ void NativeVirtualMemory::RecordPhysicalAliasLocked(uint64_t virtualAddress,
         if (liveEnd <= physicalOffset || live.physicalOffset >= physicalEnd) continue;
         const uint64_t aliasStart = (std::max)(live.physicalOffset, physicalOffset);
         const uint64_t aliasEnd = (std::min)(liveEnd, physicalEnd);
-        LOG_WARNING("MEMORY",
-            "ALLOC_ALIAS new=[va=0x" + Hex(virtualAddress) +
-            " offset=0x" + Hex(physicalOffset) +
-            " length=0x" + Hex(virtualLength) +
-            " source=" + source + "] live=[va=0x" + Hex(live.virtualAddress) +
-            " offset=0x" + Hex(live.physicalOffset) +
-            " length=0x" + Hex(live.virtualLength) +
-            " source=" + live.source + "] alias=[offset=0x" + Hex(aliasStart) +
-            " length=0x" + Hex(aliasEnd - aliasStart) + "]");
+        // Kyty maps one direct-memory physical range at several virtual
+        // addresses (and tests that aliasing). Treat direct-memory aliases as
+        // expected: log one tagged INFO line per unique view pair, then keep
+        // the warning suppressed instead of flooding the log.
+        const std::string key = Hex(live.virtualAddress) + ":" +
+            Hex(virtualAddress) + ":" + Hex(aliasStart) + ":" + Hex(aliasEnd - aliasStart);
+        if (loggedExpectedAliases_.insert(key).second) {
+            LOG_INFO("MEMORY",
+                "ALLOC_ALIAS_EXPECTED expected=1 new=[va=0x" + Hex(virtualAddress) +
+                " offset=0x" + Hex(physicalOffset) +
+                " length=0x" + Hex(virtualLength) +
+                " source=" + source + "] live=[va=0x" + Hex(live.virtualAddress) +
+                " offset=0x" + Hex(live.physicalOffset) +
+                " length=0x" + Hex(live.virtualLength) +
+                " source=" + live.source + "] alias=[offset=0x" + Hex(aliasStart) +
+                " length=0x" + Hex(aliasEnd - aliasStart) + "]");
+        }
     }
     PhysicalAliasLedgerEntry entry;
     entry.virtualAddress = virtualAddress;
@@ -1076,10 +1204,13 @@ void NativeVirtualMemory::RecordPhysicalAliasLocked(uint64_t virtualAddress,
 }
 
 void NativeVirtualMemory::RecordMapLocked(uint64_t start, uint64_t length,
-                                          uint32_t protection, uint32_t memoryType,
-                                          bool reserved, const std::string& source) {
+                                          uint64_t offset, uint32_t protection,
+                                          uint32_t memoryType, bool reserved,
+                                          const std::string& source) {
     if (length == 0 || start > UINT64_MAX - length) return;
     const uint64_t end = start + length;
+    RecordHistoryMapLocked(start, length, offset, protection, memoryType,
+                           reserved, source);
     const uint64_t sequence = ++nextLedgerSequence_;
     for (const auto& live : allocationLedger_) {
         const uint64_t liveEnd = live.start > UINT64_MAX - live.length

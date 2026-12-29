@@ -39,6 +39,23 @@ struct PhysicalAliasLedgerEntry {
     std::string source;
 };
 
+/// One non-overlapping interval of the per-run VA mapping history. Entries
+/// survive unmap so a later map over the same virtual range can be tagged as
+/// ALLOC_REMAP with the old source, offset and protection.
+struct VirtualRangeHistoryEntry {
+    uint64_t start = 0;
+    uint64_t length = 0;
+    uint64_t offset = 0;
+    uint32_t protection = 0;
+    uint32_t memoryType = 0;
+    uint64_t sequence = 0;
+    uint64_t unmapSequence = 0;
+    bool live = false;
+    bool reserved = false;
+    std::string source;
+    std::string unmapSource;
+};
+
 /// Interface for guest virtual memory operations.
 class IVirtualMemory {
 public:
@@ -205,14 +222,23 @@ private:
     // source call and sequence number stay attached to each mapped range.
     std::vector<AllocationLedgerEntry> allocationLedger_;
     std::vector<PhysicalAliasLedgerEntry> physicalLedger_;
+    std::map<uint64_t, VirtualRangeHistoryEntry> rangeHistory_;
+    std::unordered_set<std::string> loggedExpectedAliases_;
     uint64_t nextLedgerSequence_ = 0;
+    uint64_t nextHistorySequence_ = 0;
     void ResetLedgerLocked();
     void TrimLedgerLocked(uint64_t start, uint64_t end);
     void TrimPhysicalLedgerLocked(uint64_t virtualStart, uint64_t virtualEnd);
     void RecordPhysicalAliasLocked(uint64_t virtualAddress, uint64_t virtualLength,
                                    uint64_t physicalOffset, const std::string& source);
-    void RecordMapLocked(uint64_t start, uint64_t length, uint32_t protection,
-                         uint32_t memoryType, bool reserved, const std::string& source);
+    void RecordMapLocked(uint64_t start, uint64_t length, uint64_t offset,
+                         uint32_t protection, uint32_t memoryType, bool reserved,
+                         const std::string& source);
+    void RecordHistoryMapLocked(uint64_t start, uint64_t length, uint64_t offset,
+                                uint32_t protection, uint32_t memoryType, bool reserved,
+                                const std::string& source);
+    void RecordHistoryUnmapLocked(uint64_t start, uint64_t length,
+                                  const std::string& source);
     void CheckUnmapCoverageLocked(uint64_t start, uint64_t length,
                                   const std::string& source);
 

@@ -195,8 +195,10 @@ void TestDecodeErrors() {
     DecodedInstruction ins;
     std::string error;
     Require(!decoder.DecodeOne(*f.memory, kCode + 0xFFFF, ins, error) &&
-            error.find("Invalid or truncated") != std::string::npos,
-            "truncated guest instruction was not rejected explicitly");
+            error.find("Invalid or truncated") != std::string::npos &&
+            error.find("bytes=48") != std::string::npos &&
+            error.find("reason=") != std::string::npos,
+            "truncated guest instruction was not rejected with bytes and reason explicitly");
 }
 
 void TestBitManipulation();
@@ -410,8 +412,10 @@ void TestUnsupported() {
         f.WriteCode({0x0F,0x05}); // syscall
         HLE::OrbisGen2Result result{};
         const bool ok = f.backend.TryExecute(f.context, kCode, Generation::Gen5, {}, {}, {}, result);
-        Require(!ok && f.backend.LastError().find("Unsupported guest opcode") != std::string::npos,
-                "unsupported instruction did not fail explicitly");
+        Require(!ok && f.backend.LastError().find("Unsupported guest opcode") != std::string::npos &&
+                f.backend.LastError().find("bytes=0f 05") != std::string::npos &&
+                f.backend.LastError().find("mnemonic=syscall") != std::string::npos,
+                "unsupported instruction did not fail with bytes and mnemonic");
     }
     {
         Fixture lea;

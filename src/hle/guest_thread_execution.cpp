@@ -673,9 +673,24 @@ void GuestThreadScheduler::RunThread(std::shared_ptr<ThreadState> state, uint64_
         state->completed = true;
     }
     state->completedCondition.notify_all();
-    HleDiagnostics::Write(HleDiagnostic::ThreadLifecycle,
-        "Guest thread handle=" + std::to_string(state->handle) + " " + state->state +
-        " rip=0x" + [&] { std::ostringstream out; out << std::hex << state->rip; return out.str(); }() + ".");
+    std::string lifecycle = "Guest thread handle=" + std::to_string(state->handle) + " " +
+        state->state + " rip=0x" + [&] {
+            std::ostringstream out; out << std::hex << state->rip; return out.str();
+        }();
+    if (!state->error.empty()) {
+        std::string reason = state->error;
+        for (char& character : reason) {
+            if (character == '\n' || character == '\r') character = ' ';
+        }
+        if (reason.size() > 640) {
+            reason.resize(640);
+            reason += "...";
+        }
+        lifecycle += " reason=" + reason;
+    } else {
+        lifecycle += ".";
+    }
+    HleDiagnostics::Write(HleDiagnostic::ThreadLifecycle, lifecycle);
     NotifyThread(*state, state->error.empty() ? Core::Diagnostics::GuestThreadEventKind::Exited
                                               : Core::Diagnostics::GuestThreadEventKind::Failed);
 }

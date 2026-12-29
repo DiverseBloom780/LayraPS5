@@ -8,8 +8,10 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cmath>
+#include <deque>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -295,6 +297,58 @@ inline bool DirectTraceEnabled() {
 inline std::atomic<uint64_t>& BatchMapCallCount() {
     static std::atomic<uint64_t> count{0};
     return count;
+}
+
+struct BatchMapStats {
+    std::atomic<uint64_t> entries{0};
+    std::atomic<uint64_t> processed{0};
+    std::atomic<uint64_t> failedCalls{0};
+    std::atomic<uint64_t> mapOps{0};
+    std::atomic<uint64_t> unmapOps{0};
+    std::atomic<uint64_t> protectOps{0};
+    std::atomic<uint64_t> flexibleOps{0};
+    std::atomic<uint64_t> typeProtectOps{0};
+    std::atomic<uint64_t> omittedDetailCalls{0};
+};
+
+inline BatchMapStats& BatchMapStatsState() {
+    static BatchMapStats value;
+    return value;
+}
+
+inline void ResetBatchMapStats() {
+    auto& stats = BatchMapStatsState();
+    stats.entries.store(0, std::memory_order_relaxed);
+    stats.processed.store(0, std::memory_order_relaxed);
+    stats.failedCalls.store(0, std::memory_order_relaxed);
+    stats.mapOps.store(0, std::memory_order_relaxed);
+    stats.unmapOps.store(0, std::memory_order_relaxed);
+    stats.protectOps.store(0, std::memory_order_relaxed);
+    stats.flexibleOps.store(0, std::memory_order_relaxed);
+    stats.typeProtectOps.store(0, std::memory_order_relaxed);
+    stats.omittedDetailCalls.store(0, std::memory_order_relaxed);
+}
+
+inline std::string BatchMapSummaryText(const char* label, uint64_t callNumber) {
+    const auto& stats = BatchMapStatsState();
+    char line[512]{};
+    std::snprintf(line, sizeof(line),
+        "summary=%s call=%llu total_calls=%llu entries=%llu processed=%llu "
+        "map=%llu unmap=%llu protect=%llu flexible=%llu type_protect=%llu "
+        "failed_calls=%llu detail_omitted_calls=%llu",
+        label,
+        static_cast<unsigned long long>(callNumber),
+        static_cast<unsigned long long>(BatchMapCallCount().load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(stats.entries.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(stats.processed.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(stats.mapOps.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(stats.unmapOps.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(stats.protectOps.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(stats.flexibleOps.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(stats.typeProtectOps.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(stats.failedCalls.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(stats.omittedDetailCalls.load(std::memory_order_relaxed)));
+    return line;
 }
 
 inline void TraceDirectCall(CpuContext& ctx, const char* operation,
@@ -1630,6 +1684,9 @@ constexpr int32_t kNpWebApi2ErrorInvalidArgument = static_cast<int32_t>(0x805534
 constexpr int32_t kUserServiceErrorInvalidArgument = static_cast<int32_t>(0x80960005u);
 constexpr int32_t kNpEntitlementErrorParameter = static_cast<int32_t>(0x817D0002u);
 constexpr int32_t kSystemServiceErrorParameter = static_cast<int32_t>(0x80A10003u);
+constexpr int32_t kSystemServiceErrorNoEvent = static_cast<int32_t>(0x80A10004u);
+constexpr int32_t kSystemServiceEventEntitlementUpdate = 0x10000003;
+constexpr size_t kSystemServiceEventSize = 4 + 8192;
 constexpr int kNetCtlCallbackMax = 8;
 
 struct NetCtlCallbackRecord {
@@ -2209,6 +2266,117 @@ inline int NetResolverCreate(CpuContext& ctx) {
         "sceNetResolverCreate name='" + name + "' memid=" + std::to_string(poolId) +
         " flags=" + std::to_string(flags) + " -> id=" + std::to_string(resolverId));
     ctx.SetReg(CpuRegister::Rax, static_cast<uint64_t>(static_cast<uint32_t>(resolverId)));
+    return 0;
+}
+
+inline std::mutex& SystemServiceEventMutex() {
+    static std::mutex value;
+    return value;
+}
+
+inline std::deque<std::array<uint8_t, kSystemServiceEventSize>>& SystemServiceEvents() {
+    static std::deque<std::array<uint8_t, kSystemServiceEventSize>> value;
+    return value;
+}
+
+inline std::atomic<uint32_t>& GpoStateBits() {
+    static std::atomic<uint32_t> value{0};
+    return value;
+}
+
+inline void PushSystemServiceEvent(int32_t eventType) {
+    std::array<uint8_t, kSystemServiceEventSize> event{};
+    std::memcpy(event.data(), &eventType, sizeof(eventType));
+    std::lock_guard<std::mutex> lock(SystemServiceEventMutex());
+    SystemServiceEvents().push_back(event);
+}
+
+inline int SystemServiceReceiveEvent(CpuContext& ctx) {
+    const uint64_t eventAddress = ctx[CpuRegister::Rdi];
+    if (eventAddress == 0) return ctx.SetReturn(kSystemServiceErrorParameter);
+    std::array<uint8_t, kSystemServiceEventSize> event{};
+    {
+        std::lock_guard<std::mutex> lock(SystemServiceEventMutex());
+        if (SystemServiceEvents().empty()) return ctx.SetReturn(kSystemServiceErrorNoEvent);
+        event = SystemServiceEvents().front();
+        SystemServiceEvents().pop_front();
+    }
+    if (!Detail::Write(ctx, eventAddress, event.data(), event.size()))
+        return ctx.SetReturn(OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    ctx.SetReg(CpuRegister::Rax, 0);
+    return 0;
+}
+
+inline int SystemServiceGetStatus(CpuContext& ctx) {
+    const uint64_t statusAddress = ctx[CpuRegister::Rdi];
+    if (statusAddress == 0) return ctx.SetReturn(kSystemServiceErrorParameter);
+    std::array<uint8_t, 12> status{};
+    uint32_t eventCount = 0;
+    {
+        std::lock_guard<std::mutex> lock(SystemServiceEventMutex());
+        eventCount = static_cast<uint32_t>((std::min)(
+            SystemServiceEvents().size(), size_t{0x7FFFFFFFu}));
+    }
+    std::memcpy(status.data(), &eventCount, sizeof(eventCount));
+    status[6] = 1; // is_cpu_mode7_cpu_normal (shadPS4/SharpEmu shape)
+    if (!Detail::Write(ctx, statusAddress, status.data(), status.size()))
+        return ctx.SetReturn(OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    ctx.SetReg(CpuRegister::Rax, 0);
+    return 0;
+}
+
+inline int AppContentInitialize(CpuContext& ctx) {
+    const uint64_t bootParamAddress = ctx[CpuRegister::Rsi];
+    if (bootParamAddress != 0) {
+        const std::array<uint8_t, 40> bootParam{}; // Kyty/SharpEmu 40-byte shape
+        if (!Detail::Write(ctx, bootParamAddress, bootParam.data(), bootParam.size()))
+            return ctx.SetReturn(OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    }
+    // Kyty queues ENTITLEMENT_UPDATE when sceAppContentInitialize runs.
+    // SharpEmu queues nothing; no reference queues it at emulator boot.
+    PushSystemServiceEvent(kSystemServiceEventEntitlementUpdate);
+    HleDiagnostics::WriteInfo(HleDiagnostic::ImportResolution,
+        "sceAppContentInitialize queued system service event 0x10000003");
+    ctx.SetReg(CpuRegister::Rax, 0);
+    return 0;
+}
+
+inline int NpCheckCallback(CpuContext& ctx) {
+    ctx.SetReg(CpuRegister::Rax, 0);
+    return 0;
+}
+
+inline int NetCtlCheckCallback(CpuContext& ctx) {
+    ctx.SetReg(CpuRegister::Rax, 0);
+    return 0;
+}
+
+inline int NpPollAsync(CpuContext& ctx) {
+    const int32_t requestId = static_cast<int32_t>(ctx[CpuRegister::Rdi]);
+    const uint64_t resultAddress = ctx[CpuRegister::Rsi];
+    if (requestId <= 0 || resultAddress == 0) return ctx.SetReturn(kNpErrorInvalidArgument);
+    int32_t result = 0; // SharpEmu default for a request without a stored result.
+    {
+        std::lock_guard<std::mutex> lock(NpRequestResultMutex());
+        const auto found = NpRequestResults().find(requestId);
+        if (found != NpRequestResults().end()) result = found->second;
+    }
+    if (!Detail::Write(ctx, resultAddress, &result, sizeof(result)))
+        return ctx.SetReturn(OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    ctx.SetReg(CpuRegister::Rax, 0);
+    return 0;
+}
+
+inline int KernelSetGPO(CpuContext& ctx) {
+    GpoStateBits().store(static_cast<uint32_t>(ctx[CpuRegister::Rdi]),
+        std::memory_order_relaxed);
+    ctx.SetReg(CpuRegister::Rax, 0);
+    return 0;
+}
+
+inline int KernelGetGPI(CpuContext& ctx) {
+    ctx.SetReg(CpuRegister::Rax,
+        static_cast<uint64_t>(GpoStateBits().load(std::memory_order_relaxed)));
     return 0;
 }
 
@@ -4170,6 +4338,16 @@ struct Allocation {
     uint64_t start = 0;
     uint64_t length = 0;
     int32_t memoryType = 0;
+    std::string source;
+};
+
+struct ReleasedDirectRange {
+    uint64_t start = 0;
+    uint64_t length = 0;
+    int32_t memoryType = 0;
+    uint64_t releaseSequence = 0;
+    std::string releaseSource;
+    std::string allocationSource;
 };
 
 struct View {
@@ -4202,8 +4380,10 @@ struct Pool {
     std::vector<View> views;
     std::vector<FlexibleRegion> flexibleRegions;
     std::vector<std::pair<uint64_t, uint64_t>> flexibleFree;
+    std::vector<ReleasedDirectRange> releasedRanges;
     uint64_t flexibleUsed = 0;
     uint64_t nextFitCursor = 0; // diagnostic next-fit search position
+    uint64_t nextReleaseSequence = 0;
 
     Pool() {
         freeRanges.push_back({0, DirectBytes()});
@@ -4343,7 +4523,8 @@ inline bool ReleaseFlexibleLocked(uint64_t virtualAddress) {
 
 inline bool TryAllocateLocked(uint64_t searchStart, uint64_t searchEnd,
                               uint64_t length, uint64_t alignment,
-                              int32_t memoryType, uint64_t& selected) {
+                              int32_t memoryType, uint64_t& selected,
+                              const char* source = nullptr) {
     auto& pool = PoolState();
     if (length == 0 || searchStart >= searchEnd) return false;
     const auto tryWindow = [&](uint64_t windowStart, uint64_t windowEnd) -> bool {
@@ -4364,7 +4545,8 @@ inline bool TryAllocateLocked(uint64_t searchStart, uint64_t searchEnd,
                 pool.freeRanges.insert(it, {candidate + length, originalEnd - candidate - length});
             }
 
-            Allocation allocation{candidate, length, memoryType};
+            Allocation allocation{candidate, length, memoryType,
+                source != nullptr ? source : ""};
             auto position = std::lower_bound(pool.allocations.begin(), pool.allocations.end(), candidate,
                 [](const Allocation& value, uint64_t address) { return value.start < address; });
             pool.allocations.insert(position, allocation);
@@ -4407,6 +4589,78 @@ inline bool CoveredLocked(uint64_t start, uint64_t length) {
         current = (std::min)(end, it->start + it->length);
     }
     return true;
+}
+
+inline void RecordReleasedDirectLocked(uint64_t start, uint64_t length,
+                                       const std::string& source) {
+    if (length == 0 || start > UINT64_MAX - length) return;
+    auto& pool = PoolState();
+    const uint64_t end = start + length;
+    const uint64_t sequence = ++pool.nextReleaseSequence;
+    for (const auto& allocation : pool.allocations) {
+        if (allocation.start > UINT64_MAX - allocation.length) continue;
+        const uint64_t allocationEnd = allocation.start + allocation.length;
+        const uint64_t overlapStart = (std::max)(allocation.start, start);
+        const uint64_t overlapEnd = (std::min)(allocationEnd, end);
+        if (overlapEnd <= overlapStart) continue;
+        ReleasedDirectRange released;
+        released.start = overlapStart;
+        released.length = overlapEnd - overlapStart;
+        released.memoryType = allocation.memoryType;
+        released.releaseSequence = sequence;
+        released.releaseSource = source;
+        released.allocationSource = allocation.source;
+        pool.releasedRanges.push_back(std::move(released));
+    }
+}
+
+inline std::vector<std::string> ConsumeReleasedDirectLocked(uint64_t start,
+                                                             uint64_t length,
+                                                             int32_t newMemoryType,
+                                                             const char* newSource) {
+    std::vector<std::string> events;
+    if (length == 0 || start > UINT64_MAX - length) return events;
+    auto& pool = PoolState();
+    const uint64_t end = start + length;
+    std::vector<ReleasedDirectRange> kept;
+    kept.reserve(pool.releasedRanges.size() + 1);
+    for (const auto& released : pool.releasedRanges) {
+        if (released.length == 0 || released.start > UINT64_MAX - released.length) continue;
+        const uint64_t releasedEnd = released.start + released.length;
+        const uint64_t overlapStart = (std::max)(released.start, start);
+        const uint64_t overlapEnd = (std::min)(releasedEnd, end);
+        if (releasedEnd <= start || released.start >= end) {
+            kept.push_back(released);
+            continue;
+        }
+        if (released.start < start) {
+            ReleasedDirectRange left = released;
+            left.length = start - released.start;
+            kept.push_back(std::move(left));
+        }
+        if (releasedEnd > end) {
+            ReleasedDirectRange right = released;
+            right.start = end;
+            right.length = releasedEnd - end;
+            kept.push_back(std::move(right));
+        }
+        if (overlapEnd <= overlapStart) continue;
+        const uint32_t newType = static_cast<uint32_t>(newMemoryType);
+        std::ostringstream out;
+        out << "ALLOC_REMAP kind=direct overlap=[offset=0x" << std::hex << overlapStart
+            << " length=0x" << (overlapEnd - overlapStart) << "] old=[physical=0x"
+            << released.start << " length=0x" << released.length
+            << " type=0x" << static_cast<uint32_t>(released.memoryType)
+            << " source=" << released.releaseSource
+            << " allocationSource=" << released.allocationSource
+            << " releaseSeq=" << std::dec << released.releaseSequence
+            << "] new=[physical=0x" << std::hex << overlapStart
+            << " length=0x" << (overlapEnd - overlapStart)
+            << " type=0x" << newType << " source=" << newSource << "]";
+        events.push_back(out.str());
+    }
+    pool.releasedRanges.swap(kept);
+    return events;
 }
 
 inline void RemoveAllocationPiecesLocked(uint64_t start, uint64_t length) {
@@ -4625,11 +4879,16 @@ inline int AllocateImpl(CpuContext& ctx, const char* operation, uint64_t length,
     FreePoolStats beforeStats{};
     FreePoolStats afterStats{};
     bool allocated = false;
+    std::vector<std::string> reuseEvents;
     {
         std::lock_guard<std::mutex> lock(PoolMutex());
         beforeStats = SnapshotFreePoolLocked();
         allocated = TryAllocateLocked(searchStart, searchEnd, length, alignment,
-            memoryType, selected);
+            memoryType, selected, operation);
+        if (allocated) {
+            reuseEvents = ConsumeReleasedDirectLocked(selected, length, memoryType,
+                operation);
+        }
         afterStats = SnapshotFreePoolLocked();
     }
     if (!allocated) {
@@ -4685,6 +4944,7 @@ inline int AllocateImpl(CpuContext& ctx, const char* operation, uint64_t length,
         LogMainDirectAllocation("ok", length, requestedAlignment, alignment,
             memoryType, outAddress, 0, selected, beforeStats, afterStats);
     }
+    for (const auto& event : reuseEvents) LOG_INFO("MEMORY", event);
     if (trace) {
         char result[200]{};
         std::snprintf(result, sizeof(result), "ret=0x0 physical=0x%llx",
@@ -5205,6 +5465,7 @@ inline int Release(CpuContext& ctx, bool checked) {
     {
         std::lock_guard<std::mutex> lock(PoolMutex());
         if (CoveredLocked(start, length)) {
+            RecordReleasedDirectLocked(start, length, operation);
             RemoveAllocationPiecesLocked(start, length);
             AddFreeLocked(start, length);
             RemoveViewsForPhysical(start, length, removed);
@@ -5398,97 +5659,126 @@ inline uint64_t OperationResult(CpuContext& ctx, int returned) {
 // supplies the fixed flag 0x10; BatchMap2 takes flags from RCX.
 inline int BatchMapCore(CpuContext& ctx, uint32_t flags, const char* apiName) {
     constexpr uint64_t kEntrySize = 32;
+    constexpr uint64_t kDetailLimit = 256;
     const uint64_t entriesAddress = ctx[CpuRegister::Rdi];
     const int32_t entryCount =
         static_cast<int32_t>(static_cast<uint32_t>(ctx[CpuRegister::Rsi]));
     const uint64_t processedOut = ctx[CpuRegister::Rdx];
     const uint64_t callNumber = Detail::BatchMapCallCount().fetch_add(
         1, std::memory_order_relaxed) + 1;
-    const bool logEntries = callNumber <= 64;
-    if (entriesAddress == 0 || entryCount < 0) return Fail(ctx, kInvalidArgument);
+    const bool detailRequested = callNumber <= kDetailLimit;
     int32_t processed = 0;
     uint64_t result = 0;
-    for (int32_t index = 0; index < entryCount; ++index) {
-        const uint64_t entryAddress =
-            entriesAddress + static_cast<uint64_t>(index) * kEntrySize;
-        uint8_t raw[kEntrySize]{};
-        if (!Detail::Read(ctx, entryAddress, raw, sizeof(raw))) {
-            result = kMemoryFault;
-            break;
-        }
-        uint64_t start = 0, offset = 0, length = 0;
-        int32_t operation = 0;
-        std::memcpy(&start, raw + 0, sizeof(start));
-        std::memcpy(&offset, raw + 8, sizeof(offset));
-        std::memcpy(&length, raw + 16, sizeof(length));
-        const uint8_t protection = raw[24];
-        const uint8_t memoryType = raw[25];
-        std::memcpy(&operation, raw + 28, sizeof(operation));
-        const uint64_t requestedStart = start;
-        if (length == 0 || operation < 0 || operation > 4) {
-            result = kInvalidArgument;
-        } else {
-            switch (operation) {
-                case 0:
-                    result = OperationResult(ctx, MapImpl(ctx, entryAddress, length,
-                        protection, static_cast<uint64_t>(flags), offset, 0,
-                        static_cast<int32_t>(memoryType), memoryType == 0,
-                        std::string(apiName) + " op=0"));
-                    break;
-                case 1:
-                    result = OperationResult(ctx, MunmapImpl(ctx, start, length,
-                        std::string(apiName) + " op=1"));
-                    break;
-                case 2:
-                    result = OperationResult(ctx,
-                        ProtectMappedRange(ctx, start, length, protection, 0, false));
-                    break;
-                case 3:
-                    result = OperationResult(ctx, MapFlexibleMemoryCore(ctx, entryAddress,
-                        length, protection, flags, 0, false, memoryType,
-                        std::string(apiName) + " op=3"));
-                    break;
-                case 4:
-                    result = OperationResult(ctx, ProtectMappedRange(ctx, start, length,
-                        protection, static_cast<int32_t>(memoryType), true));
-                    break;
-                default:
-                    result = kInvalidArgument;
-                    break;
+    uint64_t mapOps = 0, unmapOps = 0, protectOps = 0;
+    uint64_t flexibleOps = 0, typeProtectOps = 0;
+    if (entriesAddress == 0 || entryCount < 0) {
+        result = kInvalidArgument;
+    } else {
+        for (int32_t index = 0; index < entryCount; ++index) {
+            const uint64_t entryAddress =
+                entriesAddress + static_cast<uint64_t>(index) * kEntrySize;
+            uint8_t raw[kEntrySize]{};
+            if (!Detail::Read(ctx, entryAddress, raw, sizeof(raw))) {
+                result = kMemoryFault;
+                break;
             }
-        }
-        if (logEntries) {
-            // start is in/out. Read it back after the handler so the log shows
-            // whether the address was the fixed requested value, a value
-            // returned by the allocator, or modified in place by the handler.
-            uint64_t returnedStart = requestedStart;
-            uint8_t updated[kEntrySize]{};
-            if (Detail::Read(ctx, entryAddress, updated, sizeof(updated))) {
-                std::memcpy(&returnedStart, updated, sizeof(returnedStart));
+            uint64_t start = 0, offset = 0, length = 0;
+            int32_t operation = 0;
+            std::memcpy(&start, raw + 0, sizeof(start));
+            std::memcpy(&offset, raw + 8, sizeof(offset));
+            std::memcpy(&length, raw + 16, sizeof(length));
+            const uint8_t protection = raw[24];
+            const uint8_t memoryType = raw[25];
+            std::memcpy(&operation, raw + 28, sizeof(operation));
+            const uint64_t requestedStart = start;
+            if (length == 0 || operation < 0 || operation > 4) {
+                result = kInvalidArgument;
+            } else {
+                switch (operation) {
+                    case 0:
+                        ++mapOps;
+                        result = OperationResult(ctx, MapImpl(ctx, entryAddress, length,
+                            protection, static_cast<uint64_t>(flags), offset, 0,
+                            static_cast<int32_t>(memoryType), memoryType == 0,
+                            std::string(apiName) + " op=0"));
+                        break;
+                    case 1:
+                        ++unmapOps;
+                        result = OperationResult(ctx, MunmapImpl(ctx, start, length,
+                            std::string(apiName) + " op=1"));
+                        break;
+                    case 2:
+                        ++protectOps;
+                        result = OperationResult(ctx,
+                            ProtectMappedRange(ctx, start, length, protection, 0, false));
+                        break;
+                    case 3:
+                        ++flexibleOps;
+                        result = OperationResult(ctx, MapFlexibleMemoryCore(ctx, entryAddress,
+                            length, protection, flags, 0, false, memoryType,
+                            std::string(apiName) + " op=3"));
+                        break;
+                    case 4:
+                        ++typeProtectOps;
+                        result = OperationResult(ctx, ProtectMappedRange(ctx, start, length,
+                            protection, static_cast<int32_t>(memoryType), true));
+                        break;
+                    default:
+                        result = kInvalidArgument;
+                        break;
+                }
             }
-            char line[420]{};
-            std::snprintf(line, sizeof(line),
-                "call=%llu api=%s entries=%d index=%d operation=%d address=0x%llx "
-                "length=0x%llx protection=0x%x type=0x%x offset=0x%llx flags=0x%llx "
-                "requested=0x%llx returned=0x%llx modified=%d result=0x%llx",
-                static_cast<unsigned long long>(callNumber), apiName, entryCount, index,
-                operation, static_cast<unsigned long long>(requestedStart),
-                static_cast<unsigned long long>(length),
-                static_cast<unsigned>(protection), static_cast<unsigned>(memoryType),
-                static_cast<unsigned long long>(offset),
-                static_cast<unsigned long long>(flags),
-                static_cast<unsigned long long>(requestedStart),
-                static_cast<unsigned long long>(returnedStart),
-                returnedStart != requestedStart ? 1 : 0,
-                static_cast<unsigned long long>(result));
-            LOG_INFO("BATCHMAP", line);
+            if (detailRequested || result != 0) {
+                // start is in/out. Read it back after the handler so the log shows
+                // whether the address was the fixed requested value, a value
+                // returned by the allocator, or modified in place by the handler.
+                uint64_t returnedStart = requestedStart;
+                uint8_t updated[kEntrySize]{};
+                if (Detail::Read(ctx, entryAddress, updated, sizeof(updated))) {
+                    std::memcpy(&returnedStart, updated, sizeof(returnedStart));
+                }
+                char line[420]{};
+                std::snprintf(line, sizeof(line),
+                    "call=%llu api=%s entries=%d index=%d operation=%d address=0x%llx "
+                    "length=0x%llx protection=0x%x type=0x%x offset=0x%llx flags=0x%llx "
+                    "requested=0x%llx returned=0x%llx modified=%d result=0x%llx",
+                    static_cast<unsigned long long>(callNumber), apiName, entryCount, index,
+                    operation, static_cast<unsigned long long>(requestedStart),
+                    static_cast<unsigned long long>(length),
+                    static_cast<unsigned>(protection), static_cast<unsigned>(memoryType),
+                    static_cast<unsigned long long>(offset),
+                    static_cast<unsigned long long>(flags),
+                    static_cast<unsigned long long>(requestedStart),
+                    static_cast<unsigned long long>(returnedStart),
+                    returnedStart != requestedStart ? 1 : 0,
+                    static_cast<unsigned long long>(result));
+                LOG_INFO("BATCHMAP", line);
+            }
+            if (result != 0) break;
+            ++processed;
         }
-        if (result != 0) break;
-        ++processed;
     }
     if (processedOut != 0 &&
         !Detail::Write(ctx, processedOut, &processed, sizeof(processed))) {
-        return Fail(ctx, kMemoryFault);
+        result = kMemoryFault;
+    }
+    auto& stats = Detail::BatchMapStatsState();
+    if (entryCount > 0) stats.entries.fetch_add(static_cast<uint64_t>(entryCount),
+        std::memory_order_relaxed);
+    stats.processed.fetch_add(static_cast<uint64_t>(processed),
+        std::memory_order_relaxed);
+    stats.mapOps.fetch_add(mapOps, std::memory_order_relaxed);
+    stats.unmapOps.fetch_add(unmapOps, std::memory_order_relaxed);
+    stats.protectOps.fetch_add(protectOps, std::memory_order_relaxed);
+    stats.flexibleOps.fetch_add(flexibleOps, std::memory_order_relaxed);
+    stats.typeProtectOps.fetch_add(typeProtectOps, std::memory_order_relaxed);
+    if (result != 0) stats.failedCalls.fetch_add(1, std::memory_order_relaxed);
+    if (!detailRequested) {
+        stats.omittedDetailCalls.fetch_add(1, std::memory_order_relaxed);
+        if (callNumber == kDetailLimit + 1 ||
+            (callNumber - kDetailLimit) % 64 == 0 || result != 0) {
+            LOG_INFO("BATCHMAP", Detail::BatchMapSummaryText("periodic", callNumber));
+        }
     }
     return Fail(ctx, result);
 }
@@ -5920,6 +6210,11 @@ inline void ResetProcessState() {
         for (int index = 0; index < kNetCtlCallbackMax; ++index) callbacks[index] = {};
     }
     {
+        std::lock_guard<std::mutex> lock(SystemServiceEventMutex());
+        SystemServiceEvents().clear();
+    }
+    GpoStateBits().store(0, std::memory_order_relaxed);
+    {
         std::lock_guard<std::mutex> lock(Detail::Heap().mutex);
         Detail::Heap().memory = nullptr;
         Detail::Heap().mapped = 0;
@@ -5995,7 +6290,12 @@ inline void ResetProcessState() {
         std::lock_guard<std::mutex> lock(Detail::GuestRangeMutex());
         Detail::GuestRangeNext() = 0;
     }
+    const uint64_t batchMapCalls = Detail::BatchMapCallCount().load(std::memory_order_relaxed);
+    if (batchMapCalls != 0) {
+        LOG_INFO("BATCHMAP", Detail::BatchMapSummaryText("run_end", batchMapCalls));
+    }
     Detail::BatchMapCallCount().store(0, std::memory_order_relaxed);
+    Detail::ResetBatchMapStats();
     DirectV2::ResetDirectMemoryBudget();
     {
         std::lock_guard<std::mutex> lock(AjmContextMutex());
@@ -6202,6 +6502,14 @@ inline void Register(ModuleManager& manager) {
     manager.RegisterExport({"nBDD66kiFW8", "sceShareInitialize", "libSceShareUtility", gen, ShareInitialize});
     manager.RegisterExport({"C4UgDHHPvdw", "sceNetResolverCreate", "libSceNet", gen, NetResolverCreate});
     manager.RegisterExport({"fZo48un7LK4", "sceSystemServiceParamGetInt", "libSceSystemService", gen, SystemServiceParamGetInt});
+    manager.RegisterExport({"656LMQSrg6U", "sceSystemServiceReceiveEvent", "libSceSystemService", gen, SystemServiceReceiveEvent});
+    manager.RegisterExport({"rPo6tV8D9bM", "sceSystemServiceGetStatus", "libSceSystemService", gen, SystemServiceGetStatus});
+    manager.RegisterExport({"R9lA82OraNs", "sceAppContentInitialize", "libSceAppContent", gen, AppContentInitialize});
+    manager.RegisterExport({"3Zl8BePTh9Y", "sceNpCheckCallback", "libSceNpManager", gen, NpCheckCallback});
+    manager.RegisterExport({"iQw3iQPhvUQ", "sceNetCtlCheckCallback", "libSceNetCtl", gen, NetCtlCheckCallback});
+    manager.RegisterExport({"uqcPJLWL08M", "sceNpPollAsync", "libSceNpManager", gen, NpPollAsync});
+    manager.RegisterExport({"4oXYe9Xmk0Q", "sceKernelGetGPI", "libKernel", gen, KernelGetGPI});
+    manager.RegisterExport({"ca7v6Cxulzs", "sceKernelSetGPO", "libKernel", gen, KernelSetGPO});
 
     // Reached PS5-only exports from the last rerun log. Shapes come from
     // SharpEmu and KytyPS5 only.
