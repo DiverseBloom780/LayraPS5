@@ -4451,6 +4451,48 @@ inline uint64_t TotalFreeLocked() {
     return total;
 }
 
+struct FreePoolStats {
+    uint64_t freeBytes = 0;
+    uint64_t largestRange = 0;
+};
+
+inline FreePoolStats SnapshotFreePoolLocked() {
+    FreePoolStats stats;
+    for (const auto& [start, length] : PoolState().freeRanges) {
+        (void)start;
+        stats.freeBytes += length;
+        if (length > stats.largestRange) stats.largestRange = length;
+    }
+    return stats;
+}
+
+inline void LogMainDirectAllocation(const char* stage, uint64_t size,
+                                    uint64_t alignment, uint64_t effectiveAlignment,
+                                    int32_t memoryType, uint64_t outAddress,
+                                    uint32_t result, uint64_t selected,
+                                    const FreePoolStats& before,
+                                    const FreePoolStats& after) {
+    char message[512]{};
+    std::snprintf(message, sizeof(message),
+        "sceKernelAllocateMainDirectMemory stage=%s size=0x%llx alignment=0x%llx "
+        "effectiveAlignment=0x%llx memoryType=0x%x out=0x%llx result=0x%x "
+        "selected=0x%llx poolFreeBefore=0x%llx poolFreeAfter=0x%llx "
+        "largestFreeBefore=0x%llx largestFreeAfter=0x%llx",
+        stage,
+        static_cast<unsigned long long>(size),
+        static_cast<unsigned long long>(alignment),
+        static_cast<unsigned long long>(effectiveAlignment),
+        static_cast<unsigned>(memoryType & 0xffffffffu),
+        static_cast<unsigned long long>(outAddress),
+        static_cast<unsigned>(result),
+        static_cast<unsigned long long>(selected),
+        static_cast<unsigned long long>(before.freeBytes),
+        static_cast<unsigned long long>(after.freeBytes),
+        static_cast<unsigned long long>(before.largestRange),
+        static_cast<unsigned long long>(after.largestRange));
+    LOG_INFO("KERNEL", message);
+}
+
 inline bool FindAvailableLocked(uint64_t searchStart, uint64_t searchEnd,
                                 uint64_t alignment, uint64_t& address, uint64_t& length) {
     address = 0;
@@ -4558,20 +4600,48 @@ inline int GetSize(CpuContext& ctx) {
 inline int AllocateImpl(CpuContext& ctx, const char* operation, uint64_t length,
                         uint64_t alignment, int32_t memoryType, uint64_t outAddress,
                         uint64_t searchStart, uint64_t searchEnd) {
-    if (length == 0 || outAddress == 0) return Fail(ctx, kInvalidArgument);
+    const bool logMain = operation != nullptr &&
+        std::strcmp(operation, "sceKernelAllocateMainDirectMemory") == 0;
+    const uint64_t requestedAlignment = alignment;
     if (alignment == 0) alignment = kPage;
-    if (!IsPowerOfTwo(alignment) || alignment < 0x1000) return Fail(ctx, kInvalidArgument);
+    if (length == 0 || outAddress == 0 ||
+        !IsPowerOfTwo(alignment) || alignment < 0x1000) {
+        if (logMain) {
+            FreePoolStats stats{};
+            {
+                std::lock_guard<std::mutex> lock(PoolMutex());
+                stats = SnapshotFreePoolLocked();
+            }
+            LogMainDirectAllocation("invalid", length, requestedAlignment, alignment,
+                memoryType, outAddress, static_cast<uint32_t>(kInvalidArgument), 0,
+                stats, stats);
+        }
+        return Fail(ctx, kInvalidArgument);
+    }
     const uint64_t directBytes = DirectBytes();
     if (searchEnd == 0 || searchEnd > directBytes) searchEnd = directBytes;
     if (searchStart >= searchEnd) searchStart = 0;
     uint64_t selected = 0;
+    FreePoolStats beforeStats{};
+    FreePoolStats afterStats{};
+    bool allocated = false;
     {
         std::lock_guard<std::mutex> lock(PoolMutex());
-        if (!TryAllocateLocked(searchStart, searchEnd, length, alignment, memoryType, selected)) {
-            // SharpEmu, shadPS4 and Kyty report TRY_AGAIN when the direct
-            // memory pool has no fitting range, not NO_SPACE.
-            return ctx.SetReturn(OrbisGen2Result::ORBIS_GEN2_ERROR_TRY_AGAIN);
+        beforeStats = SnapshotFreePoolLocked();
+        allocated = TryAllocateLocked(searchStart, searchEnd, length, alignment,
+            memoryType, selected);
+        afterStats = SnapshotFreePoolLocked();
+    }
+    if (!allocated) {
+        // SharpEmu, shadPS4 and Kyty report TRY_AGAIN when the direct
+        // memory pool has no fitting range, not NO_SPACE.
+        const auto result = static_cast<uint32_t>(
+            OrbisGen2Result::ORBIS_GEN2_ERROR_TRY_AGAIN);
+        if (logMain) {
+            LogMainDirectAllocation("no-space", length, requestedAlignment, alignment,
+                memoryType, outAddress, result, 0, beforeStats, afterStats);
         }
+        return ctx.SetReturn(OrbisGen2Result::ORBIS_GEN2_ERROR_TRY_AGAIN);
     }
     const bool trace = Detail::DirectTraceEnabled();
     char args[256]{};
@@ -4588,10 +4658,18 @@ inline int AllocateImpl(CpuContext& ctx, const char* operation, uint64_t length,
     }
     const int64_t physical = static_cast<int64_t>(selected);
     if (!Detail::Write(ctx, outAddress, &physical, sizeof(physical))) {
-        std::lock_guard<std::mutex> lock(PoolMutex());
-        RemoveAllocationPiecesLocked(selected, length);
-        AddFreeLocked(selected, length);
+        {
+            std::lock_guard<std::mutex> lock(PoolMutex());
+            RemoveAllocationPiecesLocked(selected, length);
+            AddFreeLocked(selected, length);
+            afterStats = SnapshotFreePoolLocked();
+        }
         Fail(ctx, kMemoryFault);
+        if (logMain) {
+            LogMainDirectAllocation("write-fault", length, requestedAlignment, alignment,
+                memoryType, outAddress, static_cast<uint32_t>(kMemoryFault), selected,
+                beforeStats, afterStats);
+        }
         if (trace) {
             char result[200]{};
             std::snprintf(result, sizeof(result),
@@ -4603,6 +4681,10 @@ inline int AllocateImpl(CpuContext& ctx, const char* operation, uint64_t length,
         return 0;
     }
     ctx.SetReg(CpuRegister::Rax, 0);
+    if (logMain) {
+        LogMainDirectAllocation("ok", length, requestedAlignment, alignment,
+            memoryType, outAddress, 0, selected, beforeStats, afterStats);
+    }
     if (trace) {
         char result[200]{};
         std::snprintf(result, sizeof(result), "ret=0x0 physical=0x%llx",
