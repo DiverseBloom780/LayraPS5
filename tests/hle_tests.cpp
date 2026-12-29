@@ -1602,6 +1602,23 @@ void TestInitClusterHandlers() {
     context.SetReg(HLE::CpuRegister::Rdi, scratch + 0x100);
     Require(invoke("m87BHxt-H60") == 0, "NpGameIntentInitialize(init_param) failed");
 
+    // sceRtcGetCurrentTick: Kyty and SharpEmu write UTC microseconds since
+    // 0001-01-01; null returns 0x80B50002 and an unmapped pointer faults.
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    Require(invoke("18B2NS1y9UU") == errorValue(static_cast<int32_t>(0x80B50002u)),
+        "sceRtcGetCurrentTick(null) did not return INVALID_POINTER");
+    writeU64(scratch + 0x180, 0);
+    context.SetReg(HLE::CpuRegister::Rdi, scratch + 0x180);
+    Require(invoke("18B2NS1y9UU") == 0, "sceRtcGetCurrentTick failed");
+    constexpr uint64_t kRtcEpochTicks = 0xDCBFFEFF2BC000ULL;
+    const uint64_t rtcTick = readU64(scratch + 0x180);
+    Require(rtcTick > kRtcEpochTicks + 1700000000ULL * 1000000ULL &&
+            rtcTick < kRtcEpochTicks + 2000000000ULL * 1000000ULL,
+        "sceRtcGetCurrentTick did not write UTC microseconds since 0001-01-01");
+    context.SetReg(HLE::CpuRegister::Rdi, scratch + 0x8000);
+    Require(invoke("18B2NS1y9UU") == errorValue(memoryFault),
+        "sceRtcGetCurrentTick did not return memory fault for an unmapped pointer");
+
     // CommonDialogInitialize: no arguments and idempotent.
     Require(invoke("uoUpLGNkygk") == 0 && invoke("uoUpLGNkygk") == 0,
         "CommonDialogInitialize was not idempotent");

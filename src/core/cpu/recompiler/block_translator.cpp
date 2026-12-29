@@ -690,6 +690,11 @@ bool IsSupportedForm(const DecodedInstruction& ins, std::string& why) {
                 (IsXmm(src1) || (ins.vex && IsYmm(src1)))) return true;
             why = "VMOVMSKPD/MOVMSKPD take a 32-bit GPR destination and an XMM source, or a YMM source with VEX";
             return false;
+        case VectorMiscOp::Movmskps:
+            if (ins.operandCount == 2 && IsRegister(dst) && dst.width == 32 &&
+                (IsXmm(src1) || (ins.vex && IsYmm(src1)))) return true;
+            why = "VMOVMSKPS/MOVMSKPS take a 32-bit GPR destination and an XMM source, or a YMM source with VEX";
+            return false;
         case VectorMiscOp::Pcmpestri:
         case VectorMiscOp::Pcmpistrm:
         case VectorMiscOp::Pcmpistri:

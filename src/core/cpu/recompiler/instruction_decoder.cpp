@@ -788,6 +788,8 @@ bool MapOpcode(ZydisMnemonic mnemonic, GuestOpcode& opcode, Condition& condition
     case ZYDIS_MNEMONIC_VPMOVMSKB:
     case ZYDIS_MNEMONIC_MOVMSKPD:
     case ZYDIS_MNEMONIC_VMOVMSKPD:
+    case ZYDIS_MNEMONIC_MOVMSKPS:
+    case ZYDIS_MNEMONIC_VMOVMSKPS:
     case ZYDIS_MNEMONIC_VBROADCASTF128:
     case ZYDIS_MNEMONIC_VBROADCASTSD:
     case ZYDIS_MNEMONIC_VPBROADCASTB:
@@ -1203,6 +1205,9 @@ void ApplyVectorMetadata(ZydisMnemonic mnemonic, DecodedInstruction& decoded) {
     case ZYDIS_MNEMONIC_MOVMSKPD:
     case ZYDIS_MNEMONIC_VMOVMSKPD:
         decoded.vectorMisc = VectorMiscOp::Movmskpd; break;
+    case ZYDIS_MNEMONIC_MOVMSKPS:
+    case ZYDIS_MNEMONIC_VMOVMSKPS:
+        decoded.vectorMisc = VectorMiscOp::Movmskps; break;
     case ZYDIS_MNEMONIC_VPCMPISTRM:
         decoded.vectorMisc = VectorMiscOp::Pcmpistrm; break;
     case ZYDIS_MNEMONIC_VPCMPISTRI:

@@ -4760,6 +4760,42 @@ void TestVexGaps() {
         Require(f.context.GetReg(CpuRegister::Rcx) == 1ULL,
                 "MOVMSKPD 128-bit mask was wrong");
     }
+    // vmovmskps 128-bit source (exact log encoding c5 f8 50 c0): sign
+    // bits of four floats and 32-bit zero extension into RAX.
+    {
+        Fixture f;
+        f.context.SetXmmRegister(0, 0xC00000003F800000ULL, 0x0000000080000000ULL);
+        f.context.SetReg(CpuRegister::Rax, 0xFFFFFFFFFFFFFFFFULL);
+        const uint64_t flags = f.context.rflags;
+        f.WriteCode({0xC5, 0xF8, 0x50, 0xC0, 0xC3}); // vmovmskps eax,xmm0; ret
+        f.Run();
+        Require(f.context.GetReg(CpuRegister::Rax) == 6ULL,
+                "VMOVMSKPS 128-bit mask or zero extension was wrong");
+        Require(f.context.rflags == flags, "VMOVMSKPS changed the flags");
+    }
+    // vmovmskps 256-bit source: sign bits of eight floats.
+    {
+        Fixture f;
+        f.context.SetXmmRegister(1, 0xBF8000003F800000ULL, 0xC000000040000000ULL);
+        // +1.0, -1.0, +2.0, -2.0
+        f.context.SetYmmUpper(1, 0x0000000080000000ULL, 0x7FC00000FFC00000ULL);
+        // -0.0, +0.0, -qNaN, +qNaN
+        f.context.SetReg(CpuRegister::Rax, 0xFFFFFFFFFFFFFFFFULL);
+        f.WriteCode({0xC4, 0xE1, 0x7C, 0x50, 0xC1, 0xC3}); // vmovmskps eax,ymm1; ret
+        f.Run();
+        Require(f.context.GetReg(CpuRegister::Rax) == 0x5AULL,
+                "VMOVMSKPS 256-bit mask or zero extension was wrong");
+    }
+    // Legacy movmskps 128-bit form.
+    {
+        Fixture f;
+        f.context.SetXmmRegister(1, 0x8000000000000000ULL, 0x3F80000000000000ULL);
+        f.context.SetReg(CpuRegister::Rcx, 0xFFFFFFFFFFFFFFFFULL);
+        f.WriteCode({0x0F, 0x50, 0xC9, 0xC3}); // movmskps ecx,xmm1; ret
+        f.Run();
+        Require(f.context.GetReg(CpuRegister::Rcx) == 2ULL,
+                "MOVMSKPS 128-bit mask was wrong");
+    }
 
     // vcvtpd2ps VEX.128 register form (exact PPSA03390 encoding).
     {

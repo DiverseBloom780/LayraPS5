@@ -295,6 +295,7 @@ enum class VectorMiscOp : uint8_t {
     Vperm2I128,
     Pmovmskb,
     Movmskpd,
+    Movmskps,
 };
 
 struct GuestOperand {

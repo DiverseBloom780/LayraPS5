@@ -1711,6 +1711,21 @@ inline int SaveDataInitialize3(CpuContext& ctx) {
     return 0;
 }
 
+inline int RtcGetCurrentTick(CpuContext& ctx) {
+    constexpr uint64_t kUnixEpochTicks = 0xDCBFFEFF2BC000ULL;
+    constexpr int32_t kRtcErrorInvalidPointer = static_cast<int32_t>(0x80B50002u);
+    const uint64_t tickAddress = ctx[CpuRegister::Rdi];
+    if (tickAddress == 0) return ctx.SetReturn(kRtcErrorInvalidPointer);
+    // Kyty and SharpEmu write UTC microseconds since 0001-01-01.
+    const int64_t unixMicroseconds = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    const uint64_t tick = kUnixEpochTicks + static_cast<uint64_t>(unixMicroseconds);
+    if (!Detail::Write(ctx, tickAddress, &tick, sizeof(tick)))
+        return ctx.SetReturn(OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    ctx.SetReg(CpuRegister::Rax, 0);
+    return 0;
+}
+
 inline int UserServiceInitialize(CpuContext& ctx) {
     // Kyty and SharpEmu accept a null or non-null parameter pointer.
     (void)ctx[CpuRegister::Rdi];
@@ -6522,6 +6537,7 @@ inline void Register(ModuleManager& manager) {
     manager.RegisterExport({"8aI7R7WaOlc", "sceAmprCommandBufferConstructor", "libSceAmpr", Generation::Gen5, AmprCommandBufferConstructor});
     manager.RegisterExport({"a8uLzYY--tM", "sceAmprAprCommandBufferConstructor", "libSceAmpr", Generation::Gen5, AmprAprCommandBufferConstructor});
     manager.RegisterExport({"N-FSPA4S3nI", "sceAmprCommandBufferSetBuffer", "libSceAmpr", Generation::Gen5, AmprCommandBufferSetBuffer});
+    manager.RegisterExport({"18B2NS1y9UU", "sceRtcGetCurrentTick", "libSceRtc", gen, RtcGetCurrentTick});
     // NP signed-out/offline shapes.
     manager.RegisterExport({"eQH7nWPcAgc", "sceNpGetState", "libSceNpManager", gen, NpGetState});
     manager.RegisterExport({"JT+t00a3TxA", "sceNpGetAccountCountryA", "libSceNpManager", gen, NpGetAccountCountryA});
