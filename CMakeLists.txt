@@ -635,7 +635,7 @@ if(BUILD_TESTING)
                 $<$<COMPILE_LANGUAGE:CXX>:/WX->
             )
         endif()
-        foreach(case decode decode_vmovss guest_memory decode_errors arithmetic flags logical branches blocks cache unsupported budget memory tls cleanup calls stack_ops effective_address memory_addressing compiler_function stack_flags indirect hle simd vptest vpcmpistrm vpcmpistri vpcmpestri simd_fault avx sse_ext avx2 threading mutex cmov bls high_byte muldiv cpuid atomics prefetch strings_compare mxcsr vex_gaps bswap)
+        foreach(case decode decode_vmovss guest_memory decode_errors arithmetic flags logical branches blocks cache unsupported budget budget_resume memory tls cleanup calls stack_ops effective_address memory_addressing compiler_function stack_flags indirect hle simd vptest vpcmpistrm vpcmpistri vpcmpestri simd_fault avx sse_ext avx2 threading mutex cmov bls high_byte muldiv cpuid atomics prefetch strings_compare mxcsr vex_gaps bswap)
             add_test(NAME Recompiler_${case} COMMAND LayraPS5RecompilerTests ${case})
             # A JIT block that fails to advance RIP must fail the suite, not
             # hold it open until the production instruction budget expires.

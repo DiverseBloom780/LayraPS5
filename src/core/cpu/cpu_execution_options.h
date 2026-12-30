@@ -14,17 +14,33 @@
 
 namespace Layra::Core::Cpu {
 
-/// Recompiler instruction budget override. Default is unchanged unless
-/// LAYRA_INSTRUCTION_BUDGET is set to a positive integer (base 0).
-inline uint64_t InstructionBudgetFromEnvironment() {
-    constexpr uint64_t kDefaultBudget = 100'000'000;
-    const char* text = std::getenv("LAYRA_INSTRUCTION_BUDGET");
-    if (!text || *text == '\0') return kDefaultBudget;
+/// Reads a positive base-0 integer from `name`, or returns `fallback`.
+inline uint64_t PositiveEnvironmentUint64(const char* name, uint64_t fallback) {
+    const char* text = std::getenv(name);
+    if (!text || *text == '\0') return fallback;
     errno = 0;
     char* end = nullptr;
     const unsigned long long parsed = std::strtoull(text, &end, 0);
-    if (errno != 0 || end == text || *end != '\0' || parsed == 0) return kDefaultBudget;
+    if (errno != 0 || end == text || *end != '\0' || parsed == 0) return fallback;
     return static_cast<uint64_t>(parsed);
+}
+
+inline constexpr uint64_t kDefaultInstructionSlice = 100'000'000;
+inline constexpr uint64_t kDefaultSpinSliceLimit = 4;
+
+/// Recompiler instruction slice override. LAYRA_INSTRUCTION_SLICE wins; the
+/// legacy LAYRA_INSTRUCTION_BUDGET name is still accepted. Default 100,000,000.
+inline uint64_t InstructionSliceFromEnvironment() {
+    const char* slice = std::getenv("LAYRA_INSTRUCTION_SLICE");
+    if (slice && *slice != '\0')
+        return PositiveEnvironmentUint64("LAYRA_INSTRUCTION_SLICE", kDefaultInstructionSlice);
+    return PositiveEnvironmentUint64("LAYRA_INSTRUCTION_BUDGET", kDefaultInstructionSlice);
+}
+
+/// Consecutive stalled slices before a spin stop (LAYRA_SPIN_SLICES). Default
+/// 4 slices, which is 400,000,000 guest instructions at the default slice.
+inline uint64_t SpinSliceLimitFromEnvironment() {
+    return PositiveEnvironmentUint64("LAYRA_SPIN_SLICES", kDefaultSpinSliceLimit);
 }
 
 /// Exit reason for a CPU execution session.
@@ -49,12 +65,16 @@ struct CpuExecutionOptions {
     bool TraceMemoryAccesses = false;
     bool EnableSingleStep = false;
     bool LogSyscalls = true;
-    // Recompiler instruction budget. Native execution currently ignores this.
-    // Retail CRT static initializers clear large exception/unwind tables in
-    // guest BSS; one million instructions is not enough for a single
-    // production initializer. The wall-clock timeout remains the runaway
-    // guard, so keep a generous architectural budget here.
-    uint64_t instructionBudget = InstructionBudgetFromEnvironment();
+    // Recompiler instruction slice. Native execution currently ignores this.
+    // A slice is resumable: when it ends the dispatcher logs progress, yields
+    // the host thread, and resumes at the same guest RIP. A single block can
+    // overshoot the slice so dispatch never pauses inside a block.
+    uint64_t instructionSlice = InstructionSliceFromEnvironment();
+    // Consecutive non-progressing slices before the dispatcher logs a spin
+    // report and stops. A slice is stalled when it makes no HLE calls, keeps
+    // the previous slice's min/max RIP range, and no other live guest thread
+    // changes state or RIP.
+    uint64_t spinSliceLimit = SpinSliceLimitFromEnvironment();
     std::shared_ptr<std::atomic_bool> cancellationToken;
     std::shared_ptr<std::atomic<CpuExitReason>> exitReason;
     std::shared_ptr<std::atomic_bool> unsupportedOperationObserved;

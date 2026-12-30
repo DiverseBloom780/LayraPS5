@@ -7,6 +7,7 @@
 #include "../../../hle/hle_trace_ring.h"
 #include "../../../hle/guest_thread_execution.h"
 #include "../../../hle/dynamic_hle_stubs.h"
+#include "../../../logging/log.h"
 
 #include <algorithm>
 #include <array>
@@ -15,6 +16,8 @@
 #include <limits>
 #include <memory>
 #include <sstream>
+#include <thread>
+#include <vector>
 
 namespace Layra::Core::Cpu::Recompiler {
 namespace {
@@ -67,6 +70,30 @@ void SyncToContext(const ExecutionState& state) {
 std::string RipText(uint64_t rip) {
     std::ostringstream out; out << "0x" << std::hex << rip; return out.str();
 }
+
+// Fingerprint of the other live guest threads. A change in any other thread's
+// state or RIP counts as guest thread progress and resets spin detection.
+uint64_t ThreadProgressStamp(HLE::HleTraceRing& ring, uint64_t selfThreadId) {
+    std::vector<HLE::GuestThreadHeartbeatStatus> threads = ring.SnapshotLiveThreads();
+    std::sort(threads.begin(), threads.end(),
+        [](const HLE::GuestThreadHeartbeatStatus& left,
+           const HLE::GuestThreadHeartbeatStatus& right) {
+            return left.threadId < right.threadId;
+        });
+    std::ostringstream rows;
+    for (const auto& thread : threads) {
+        if (thread.threadId == selfThreadId) continue;
+        rows << thread.threadId << ':' << thread.name << ':' << thread.state << ':'
+             << thread.rip << ':' << thread.reason << ';';
+    }
+    const std::string text = rows.str();
+    uint64_t hash = 1469598103934665603ULL;
+    for (unsigned char byte : text) {
+        hash ^= byte;
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
 } // namespace
 
 RecompilerBackend::RecompilerBackend(size_t maxBlockInstructions)
@@ -107,6 +134,19 @@ bool RecompilerBackend::TryExecute(
             state.guestThreadId, threadName, entryPoint);
     }
     uint64_t executedInstructions = 0;
+    const uint64_t sliceSize = (std::max)(uint64_t{1}, executionOptions.instructionSlice);
+    const uint64_t spinSliceLimit = (std::max)(uint64_t{1}, executionOptions.spinSliceLimit);
+    uint64_t sliceInstructions = 0;
+    uint64_t sliceIndex = 0;
+    uint64_t sliceHleCallsStart = traceRing->HleCallCount();
+    uint64_t sliceMinRip = UINT64_MAX;
+    uint64_t sliceMaxRip = 0;
+    bool sliceHasBlocks = false;
+    uint64_t previousSliceMinRip = 0;
+    uint64_t previousSliceMaxRip = 0;
+    bool havePreviousSliceRange = false;
+    uint64_t stalledSlices = 0;
+    uint64_t threadProgressStamp = ThreadProgressStamp(*traceRing, state.guestThreadId);
     const uint32_t generationKey = static_cast<uint32_t>(generation);
 
     // Resolve every import stub once per dispatch. The loader leaves a UD2 at
@@ -426,10 +466,61 @@ bool RecompilerBackend::TryExecute(
             if (!block) return fail(translationError, CpuExitReason::BackendFailure);
         }
         const uint64_t count = block->guest.instructions.size();
-        if (count > executionOptions.instructionBudget -
-                std::min(executedInstructions, executionOptions.instructionBudget)) {
-            return fail("Recompiler instruction budget exhausted at RIP " + RipText(state.rip),
-                CpuExitReason::BackendFailure);
+        if (sliceInstructions != 0 &&
+            (sliceInstructions >= sliceSize || count > sliceSize - sliceInstructions)) {
+            ++sliceIndex;
+            const uint64_t sliceHleCalls = traceRing->HleCallCount() - sliceHleCallsStart;
+            const uint64_t nextThreadProgressStamp =
+                ThreadProgressStamp(*traceRing, state.guestThreadId);
+            const bool rangeChanged = !havePreviousSliceRange ||
+                sliceMinRip != previousSliceMinRip || sliceMaxRip != previousSliceMaxRip;
+            const bool threadProgress = nextThreadProgressStamp != threadProgressStamp;
+            if (sliceHleCalls != 0 || rangeChanged || threadProgress) stalledSlices = 0;
+            else ++stalledSlices;
+            const std::string sliceRange = sliceHasBlocks
+                ? RipText(sliceMinRip) + ".." + RipText(sliceMaxRip) : std::string("<none>");
+            LOG_INFO("RECOMPILER",
+                "Instruction slice " + std::to_string(sliceIndex) + " complete at RIP " +
+                RipText(state.rip) + ": instructions=" + std::to_string(sliceInstructions) +
+                " total_instructions=" + std::to_string(executedInstructions) +
+                " hle_calls=" + std::to_string(sliceHleCalls) +
+                " rip_range=" + sliceRange + " stalled_slices=" + std::to_string(stalledSlices) +
+                " thread=" + std::to_string(state.guestThreadId) +
+                "; yielding host thread, resuming at the same RIP");
+            if (stalledSlices >= spinSliceLimit) {
+                const std::string lastHle = traceRing->LastHleName().empty()
+                    ? std::string("<none>") : traceRing->LastHleName();
+                const std::string report = "Guest spin detected at RIP " + RipText(state.rip) +
+                    " after " + std::to_string(stalledSlices) + " consecutive stalled slices" +
+                    " (window=" + std::to_string(spinSliceLimit) + ", RIP range " + sliceRange +
+                    ", slice_instructions=" + std::to_string(sliceInstructions) +
+                    ", total_instructions=" + std::to_string(executedInstructions) +
+                    ", hle_calls=0, guest_thread_progress=none, last_hle=" + lastHle + ")";
+                LOG_WARNING("RECOMPILER", report);
+                traceRing->DumpLast("guest spin detected at RIP " + RipText(state.rip) +
+                    " RIP range " + sliceRange, HLE::HleTraceRing::kDumpCount);
+                return fail(report, CpuExitReason::BackendFailure);
+            }
+            previousSliceMinRip = sliceMinRip;
+            previousSliceMaxRip = sliceMaxRip;
+            havePreviousSliceRange = true;
+            threadProgressStamp = nextThreadProgressStamp;
+            sliceInstructions = 0;
+            sliceMinRip = UINT64_MAX;
+            sliceMaxRip = 0;
+            sliceHasBlocks = false;
+            sliceHleCallsStart = traceRing->HleCallCount();
+            std::this_thread::yield();
+            continue;
+        }
+        sliceInstructions += count;
+        if (sliceHasBlocks) {
+            sliceMinRip = (std::min)(sliceMinRip, state.rip);
+            sliceMaxRip = (std::max)(sliceMaxRip, state.rip);
+        } else {
+            sliceHasBlocks = true;
+            sliceMinRip = state.rip;
+            sliceMaxRip = state.rip;
         }
         executedInstructions += count;
         traceRing->AddInstructions(count);

@@ -7,6 +7,7 @@
 #include "hle/guest_thread_execution.h"
 #include "libs/kernel/kernel_exports.h"
 #include "libs/kernel/runtime_compat_exports.h"
+#include "logging/log.h"
 
 #include <windows.h>
 #include <asmjit/core/cpu_info.h>
@@ -89,12 +90,12 @@ struct Fixture {
     }
 };
 
-/// Runs a fixture with a small instruction budget. A JIT block that fails to
+/// Runs a fixture with a small instruction slice. A JIT block that fails to
 /// advance RIP then reports its address instead of re-executing until the
-/// production 100M budget expires.
+/// production 100M slice and spin window expire.
 void RunBounded(Fixture& f) {
     CpuExecutionOptions options;
-    options.instructionBudget = 4096;
+    options.instructionSlice = 4096;
     f.Run(kCode, options);
 }
 
@@ -446,12 +447,110 @@ void TestUnsupported() {
 void TestBudget() {
     Fixture f;
     f.WriteCode({0xEB,0xFE}); // jmp to itself
+    Logging::Log::Instance().Clear();
     CpuExecutionOptions options;
-    options.instructionBudget = 4;
+    options.instructionSlice = 4;
+    options.spinSliceLimit = 3;
     HLE::OrbisGen2Result result{};
     const bool ok = f.backend.TryExecute(f.context, kCode, Generation::Gen5, {}, {}, options, result);
-    Require(!ok && f.backend.LastError().find("budget exhausted") != std::string::npos,
-            "execution budget did not stop an infinite guest loop");
+    Require(!ok && f.backend.LastError().find("Guest spin detected") != std::string::npos,
+            "spin detection did not stop an infinite guest loop");
+    Require(f.backend.LastError().find("RIP range 0x7f0000000000..0x7f0000000000") != std::string::npos,
+            "spin report did not name the stalled RIP range: " + f.backend.LastError());
+    bool sliceProgress = false;
+    bool spinReport = false;
+    bool lastCalls = false;
+    for (const auto& entry : Logging::Log::Instance().Snapshot()) {
+        if (entry.message.find("Instruction slice") != std::string::npos &&
+            entry.message.find("yielding host thread") != std::string::npos) sliceProgress = true;
+        if (entry.message.find("Guest spin detected") != std::string::npos) spinReport = true;
+        if (entry.message.find("HLE trace dump (guest spin detected") != std::string::npos) lastCalls = true;
+    }
+    Require(sliceProgress, "slice exhaustion did not log progress and host yield");
+    Require(spinReport, "spin stop did not log a spin report");
+    Require(lastCalls, "spin stop did not dump the last HLE calls");
+}
+
+void TestBudgetResume() {
+    {
+        // Linear code crosses slice boundaries with a new RIP range each time.
+        Fixture f;
+        std::vector<uint8_t> code(99, 0x90);
+        code.push_back(0xC3);
+        f.WriteCode(code);
+        Logging::Log::Instance().Clear();
+        CpuExecutionOptions options;
+        options.instructionSlice = 8;
+        options.spinSliceLimit = 2;
+        HLE::OrbisGen2Result result{};
+        const bool ok = f.backend.TryExecute(f.context, kCode, Generation::Gen5, {}, {}, options, result);
+        Require(ok && result == HLE::OrbisGen2Result::ORBIS_GEN2_OK,
+                "instruction slice became a fatal stop: " + f.backend.LastError());
+        size_t slices = 0;
+        bool spun = false;
+        for (const auto& entry : Logging::Log::Instance().Snapshot()) {
+            if (entry.category == "RECOMPILER" &&
+                entry.message.find("Instruction slice") != std::string::npos) ++slices;
+            if (entry.message.find("Guest spin detected") != std::string::npos) spun = true;
+        }
+        Require(slices >= 2, "linear code did not cross the configured instruction slices");
+        Require(!spun, "RIP range progress was misclassified as a spin");
+    }
+    {
+        // The loop repeats the same RIP range and thread snapshot, but makes an
+        // HLE call every iteration; HLE calls are progress, not a spin.
+        const uint64_t stub = kCode + 0x8000;
+        const uint64_t slot = kCode + 0x200;
+        const uint8_t stubCode[] = {0x0F, 0x0B, 0xC3};
+        const int32_t callDisplacement = static_cast<int32_t>(slot - (kCode + 16));
+        const std::vector<uint8_t> code = {
+            0xB9, 40, 0, 0, 0, // mov ecx, 40
+            0xBF, 1, 0, 0, 0,   // mov edi, 1
+            0xFF, 0x15, static_cast<uint8_t>(callDisplacement & 0xFF),
+                static_cast<uint8_t>((callDisplacement >> 8) & 0xFF),
+                static_cast<uint8_t>((callDisplacement >> 16) & 0xFF),
+                static_cast<uint8_t>((callDisplacement >> 24) & 0xFF), // call qword ptr [rip+slot]
+            0x48, 0xFF, 0xC9,   // dec rcx
+            0x75, 0xF0,         // jnz kCode + 5
+            0xC3                // ret
+        };
+        Fixture f;
+        auto registry = std::make_shared<HLE::ModuleManager>();
+        HLE::ExportedFunction exportFunction;
+        exportFunction.nid = "LAYRAHLE002";
+        exportFunction.name = "LayraTestSliceProgress";
+        exportFunction.libraryName = "libLayraTest";
+        exportFunction.generation = Generation::Gen5;
+        exportFunction.handler = [](CpuContext&) { return 0; };
+        Require(registry->RegisterExport(exportFunction), "fixture HLE export registration failed");
+        f.backend.SetModuleManager(registry);
+        Require(f.memory->TryWrite(stub, stubCode, sizeof(stubCode)),
+                "could not write the fixture HLE stub");
+        Require(f.context.TryWriteUInt64(slot, stub), "could not write the HLE GOT slot");
+        f.WriteCode(code);
+        Logging::Log::Instance().Clear();
+        const std::unordered_map<uint64_t, std::string> imports{{stub, exportFunction.nid}};
+        CpuExecutionOptions options;
+        options.instructionSlice = 8;
+        options.spinSliceLimit = 1;
+        HLE::OrbisGen2Result result{};
+        const bool ok = f.backend.TryExecute(f.context, kCode, Generation::Gen5,
+            imports, {}, options, result);
+        Require(ok && result == HLE::OrbisGen2Result::ORBIS_GEN2_OK,
+                "HLE call progress was misclassified as a spin: " + f.backend.LastError());
+        Require(f.context.GetReg(CpuRegister::Rcx) == 0,
+                "HLE progress loop did not complete all iterations");
+        bool sawHleSlice = false;
+        for (const auto& entry : Logging::Log::Instance().Snapshot()) {
+            if (entry.category == "RECOMPILER" &&
+                entry.message.find("Instruction slice") != std::string::npos &&
+                entry.message.find("hle_calls=") != std::string::npos &&
+                entry.message.find("hle_calls=0") == std::string::npos) {
+                sawHleSlice = true;
+            }
+        }
+        Require(sawHleSlice, "slice progress log did not report HLE call progress");
+    }
 }
 
 void TestMemory() {
@@ -584,11 +683,11 @@ void TestCalls() {
         Fixture f;
         f.WriteCode({0xE8,0xFB,0xFF,0xFF,0xFF}); // recursive CALL to itself
         CpuExecutionOptions options;
-        options.instructionBudget = 8;
+        options.instructionSlice = 8;
         HLE::OrbisGen2Result result{};
         Require(!f.backend.TryExecute(f.context, kCode, Generation::Gen5, {}, {}, options, result) &&
-                f.backend.LastError().find("budget exhausted") != std::string::npos,
-                "instruction budget did not propagate across recursive calls");
+                f.backend.LastError().find("Guest spin detected") != std::string::npos,
+                "spin detection did not stop unbounded recursive calls");
         Require(f.backend.CacheStats().cacheHits > 0,
                 "repeated recursive function dispatch did not reuse the code cache");
     }
@@ -6983,6 +7082,7 @@ int main(int argc, char** argv) {
         else if (test == "cache") TestCache();
         else if (test == "unsupported") TestUnsupported();
         else if (test == "budget") TestBudget();
+        else if (test == "budget_resume") TestBudgetResume();
         else if (test == "memory") { TestMemory(); TestStringOperations(); }
         else if (test == "tls") TestTls();
         else if (test == "cleanup") TestCleanup();

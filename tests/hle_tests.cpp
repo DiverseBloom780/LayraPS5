@@ -3148,7 +3148,7 @@ void TestHleDataSymbols() {
         context.SetReg(HLE::CpuRegister::Rdi, impl);
         Core::Cpu::Recompiler::RecompilerBackend backend;
         Core::Cpu::CpuExecutionOptions options;
-        options.instructionBudget = 64;
+        options.instructionSlice = 64;
         HLE::OrbisGen2Result result{};
         Require(backend.TryExecute(context, entry, HLE::Generation::Gen5, {}, {}, options, result),
                 "locale vtable stub failed: " + backend.LastError());

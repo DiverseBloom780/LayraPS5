@@ -486,7 +486,8 @@ int RunDiagnosticSession(const DiagnosticOptions& options) {
         {"watch_limit", std::to_string(options.watchLimit)},
         {"xref_limit", std::to_string(options.xrefLimit)},
         {"progress_interval_seconds", std::to_string(options.progressIntervalSeconds)},
-        {"instruction_budget", std::to_string(Cpu::CpuExecutionOptions{}.instructionBudget)},
+        {"instruction_slice", std::to_string(Cpu::CpuExecutionOptions{}.instructionSlice)},
+        {"spin_slice_limit", std::to_string(Cpu::CpuExecutionOptions{}.spinSliceLimit)},
         {"stop_on_unresolved_required", options.stopOnUnresolvedRequired ? "true" : "false"},
     }});
 
