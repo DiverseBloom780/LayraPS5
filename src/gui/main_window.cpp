@@ -116,6 +116,10 @@ MainWindow::~MainWindow() {
 }
 
 bool MainWindow::Initialize() {
+    // Use SDL's HIDAPI drivers for DualShock 4 / DualSense so touchpad, LED,
+    // motion and rumble stay on the native report path.
+    SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_PS4, "1");
+    SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_PS5, "1");
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
         std::cerr << "SDL_Init Error: " << SDL_GetError() << std::endl;
         return false;
@@ -212,6 +216,11 @@ bool MainWindow::Initialize() {
                 SDL_RumbleGamepad(gamepad_, low, high,
                     (largeMotor == 0 && smallMotor == 0) ? 0 : 200);
             });
+        runtime_->GetPadService()->SetLightBarSink(
+            [this](uint32_t index, uint8_t red, uint8_t green, uint8_t blue) {
+                if (index != 0 || !gamepad_) return;
+                SDL_SetGamepadLED(gamepad_, red, green, blue);
+            });
     }
 
 
@@ -278,6 +287,7 @@ void MainWindow::PollGamepadState() {
     auto pad = runtime_->GetPadService();
     std::string error;
     if (!gamepad_) {
+        touchContactActive_ = {};
         pad->SetConnected(0, false, error);
         return;
     }
@@ -324,9 +334,40 @@ void MainWindow::PollGamepadState() {
     button(SDL_GAMEPAD_BUTTON_DPAD_LEFT, Core::Pad::Button::Left);
     button(SDL_GAMEPAD_BUTTON_DPAD_RIGHT, Core::Pad::Button::Right);
     button(SDL_GAMEPAD_BUTTON_START, Core::Pad::Button::Options);
-    button(SDL_GAMEPAD_BUTTON_BACK, Core::Pad::Button::TouchPad);
+    button(SDL_GAMEPAD_BUTTON_BACK, Core::Pad::Button::Share);
+    button(SDL_GAMEPAD_BUTTON_TOUCHPAD, Core::Pad::Button::TouchPad);
     if (state.leftTrigger != 0) state.buttons |= Core::Pad::Button::L2;
     if (state.rightTrigger != 0) state.buttons |= Core::Pad::Button::R2;
+
+    const int touchpadCount = SDL_GetNumGamepadTouchpads(gamepad_);
+    const int fingerCount = touchpadCount > 0
+        ? SDL_GetNumGamepadTouchpadFingers(gamepad_, 0) : 0;
+    for (int finger = 0; finger < 2; ++finger) {
+        bool down = false;
+        float x = 0.0f;
+        float y = 0.0f;
+        float pressure = 0.0f;
+        const bool valid = finger < fingerCount &&
+            SDL_GetGamepadTouchpadFinger(gamepad_, 0, finger, &down, &x, &y,
+                                         &pressure);
+        if (!valid || !down) {
+            touchContactActive_[finger] = false;
+            continue;
+        }
+        if (!touchContactActive_[finger]) {
+            touchContactActive_[finger] = true;
+            touchContactIds_[finger] = nextTouchContactId_;
+            nextTouchContactId_ = nextTouchContactId_ >= 127
+                ? 1 : static_cast<uint8_t>(nextTouchContactId_ + 1);
+        }
+        Core::Pad::PadTouchPoint& touch = state.touches[finger];
+        touch.active = true;
+        touch.id = touchContactIds_[finger];
+        touch.x = static_cast<uint16_t>(std::lround(
+            std::clamp(x, 0.0f, 1.0f) * 1919.0f));
+        touch.y = static_cast<uint16_t>(std::lround(
+            std::clamp(y, 0.0f, 1.0f) * 942.0f));
+    }
 
     pad->SetControllerState(0, state, error);
 }
@@ -414,8 +455,10 @@ void MainWindow::Shutdown() {
     executionTask_.reset();
     if (runtime_ && runtime_->GetAudioOutService())
         runtime_->GetAudioOutService()->SetSink({});
-    if (runtime_ && runtime_->GetPadService())
+    if (runtime_ && runtime_->GetPadService()) {
         runtime_->GetPadService()->SetVibrationSink({});
+        runtime_->GetPadService()->SetLightBarSink({});
+    }
     CloseAudioStream();
     runtime_.reset();
     CloseGamepad();
@@ -3042,6 +3085,8 @@ void MainWindow::CloseGamepad() {
         std::string error;
         runtime_->GetPadService()->SetConnected(0, false, error);
     }
+    SDL_SetGamepadLED(gamepad_, 0, 0, 0);
+    touchContactActive_ = {};
     SDL_CloseGamepad(gamepad_);
     gamepad_ = nullptr;
 }

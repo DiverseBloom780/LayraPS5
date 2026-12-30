@@ -63,6 +63,7 @@ int32_t PadService::Open(uint32_t userId, uint32_t type, uint32_t index,
     sessions_[session.handle] = session;
     controllers_.try_emplace(index, PadState{});
     vibrations_.try_emplace(index, PadVibration{});
+    lightBars_.try_emplace(index, PadLightBar{});
     ++stats_.sessionsOpened;
     return session.handle;
 }
@@ -74,6 +75,37 @@ bool PadService::Close(int32_t handle, std::string& error) {
         error = "Pad handle was not found.";
         return false;
     }
+    return true;
+}
+
+int32_t PadService::GetHandle(uint32_t userId, uint32_t type, uint32_t index,
+                              std::string& error) const {
+    error.clear();
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const auto& [handle, session] : sessions_) {
+        if (session.userId == userId && session.type == type &&
+            session.index == index) {
+            return handle;
+        }
+    }
+    error = "Pad handle was not found.";
+    return 0;
+}
+
+bool PadService::GetSessionInfo(int32_t handle, PadSessionInfo& info,
+                                std::string& error) const {
+    error.clear();
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto found = sessions_.find(handle);
+    if (found == sessions_.end()) {
+        error = "Pad handle was not found.";
+        return false;
+    }
+    info.userId = found->second.userId;
+    info.type = found->second.type;
+    info.index = found->second.index;
+    info.connected = ControllerStateLocked(found->second.index).connected;
+    info.motionSensorEnabled = found->second.motionSensorEnabled;
     return true;
 }
 
@@ -160,6 +192,10 @@ bool PadService::SetVibration(int32_t handle, uint8_t largeMotor,
             return false;
         }
         index = found->second.index;
+        if (!ControllerStateLocked(index).connected) {
+            error = "Pad is not connected.";
+            return false;
+        }
         vibrations_[index].largeMotor = largeMotor;
         vibrations_[index].smallMotor = smallMotor;
         ++stats_.vibrations;
@@ -167,6 +203,19 @@ bool PadService::SetVibration(int32_t handle, uint8_t largeMotor,
     }
     // Host rumble APIs must not be called while the service lock is held.
     if (sink) sink(index, largeMotor, smallMotor);
+    return true;
+}
+
+bool PadService::SetMotionSensorState(int32_t handle, bool enabled,
+                                      std::string& error) {
+    error.clear();
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto found = sessions_.find(handle);
+    if (found == sessions_.end()) {
+        error = "Pad handle was not found.";
+        return false;
+    }
+    sessions_[handle].motionSensorEnabled = enabled;
     return true;
 }
 
@@ -188,17 +237,45 @@ bool PadService::GetVibration(int32_t handle, PadVibration& vibration,
 bool PadService::SetLightBar(int32_t handle, uint8_t red, uint8_t green,
                              uint8_t blue, std::string& error) {
     error.clear();
-    (void)red; (void)green; (void)blue;
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (sessions_.find(handle) == sessions_.end()) {
-        error = "Pad handle was not found.";
-        return false;
+    LightBarSink sink;
+    uint32_t index = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto found = sessions_.find(handle);
+        if (found == sessions_.end()) {
+            error = "Pad handle was not found.";
+            return false;
+        }
+        index = found->second.index;
+        if (!ControllerStateLocked(index).connected) {
+            error = "Pad is not connected.";
+            return false;
+        }
+        lightBars_[index] = {red, green, blue};
+        sink = lightBarSink_;
     }
+    // Host LED APIs must not be called while the service lock is held.
+    if (sink) sink(index, red, green, blue);
     return true;
 }
 
 bool PadService::ResetLightBar(int32_t handle, std::string& error) {
     return SetLightBar(handle, 0, 0, 0, error);
+}
+
+bool PadService::GetLightBar(int32_t handle, PadLightBar& lightBar,
+                             std::string& error) const {
+    error.clear();
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto found = sessions_.find(handle);
+    if (found == sessions_.end()) {
+        error = "Pad handle was not found.";
+        return false;
+    }
+    const auto lightBarFound = lightBars_.find(found->second.index);
+    lightBar = lightBarFound != lightBars_.end()
+        ? lightBarFound->second : PadLightBar{};
+    return true;
 }
 
 void PadService::Serialize(const PadState& state, uint8_t* out, size_t size) {
@@ -217,8 +294,24 @@ void PadService::Serialize(const PadState& state, uint8_t* out, size_t size) {
     out[0x07] = state.rightStickY;
     out[0x08] = state.leftTrigger;
     out[0x09] = state.rightTrigger;
+    // SharpEmu and Kyty both report the identity quaternion w = 1.0.
+    const float orientationW = 1.0f;
+    std::memcpy(out + 0x18, &orientationW, sizeof(orientationW));
+    uint8_t touchCount = 0;
+    for (const PadTouchPoint& touch : state.touches) {
+        if (!touch.active || touchCount >= 2) continue;
+        const size_t offset = 0x3C + static_cast<size_t>(touchCount) * 8;
+        const uint16_t x = touch.x > 1919 ? 1919 : touch.x;
+        const uint16_t y = touch.y > 942 ? 942 : touch.y;
+        std::memcpy(out + offset, &x, sizeof(x));
+        std::memcpy(out + offset + 2, &y, sizeof(y));
+        out[offset + 4] = touch.id;
+        ++touchCount;
+    }
+    out[0x34] = touchCount;
     out[0x4C] = state.connected ? 1 : 0;
     put64(0x50, state.timestamp);
+    out[0x68] = state.connected ? 1 : 0;
 }
 
 void PadService::SetClock(Clock clock) {
@@ -231,11 +324,17 @@ void PadService::SetVibrationSink(VibrationSink sink) {
     vibrationSink_ = std::move(sink);
 }
 
+void PadService::SetLightBarSink(LightBarSink sink) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    lightBarSink_ = std::move(sink);
+}
+
 void PadService::Reset() {
     std::lock_guard<std::mutex> lock(mutex_);
     sessions_.clear();
     controllers_.clear();
     vibrations_.clear();
+    lightBars_.clear();
     stats_ = {};
     nextHandle_ = kFirstHandle;
 }

@@ -194,6 +194,14 @@ void TestPad() {
     uint64_t timestamp = 0;
     std::memcpy(&timestamp, data + 0x50, sizeof(timestamp));
     Require(timestamp == state.timestamp, "ScePadData timestamp changed");
+    float orientationW = 0.0f;
+    std::memcpy(&orientationW, data + 0x18, sizeof(orientationW));
+    Require(orientationW == 1.0f,
+            "ScePadData orientation w was not the identity 1.0f");
+    Require(data[0x34] == 0,
+            "ScePadData reported touch points without touch input");
+    Require(data[0x68] == 1,
+            "ScePadData connected count was not 1");
 
     ctx.SetReg(HLE::CpuRegister::Rdi, handle);
     ctx.SetReg(HLE::CpuRegister::Rsi, kPadDataTwo);
@@ -221,6 +229,178 @@ void TestPad() {
             "could not read vibration state");
     Require(vibration.largeMotor == 0xAA && vibration.smallMotor == 0x55,
             "vibration motors were not stored");
+
+    // Touch points serialize at 0x3C/0x44 and clamp to the 1920x943 panel.
+    state.touches[0] = {true, 7, 100, 200};
+    state.touches[1] = {true, 8, 5000, 5000};
+    Require(fixture.pad->SetState(static_cast<int32_t>(handle), state, error),
+            "could not set touchpad state: " + error);
+    ctx.SetReg(HLE::CpuRegister::Rdi, handle);
+    ctx.SetReg(HLE::CpuRegister::Rsi, kPadData);
+    Require(Call(fixture.manager, "YndgXqQVV7c", ctx) == 0,
+            "scePadReadState with touchpad failed");
+    Require(fixture.memory->TryRead(kPadData, data, sizeof(data)),
+            "could not read ScePadData with touchpad");
+    Require(data[0x34] == 2, "ScePadData touch count was not 2");
+    uint16_t touchX = 0;
+    uint16_t touchY = 0;
+    std::memcpy(&touchX, data + 0x3C, sizeof(touchX));
+    std::memcpy(&touchY, data + 0x3E, sizeof(touchY));
+    Require(touchX == 100 && touchY == 200 && data[0x40] == 7,
+            "touch point 0 did not serialize at 0x3C");
+    std::memcpy(&touchX, data + 0x44, sizeof(touchX));
+    std::memcpy(&touchY, data + 0x46, sizeof(touchY));
+    Require(touchX == 1919 && touchY == 942 && data[0x48] == 8,
+            "touch point 1 was not clamped or serialized at 0x44");
+
+    // SharpEmu/Kyty: GetHandle finds the session; controller information
+    // reports the DualShock 4 touch panel and connection byte.
+    ctx.SetReg(HLE::CpuRegister::Rdi, 0);
+    ctx.SetReg(HLE::CpuRegister::Rsi, 0);
+    ctx.SetReg(HLE::CpuRegister::Rdx, 0);
+    Require(Call(fixture.manager, "u1GRHp+oWoY", ctx) == handle,
+            "scePadGetHandle did not return the open session");
+    ctx.SetReg(HLE::CpuRegister::Rdi, 0);
+    ctx.SetReg(HLE::CpuRegister::Rsi, 0);
+    ctx.SetReg(HLE::CpuRegister::Rdx, 1);
+    Require(static_cast<uint32_t>(Call(fixture.manager, "u1GRHp+oWoY", ctx)) ==
+                0x80920008u,
+            "scePadGetHandle did not return DEVICE_NO_HANDLE for an unopened port");
+
+    ctx.SetReg(HLE::CpuRegister::Rdi, handle);
+    ctx.SetReg(HLE::CpuRegister::Rsi, kPadData + 0x5000);
+    Require(Call(fixture.manager, "gjP9-KQzoUk", ctx) == 0,
+            "scePadGetControllerInformation failed");
+    uint8_t info[0x1C]{};
+    Require(fixture.memory->TryRead(kPadData + 0x5000, info, sizeof(info)),
+            "could not read ScePadControllerInformation");
+    float touchDensity = 0.0f;
+    std::memcpy(&touchDensity, info, sizeof(touchDensity));
+    uint16_t reportedX = 0;
+    uint16_t reportedY = 0;
+    std::memcpy(&reportedX, info + 0x04, sizeof(reportedX));
+    std::memcpy(&reportedY, info + 0x06, sizeof(reportedY));
+    Require(touchDensity == 44.86f && reportedX == 1920 && reportedY == 943,
+            "controller information touch panel shape changed");
+    Require(info[0x08] == 30 && info[0x09] == 30 && info[0x0A] == 0 &&
+                info[0x0B] == 1 && info[0x0C] == 1,
+            "controller information deadzone/type/connection changed");
+
+    ctx.SetReg(HLE::CpuRegister::Rdi, handle);
+    ctx.SetReg(HLE::CpuRegister::Rsi, kPadData + 0x5400);
+    Require(Call(fixture.manager, "hGbf2QTBmqc", ctx) == 0,
+            "scePadGetExtControllerInformation failed");
+
+    // Light bar color flows through the sink and is stored per controller.
+    uint32_t lightIndex = 99;
+    Core::Pad::PadLightBar sinkColor;
+    fixture.pad->SetLightBarSink([&](uint32_t index, uint8_t red, uint8_t green,
+                                     uint8_t blue) {
+        lightIndex = index;
+        sinkColor = {red, green, blue};
+    });
+    const uint8_t lightColor[4] = {0x11, 0x22, 0x33, 0xFF};
+    Require(fixture.memory->TryWrite(kPadData + 0x5800, lightColor,
+                                     sizeof(lightColor)),
+            "could not write the ScePadColor bytes");
+    ctx.SetReg(HLE::CpuRegister::Rdi, handle);
+    ctx.SetReg(HLE::CpuRegister::Rsi, kPadData + 0x5800);
+    Require(Call(fixture.manager, "RR4novUEENY", ctx) == 0,
+            "scePadSetLightBar failed");
+    Core::Pad::PadLightBar storedLight;
+    Require(fixture.pad->GetLightBar(static_cast<int32_t>(handle), storedLight,
+                                     error),
+            "could not read light bar state: " + error);
+    Require(lightIndex == 0 && sinkColor.red == 0x11 && sinkColor.green == 0x22 &&
+                storedLight.blue == 0x33,
+            "light bar color did not reach the sink and service");
+    ctx.SetReg(HLE::CpuRegister::Rdi, handle);
+    Require(Call(fixture.manager, "DscD1i9HX1w", ctx) == 0,
+            "scePadResetLightBar failed");
+    Require(fixture.pad->GetLightBar(static_cast<int32_t>(handle), storedLight,
+                                     error) &&
+                storedLight.red == 0 && storedLight.green == 0 &&
+                storedLight.blue == 0,
+            "scePadResetLightBar did not clear the stored color");
+
+    ctx.SetReg(HLE::CpuRegister::Rdi, handle);
+    ctx.SetReg(HLE::CpuRegister::Rsi, 0);
+    Require(Call(fixture.manager, "clVvL4ZDntw", ctx) == 0,
+            "scePadSetMotionSensorState failed");
+    Core::Pad::PadSessionInfo session;
+    Require(fixture.pad->GetSessionInfo(static_cast<int32_t>(handle), session,
+                                        error) &&
+                !session.motionSensorEnabled,
+            "motion sensor session flag did not update");
+    ctx.SetReg(HLE::CpuRegister::Rdi, handle);
+    ctx.SetReg(HLE::CpuRegister::Rsi, 1);
+    Require(Call(fixture.manager, "vDLMoJLde8I", ctx) == 0,
+            "scePadSetTiltCorrectionState failed");
+    Require(Call(fixture.manager, "r44mAxdSG+U", ctx) == 0,
+            "scePadSetAngularVelocityDeadbandState failed");
+    Require(Call(fixture.manager, "rIZnR6eSpvk", ctx) == 0,
+            "scePadResetOrientation failed");
+    ctx.SetReg(HLE::CpuRegister::Rdi, handle);
+    ctx.SetReg(HLE::CpuRegister::Rsi, 0);
+    Require(Call(fixture.manager, "W2G-yoyMF5U", ctx) == 0,
+            "scePadSetVibrationMode failed");
+    ctx.SetReg(HLE::CpuRegister::Rdi, handle);
+    ctx.SetReg(HLE::CpuRegister::Rsi, kPadData + 0x5C00);
+    ctx.SetReg(HLE::CpuRegister::Rdx, 64);
+    ctx.SetReg(HLE::CpuRegister::Rcx, 0);
+    Require(Call(fixture.manager, "PZSoY8j0Pko", ctx) == 0,
+            "scePadGetFeatureReport failed");
+
+    uint8_t triggerParameter[120]{};
+    Require(fixture.memory->TryWrite(kPadData + 0x6000, triggerParameter,
+                                     sizeof(triggerParameter)),
+            "could not write ScePadTriggerEffectParam");
+    ctx.SetReg(HLE::CpuRegister::Rdi, handle);
+    ctx.SetReg(HLE::CpuRegister::Rsi, kPadData + 0x6000);
+    Require(Call(fixture.manager, "2JgFB2n9oUM", ctx) == 0,
+            "scePadSetTriggerEffect failed");
+    ctx.SetReg(HLE::CpuRegister::Rdi, handle);
+    ctx.SetReg(HLE::CpuRegister::Rsi, kPadData + 0x6100);
+    Require(Call(fixture.manager, "znaWI0gpuo8", ctx) == 0,
+            "scePadGetTriggerEffectState failed");
+    uint8_t triggerState[8]{};
+    Require(fixture.memory->TryRead(kPadData + 0x6100, triggerState,
+                                    sizeof(triggerState)) &&
+                triggerState[0] == 0 && triggerState[4] == 0,
+            "trigger effect state was not zeroed");
+
+    ctx.SetReg(HLE::CpuRegister::Rdi, handle);
+    ctx.SetReg(HLE::CpuRegister::Rsi, kPadData + 0x6200);
+    Require(Call(fixture.manager, "AcslpN1jHR8", ctx) == 0,
+            "scePadDeviceClassGetExtendedInformation failed");
+    ctx.SetReg(HLE::CpuRegister::Rdi, handle);
+    ctx.SetReg(HLE::CpuRegister::Rsi, kPadData);
+    ctx.SetReg(HLE::CpuRegister::Rdx, kPadData + 0x6300);
+    Require(Call(fixture.manager, "IHPqcbc0zCA", ctx) == 0,
+            "scePadDeviceClassParseData failed");
+    uint8_t classData[24]{};
+    Require(fixture.memory->TryRead(kPadData + 0x6300, classData,
+                                    sizeof(classData)) &&
+                classData[4] == 1,
+            "device class parse did not copy the connection byte");
+    ctx.SetReg(HLE::CpuRegister::Rdi, handle);
+    ctx.SetReg(HLE::CpuRegister::Rsi, kPadData + 0x6400);
+    Require(Call(fixture.manager, "fCWdlnmB1Ks", ctx) == 0,
+            "scePadIsRemoteController failed");
+    uint8_t isRemote = 1;
+    Require(fixture.memory->TryRead(kPadData + 0x6400, &isRemote, 1) &&
+                isRemote == 0,
+            "scePadIsRemoteController did not report local input");
+
+    ctx.SetReg(HLE::CpuRegister::Rdi, 0);
+    ctx.SetReg(HLE::CpuRegister::Rsi, 1);
+    ctx.SetReg(HLE::CpuRegister::Rdx, 0);
+    const uint64_t extHandle = Call(fixture.manager, "WFIiSfXGUq8", ctx);
+    Require(extHandle == handle + 1,
+            "scePadOpenExt did not return the next handle");
+    ctx.SetReg(HLE::CpuRegister::Rdi, extHandle);
+    Require(Call(fixture.manager, "6ncge5+l5Qs", ctx) == 0,
+            "scePadClose failed for OpenExt session");
 
     // Values inside the 8-count deadzone must read as centre.
     Core::Pad::PadState centered;
@@ -403,6 +583,10 @@ void TestPadControllerIsolation() {
     Require(pad.ReadState(one, readOne, error) && readOne.connected &&
                 readOne.buttons == Button::Circle,
             "controller 1 was disconnected with controller 0");
+    Require(!pad.SetVibration(zero, 1, 2, error),
+            "disconnected pad accepted vibration");
+    Require(!pad.SetLightBar(zero, 1, 2, 3, error),
+            "disconnected pad accepted light bar output");
     Require(pad.SetConnected(0, true, error), "controller 0 reconnect failed");
 
     PadVibration rumble;
@@ -426,9 +610,54 @@ void TestPadControllerIsolation() {
             "vibration leaked between controller indices");
     Require(!pad.SetControllerState(8, first, error),
             "out-of-range controller index was accepted");
+    Require(pad.GetHandle(0, 0, 0, error) == zero &&
+                pad.GetHandle(1, 0, 0, error) == zeroAlias &&
+                pad.GetHandle(0, 0, 1, error) == one &&
+                pad.GetHandle(9, 0, 0, error) == 0,
+            "GetHandle did not match user/type/index");
+    uint32_t lightIndex = 99;
+    uint32_t lightPacked = 0;
+    pad.SetLightBarSink([&](uint32_t index, uint8_t red, uint8_t green,
+                            uint8_t blue) {
+        lightIndex = index;
+        lightPacked = (static_cast<uint32_t>(red) << 16) |
+                      (static_cast<uint32_t>(green) << 8) | blue;
+    });
+    Require(pad.SetLightBar(zero, 0x12, 0x34, 0x56, error),
+            "per-controller light bar failed: " + error);
+    Require(lightIndex == 0 && lightPacked == 0x123456,
+            "light bar sink did not receive controller index and color");
+    PadLightBar lightZero, lightOne;
+    Require(pad.GetLightBar(zero, lightZero, error) &&
+                pad.GetLightBar(one, lightOne, error),
+            "per-controller light bar read failed");
+    Require(lightZero.red == 0x12 && lightZero.green == 0x34 &&
+                lightZero.blue == 0x56 && lightOne.red == 0 &&
+                lightOne.green == 0 && lightOne.blue == 0,
+            "light bar leaked between controller indices");
+    Require(pad.ResetLightBar(zero, error),
+            "light bar reset failed: " + error);
+    Require(pad.GetLightBar(zero, lightZero, error) && lightZero.red == 0 &&
+                lightZero.green == 0 && lightZero.blue == 0,
+            "light bar reset did not clear the color");
+    PadSessionInfo zeroInfo, oneInfo;
+    Require(pad.GetSessionInfo(zero, zeroInfo, error) &&
+                pad.GetSessionInfo(one, oneInfo, error),
+            "GetSessionInfo failed");
+    Require(zeroInfo.userId == 0 && zeroInfo.type == 0 && zeroInfo.index == 0 &&
+                zeroInfo.connected && zeroInfo.motionSensorEnabled &&
+                oneInfo.index == 1 && oneInfo.connected,
+            "session info did not match the opened ports");
+    Require(pad.SetMotionSensorState(zero, false, error),
+            "SetMotionSensorState failed: " + error);
+    Require(pad.GetSessionInfo(zero, zeroInfo, error) &&
+                !zeroInfo.motionSensorEnabled &&
+                pad.GetSessionInfo(one, oneInfo, error) &&
+                oneInfo.motionSensorEnabled,
+            "motion sensor state leaked or did not update");
     Require(pad.Stats().disconnects == 1,
             "disconnect count was not recorded");
-    std::cout << "PASS: pad per-index state, deadzone, disconnect and vibration isolation\n";
+    std::cout << "PASS: pad per-index state, touch/lightbar isolation, session info and vibration\n";
 }
 
 } // namespace

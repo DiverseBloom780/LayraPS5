@@ -180,6 +180,9 @@ private:
     SDL_Window* window_ = nullptr;
     SDL_Renderer* renderer_ = nullptr;
     SDL_Gamepad* gamepad_ = nullptr;
+    std::array<uint8_t, 2> touchContactIds_{};
+    std::array<bool, 2> touchContactActive_{};
+    uint8_t nextTouchContactId_ = 1;
     SDL_AudioStream* audioStream_ = nullptr;
     std::mutex audioMutex_;
     bool sdlInitialized_ = false;
