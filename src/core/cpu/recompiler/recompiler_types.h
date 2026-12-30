@@ -106,6 +106,7 @@ enum class GuestOpcode : uint8_t {
     Fence,
     Cpuid,
     Rdtsc,
+    Rdtscp,
     Xgetbv,
     Xsetbv,
     Xsave,
@@ -315,6 +316,9 @@ struct GuestOperand {
     bool hasBase = false;
     bool hasIndex = false;
     bool ripRelative = false;
+    /// 0x67 address-size override: the effective address is computed modulo
+    /// 2^32 and then zero-extended to 64 bits.
+    bool address32 = false;
     /// AH/BH/CH/DH select bits 15:8 of the mapped GPR.
     bool highByte = false;
 };

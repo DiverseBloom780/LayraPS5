@@ -22,6 +22,7 @@
 #include <intrin.h>
 #elif defined(__GNUC__)
 #include <cpuid.h>
+#include <x86intrin.h>
 #endif
 
 namespace Layra::Core::Cpu::Recompiler {
@@ -117,12 +118,26 @@ Gp WidthReg(const Gp& reg, unsigned bits) {
 
 uint64_t CalculateEffectiveAddress(const ExecutionState* state, const DecodedInstruction* ins,
                                    const GuestOperand& mem, bool applySegment) {
-    // x86-64 effective-address arithmetic wraps modulo 2^64. Unsigned
-    // arithmetic gives that behavior without signed-overflow undefined behavior.
-    uint64_t address = mem.ripRelative ? ins->nextAddress :
-        (mem.hasBase ? state->gpr[mem.reg] : 0);
-    if (mem.hasIndex) address += state->gpr[mem.index] * static_cast<uint64_t>(mem.scale);
-    address += static_cast<uint64_t>(mem.displacement);
+    // x86-64 effective-address arithmetic wraps modulo 2^64; a 0x67
+    // address-size override computes in 32 bits and zero-extends the result.
+    // Unsigned arithmetic gives that behavior without signed-overflow UB.
+    uint64_t address = 0;
+    if (mem.address32) {
+        uint32_t narrow = mem.ripRelative
+            ? static_cast<uint32_t>(ins->nextAddress)
+            : (mem.hasBase ? static_cast<uint32_t>(state->gpr[mem.reg]) : 0u);
+        if (mem.hasIndex) {
+            narrow += static_cast<uint32_t>(state->gpr[mem.index]) *
+                static_cast<uint32_t>(mem.scale);
+        }
+        narrow += static_cast<uint32_t>(mem.displacement);
+        address = narrow;
+    } else {
+        address = mem.ripRelative ? ins->nextAddress :
+            (mem.hasBase ? state->gpr[mem.reg] : 0);
+        if (mem.hasIndex) address += state->gpr[mem.index] * static_cast<uint64_t>(mem.scale);
+        address += static_cast<uint64_t>(mem.displacement);
+    }
     if (applySegment && mem.segment == Segment::Fs) address += state->context->fsBase;
     if (applySegment && mem.segment == Segment::Gs) address += state->context->gsBase;
     return address;
@@ -1366,6 +1381,21 @@ bool ExecuteRdtsc(ExecutionState* state, const DecodedInstruction* ins) {
     const uint64_t timestamp = __rdtsc();
     state->gpr[0] = timestamp & 0xFFFFFFFFULL;
     state->gpr[2] = timestamp >> 32;
+    state->rip = ins->nextAddress;
+    return true;
+}
+
+bool ExecuteRdtscp(ExecutionState* state, const DecodedInstruction* ins) {
+    unsigned int auxiliary = 0;
+#if defined(_MSC_VER)
+    const uint64_t timestamp = __rdtscp(&auxiliary);
+#else
+    const uint64_t timestamp = __builtin_ia32_rdtscp(&auxiliary);
+#endif
+    // RDTSCP writes EAX, EDX and ECX; 32-bit GPR writes zero-extend.
+    state->gpr[0] = timestamp & 0xFFFFFFFFULL;
+    state->gpr[2] = timestamp >> 32;
+    state->gpr[1] = auxiliary;
     state->rip = ins->nextAddress;
     return true;
 }
@@ -2673,24 +2703,38 @@ void SaveFlags(Assembler& a, uint64_t mask) {
 /// FS/GS bases. `scratch` must differ from `destination`.
 void EmitEffectiveAddress(Assembler& a, const DecodedInstruction& ins,
                           const GuestOperand& mem, const Gp& destination, const Gp& scratch) {
+    const bool address32 = mem.address32;
     if (mem.ripRelative) {
         a.mov(destination, imm(ins.nextAddress));
     } else if (mem.hasBase) {
-        a.mov(destination, ptr(r12, GprOffset(mem.reg)));
+        if (address32) a.mov(destination.r32(), ptr(r12, GprOffset(mem.reg)));
+        else a.mov(destination, ptr(r12, GprOffset(mem.reg)));
     } else {
         a.xor_(destination.r32(), destination.r32()); // 32-bit form zero-extends
     }
     if (mem.hasIndex) {
-        a.mov(scratch, ptr(r12, GprOffset(mem.index)));
-        if (mem.scale == 1) {
-            a.add(destination, scratch);
+        if (address32) {
+            a.mov(scratch.r32(), ptr(r12, GprOffset(mem.index)));
+            if (mem.scale != 1) {
+                a.imul(scratch.r32(), scratch.r32(), imm(static_cast<int32_t>(mem.scale)));
+            }
+            a.add(destination.r32(), scratch.r32());
         } else {
-            a.imul(scratch, scratch, imm(static_cast<int32_t>(mem.scale)));
-            a.add(destination, scratch);
+            a.mov(scratch, ptr(r12, GprOffset(mem.index)));
+            if (mem.scale == 1) {
+                a.add(destination, scratch);
+            } else {
+                a.imul(scratch, scratch, imm(static_cast<int32_t>(mem.scale)));
+                a.add(destination, scratch);
+            }
         }
     }
     if (mem.displacement != 0) {
-        if (mem.displacement >= INT32_MIN && mem.displacement <= INT32_MAX) {
+        if (address32) {
+            // 32-bit effective-address arithmetic wraps modulo 2^32.
+            a.add(destination.r32(), imm(static_cast<int32_t>(
+                static_cast<uint32_t>(mem.displacement))));
+        } else if (mem.displacement >= INT32_MIN && mem.displacement <= INT32_MAX) {
             a.add(destination, imm(static_cast<int32_t>(mem.displacement)));
         } else {
             a.mov(scratch, imm(static_cast<uint64_t>(mem.displacement)));
@@ -4317,6 +4361,10 @@ bool EmitOne(Assembler& a, const DecodedInstruction& ins, std::string& error) {
     }
     case GuestOpcode::Rdtsc: {
         EmitCheckedHelper(a, &ExecuteRdtsc, ins);
+        return true;
+    }
+    case GuestOpcode::Rdtscp: {
+        EmitCheckedHelper(a, &ExecuteRdtscp, ins);
         return true;
     }
     case GuestOpcode::Xgetbv: {

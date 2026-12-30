@@ -13,6 +13,7 @@
 #include "../../libs/kernel/runtime_compat_exports.h"
 #include "../../libs/libc_internal/libc_internal_exports.h"
 #include "../../libs/stubs/game_service_stubs.h"
+#include "../../libs/system_service/system_service_exports.h"
 #include "../../libs/video_out/video_out_exports.h"
 #include "../../libs/agc/agc_exports.h"
 #include "../../libs/audio/audio_out_exports.h"
@@ -237,6 +238,7 @@ std::shared_ptr<LayraRuntime> LayraRuntime::CreateDefault(RuntimeOptions options
     Libs::Kernel::KernelFileExports::RegisterExports(*mm, guestFs);
     Libs::LibcInternal::LibcInternalExports::RegisterExports(*mm);
     Libs::Stubs::GameServiceStubs::RegisterExports(*mm);
+    Libs::SystemService::SystemServiceExports::RegisterExports(*mm);
     // VideoOut, AudioOut and Pad are registered because their guest ABI and
     // service paths are covered by focused tests; GNM and stdio remain
     // withheld.

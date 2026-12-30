@@ -734,6 +734,7 @@ if(BUILD_TESTING)
         src/hle/guest_thread_execution.cpp
     src/hle/guest_exception_handlers.cpp
         src/libs/stubs/game_service_stubs.cpp
+        src/libs/system_service/system_service_exports.cpp
         src/libs/video_out/video_out_exports.cpp
         src/libs/agc/agc_exports.cpp
         src/logging/log.cpp

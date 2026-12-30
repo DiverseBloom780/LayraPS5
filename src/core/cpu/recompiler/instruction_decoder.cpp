@@ -618,6 +618,7 @@ bool MapOpcode(ZydisMnemonic mnemonic, GuestOpcode& opcode, Condition& condition
     case ZYDIS_MNEMONIC_PAUSE: opcode = GuestOpcode::Fence; return true;
     case ZYDIS_MNEMONIC_CPUID: opcode = GuestOpcode::Cpuid; return true;
     case ZYDIS_MNEMONIC_RDTSC: opcode = GuestOpcode::Rdtsc; return true;
+    case ZYDIS_MNEMONIC_RDTSCP: opcode = GuestOpcode::Rdtscp; return true;
     case ZYDIS_MNEMONIC_XGETBV: opcode = GuestOpcode::Xgetbv; return true;
     case ZYDIS_MNEMONIC_XSETBV: opcode = GuestOpcode::Xsetbv; return true;
     case ZYDIS_MNEMONIC_XSAVE:
@@ -1488,10 +1489,11 @@ bool ConvertOperand(const ZydisDecodedInstruction& ins,
         return true;
     case ZYDIS_OPERAND_TYPE_MEMORY: {
         target.kind = OperandKind::Memory;
-        if (ins.address_width != 64) {
-            error = "Only 64-bit guest memory addressing is supported.";
+        if (ins.address_width != 64 && ins.address_width != 32) {
+            error = "Only 32-bit and 64-bit guest memory addressing is supported.";
             return false;
         }
+        target.address32 = ins.address_width == 32;
         target.displacement = source.mem.disp.has_displacement ? source.mem.disp.value : 0;
         target.scale = source.mem.scale ? source.mem.scale : 1;
         if (target.scale != 1 && target.scale != 2 && target.scale != 4 && target.scale != 8) {

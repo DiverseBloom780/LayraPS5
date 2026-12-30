@@ -10,8 +10,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <limits>
+#include <mutex>
 #include <new>
 #include <stdexcept>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace Layra::Libs::Kernel {
@@ -52,6 +55,37 @@ bool ReadGuestPath(CpuContext& ctx, uint64_t address, std::string& path) {
     // A full-capacity result without a terminator was truncated at the guest
     // path limit; never let a shortened path alias another file.
     return path.size() < 4096;
+}
+
+constexpr uint32_t kAprInvalidFileId = 0xFFFFFFFFu;
+constexpr uint64_t kAprMaxPaths = 1024;
+
+/// Synthetic APR file ids: SharpEmu's AmprFileRegistry hands out a stable id
+/// per resolved guest path. Layra has no other APR consumer yet, so the id is
+/// only required to be stable and non-sentinel for this resolved path.
+std::mutex& AprFileIdMutex() {
+    static std::mutex value;
+    return value;
+}
+
+std::unordered_map<std::string, uint32_t>& AprFileIds() {
+    static std::unordered_map<std::string, uint32_t> value;
+    return value;
+}
+
+uint32_t& AprNextFileId() {
+    static uint32_t value = 1;
+    return value;
+}
+
+uint32_t RegisterAprPath(const std::string& guestPath) {
+    std::lock_guard<std::mutex> lock(AprFileIdMutex());
+    const auto [entry, inserted] = AprFileIds().emplace(guestPath, 0);
+    if (inserted) {
+        entry->second = AprNextFileId()++;
+        if (AprNextFileId() == 0) AprNextFileId() = 1;
+    }
+    return entry->second;
 }
 
 } // namespace
@@ -163,6 +197,11 @@ void KernelFileExports::RegisterExports(ModuleManager& manager,
         Generation::Gen4 | Generation::Gen5, unlink});
     manager.RegisterExport({"52NcYU9+lEo", "sceKernelRename", "libKernel",
         Generation::Gen4 | Generation::Gen5, rename});
+    const auto aprResolve = [fileSystem](CpuContext& ctx) {
+        return KernelAprResolveFilepathsToIdsAndFileSizes(ctx, *fileSystem);
+    };
+    manager.RegisterExport({"gEpBkcwxUjw", "sceKernelAprResolveFilepathsToIdsAndFileSizes",
+        "libKernel", Generation::Gen4 | Generation::Gen5, aprResolve});
 }
 
 int KernelFileExports::KernelOpen(CpuContext& ctx, GuestFileSystem& files) {
@@ -404,6 +443,80 @@ int KernelFileExports::KernelRename(CpuContext& ctx, GuestFileSystem& files) {
     int error = 0;
     if (!files.Rename(from, to, error)) return Fail(ctx, error ? error : EIO);
     return Succeed(ctx, 0);
+}
+
+int KernelFileExports::KernelAprResolveFilepathsToIdsAndFileSizes(CpuContext& ctx,
+                                                                   GuestFileSystem& files) {
+    // SharpEmu KernelMemoryCompatExports.cs shape: rdi = path list, rsi = count,
+    // rdx = ids, rcx = sizes, r8 = first failing index. Invalid arguments and
+    // guest memory faults return ORBIS_GEN2 error codes with guest errno; the
+    // first path that misses on the host stops the loop with -1 and ENOENT.
+    const uint64_t pathListAddress = ctx[CpuRegister::Rdi];
+    const uint64_t count = ctx[CpuRegister::Rsi];
+    const uint64_t idsAddress = ctx[CpuRegister::Rdx];
+    const uint64_t sizesAddress = ctx[CpuRegister::Rcx];
+    const uint64_t errorIndexAddress = ctx[CpuRegister::R8];
+    if (pathListAddress == 0 || count == 0 || sizesAddress == 0 || count > kAprMaxPaths) {
+        TryWriteGuestErrno(ctx, EINVAL);
+        return ctx.SetReturn(OrbisGen2Result::ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+    }
+    for (uint64_t index = 0; index < count; ++index) {
+        const uint32_t invalidId = kAprInvalidFileId;
+        if (idsAddress != 0 &&
+            !ctx.Memory().TryWrite(idsAddress + index * sizeof(uint32_t),
+                reinterpret_cast<const uint8_t*>(&invalidId), sizeof(invalidId))) {
+            TryWriteGuestErrno(ctx, EFAULT);
+            return ctx.SetReturn(OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+        }
+        uint64_t pathAddress = 0;
+        if (!ctx.TryReadUInt64(pathListAddress + index * sizeof(uint64_t), pathAddress)) {
+            TryWriteGuestErrno(ctx, EFAULT);
+            return ctx.SetReturn(OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+        }
+        std::string guestPath;
+        if (!ReadGuestPath(ctx, pathAddress, guestPath)) {
+            TryWriteGuestErrno(ctx, EFAULT);
+            return ctx.SetReturn(OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+        }
+        GuestStat stat{};
+        int statError = 0;
+        if (!files.Stat(guestPath, stat, statError)) {
+            const uint64_t zeroSize = 0;
+            if (!ctx.Memory().TryWrite(sizesAddress + index * sizeof(uint64_t),
+                    reinterpret_cast<const uint8_t*>(&zeroSize), sizeof(zeroSize))) {
+                TryWriteGuestErrno(ctx, EFAULT);
+                return ctx.SetReturn(OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+            }
+            const uint32_t failedIndex = static_cast<uint32_t>(index);
+            if (errorIndexAddress != 0 &&
+                !ctx.Memory().TryWrite(errorIndexAddress,
+                    reinterpret_cast<const uint8_t*>(&failedIndex), sizeof(failedIndex))) {
+                TryWriteGuestErrno(ctx, EFAULT);
+                return ctx.SetReturn(OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+            }
+            TryWriteGuestErrno(ctx, ENOENT);
+            ctx.SetReg(CpuRegister::Rax, kInvalidHandle);
+            return -1;
+        }
+        // SharpEmu guest stat modes: directory 0x41FF, regular file 0x81FF.
+        // Directories carry no file size in APR resolution.
+        const uint64_t fileSize = (stat.st_mode & 0x4000) != 0
+            ? 0 : static_cast<uint64_t>(stat.st_size);
+        const uint32_t fileId = RegisterAprPath(guestPath);
+        if (idsAddress != 0 &&
+            !ctx.Memory().TryWrite(idsAddress + index * sizeof(uint32_t),
+                reinterpret_cast<const uint8_t*>(&fileId), sizeof(fileId))) {
+            TryWriteGuestErrno(ctx, EFAULT);
+            return ctx.SetReturn(OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+        }
+        if (!ctx.Memory().TryWrite(sizesAddress + index * sizeof(uint64_t),
+                reinterpret_cast<const uint8_t*>(&fileSize), sizeof(fileSize))) {
+            TryWriteGuestErrno(ctx, EFAULT);
+            return ctx.SetReturn(OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+        }
+    }
+    ctx.SetReg(CpuRegister::Rax, 0);
+    return 0;
 }
 
 } // namespace Layra::Libs::Kernel

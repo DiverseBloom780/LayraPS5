@@ -577,10 +577,11 @@ bool IsSupportedForm(const DecodedInstruction& ins, std::string& why) {
         return false;
     case GuestOpcode::Cpuid:
     case GuestOpcode::Rdtsc:
+    case GuestOpcode::Rdtscp:
     case GuestOpcode::Xgetbv:
     case GuestOpcode::Xsetbv:
         if (ins.operandCount == 0) return true;
-        why = "CPUID/XGETBV/XSETBV take no explicit operands";
+        why = "CPUID/RDTSC/RDTSCP/XGETBV/XSETBV take no explicit operands";
         return false;
     case GuestOpcode::Xsave:
     case GuestOpcode::Xrstor:

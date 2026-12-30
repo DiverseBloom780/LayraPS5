@@ -6826,6 +6826,108 @@ void TestSystemOps() {
     }
 }
 
+void TestRdtscp() {
+    {
+        Fixture f;
+        f.WriteCode({0x0F,0x01,0xF9,0xC3}); // rdtscp; ret
+        f.context.SetReg(CpuRegister::Rax, 0xFFFFFFFFFFFFFFFFULL);
+        f.context.SetReg(CpuRegister::Rcx, 0xFFFFFFFFFFFFFFFFULL);
+        f.context.SetReg(CpuRegister::Rdx, 0xFFFFFFFFFFFFFFFFULL);
+        f.Run();
+        const uint64_t rax = f.context.GetReg(CpuRegister::Rax);
+        const uint64_t rcx = f.context.GetReg(CpuRegister::Rcx);
+        const uint64_t rdx = f.context.GetReg(CpuRegister::Rdx);
+        Require((rax != 0 || rdx != 0),
+                "RDTSCP did not return a timestamp in EDX:EAX");
+        Require(rax <= 0xFFFFFFFFULL && rdx <= 0xFFFFFFFFULL && rcx <= 0xFFFFFFFFULL,
+                "RDTSCP did not zero-extend EAX, EDX and ECX writes");
+        InstructionDecoder decoder;
+        DecodedInstruction ins;
+        std::string error;
+        Require(decoder.DecodeOne(*f.memory, kCode, ins, error) &&
+                ins.opcode == GuestOpcode::Rdtscp && ins.operandCount == 0 &&
+                ins.length == 3,
+            "RDTSCP did not decode as a three-byte operand-less operation: " + error);
+    }
+    {
+        Fixture f;
+        f.WriteCode({0x0F,0x01,0xF9,0xC3});
+        f.context.SetReg(CpuRegister::Rcx, 0x1234567800000000ULL);
+        f.Run();
+        Require(f.context.GetReg(CpuRegister::Rcx) <= 0xFFFFFFFFULL,
+                "RDTSCP kept the upper RCX bits instead of writing ECX");
+    }
+}
+
+void TestAddress32() {
+    // Exact reached encoding: 67 8d 81 ff fe fe fe = lea eax, [ecx-0x1010101].
+    {
+        Fixture f;
+        InstructionDecoder decoder;
+        DecodedInstruction ins;
+        std::string error;
+        f.WriteCode({0x67,0x8D,0x81,0xFF,0xFE,0xFE,0xFE, 0xC3});
+        Require(decoder.DecodeOne(*f.memory, kCode, ins, error),
+                "32-bit address-size LEA decode failed: " + error);
+        Require(ins.opcode == GuestOpcode::Lea && ins.operandCount == 2 &&
+                ins.operands[0].kind == OperandKind::Register &&
+                ins.operands[0].width == 32 &&
+                ins.operands[1].kind == OperandKind::Memory &&
+                ins.operands[1].address32 && ins.operands[1].hasBase &&
+                ins.operands[1].reg == 1 && !ins.operands[1].hasIndex,
+                "32-bit address-size LEA decoded wrong metadata");
+        f.context.SetReg(CpuRegister::Rcx, 0x1122334455667788ULL);
+        f.context.SetReg(CpuRegister::Rax, 0xFFFFFFFFFFFFFFFFULL);
+        f.Run();
+        Require(f.context.GetReg(CpuRegister::Rax) == 0x0000000054657687ULL,
+                "32-bit address-size LEA did not wrap and zero-extend the result");
+    }
+    {
+        Fixture f;
+        f.WriteCode({0x67,0x8D,0x81,0xFF,0xFE,0xFE,0xFE, 0xC3});
+        f.context.SetReg(CpuRegister::Rcx, 1);
+        f.context.SetReg(CpuRegister::Rax, 0);
+        f.Run();
+        Require(f.context.GetReg(CpuRegister::Rax) == 0x00000000FEFEFF00ULL,
+                "32-bit address-size LEA did not wrap a negative displacement");
+    }
+    // Emitted fast path: the fault address proves the 32-bit truncation.
+    {
+        Fixture f;
+        f.WriteCode({0x67,0x8B,0x01,0xC3}); // mov eax, dword ptr [ecx]; ret
+        f.context.SetReg(CpuRegister::Rcx, 0x11111111DEADBE00ULL);
+        HLE::OrbisGen2Result result{};
+        Require(f.backend.TryExecute(f.context, kCode, Generation::Gen5, {}, {}, {}, result),
+                "32-bit address-size load did not complete as a guest fault");
+        Require(result == HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT &&
+                f.backend.LastFaultAddress() == 0xDEADBE00ULL,
+                "32-bit address-size load did not truncate the effective address to 32 bits");
+    }
+    {
+        Fixture f;
+        f.WriteCode({0x67,0x8B,0x44,0x8B,0x08,0xC3}); // mov eax,[ebx+ecx*4+8]; ret
+        f.context.SetReg(CpuRegister::Rbx, 0x11111111FFFFFFF8ULL);
+        f.context.SetReg(CpuRegister::Rcx, 0x2222222200000004ULL);
+        HLE::OrbisGen2Result result{};
+        Require(f.backend.TryExecute(f.context, kCode, Generation::Gen5, {}, {}, {}, result),
+                "32-bit address-size scaled load did not complete as a guest fault");
+        Require(result == HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT &&
+                f.backend.LastFaultAddress() == 0x00000010ULL,
+                "32-bit address-size scaled load did not wrap modulo 2^32");
+    }
+    {
+        Fixture f;
+        f.WriteCode({0x67,0x89,0x01,0xC3}); // mov dword ptr [ecx], eax; ret
+        f.context.SetReg(CpuRegister::Rcx, 0x3333333377770000ULL);
+        HLE::OrbisGen2Result result{};
+        Require(f.backend.TryExecute(f.context, kCode, Generation::Gen5, {}, {}, {}, result),
+                "32-bit address-size store did not complete as a guest fault");
+        Require(result == HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT &&
+                f.backend.LastFaultAddress() == 0x77770000ULL,
+                "32-bit address-size store did not truncate the effective address to 32 bits");
+    }
+}
+
 void TestPrefetchNoOps() {
     struct Form {
         const char* name;
@@ -7451,6 +7553,8 @@ int main(int argc, char** argv) {
         else if (test == "mxcsr") TestMxcsr();
         else if (test == "atomics") { TestAtomics(); TestSystemOps(); }
         else if (test == "prefetch") TestPrefetchNoOps();
+        else if (test == "rdtscp") TestRdtscp();
+        else if (test == "addr32") TestAddress32();
         else if (test == "strings_compare") TestStringCompare();
         else if (test == "x87") TestX87();
         else return 2;

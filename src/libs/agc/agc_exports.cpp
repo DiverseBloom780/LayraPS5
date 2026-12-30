@@ -397,6 +397,31 @@ int DriverRegisterResource(CpuContext& ctx) {
     return kOk;
 }
 
+int DriverInitResourceRegistration(CpuContext& ctx) {
+    // SharpEmu AgcExports.DriverResources.cs: validate the registration memory
+    // range and owner capacity, reset resource state and return OK. Layra's
+    // driver state holds no resource table yet, so this records the first hit
+    // and returns success without writing guest memory.
+    const uint64_t memoryAddress = ctx[CpuRegister::Rdi];
+    const uint64_t memorySize = ctx[CpuRegister::Rsi];
+    const uint64_t ownerCount = ctx[CpuRegister::Rdx];
+    if (memoryAddress == 0 || memorySize == 0 || ownerCount == 0 ||
+        ownerCount > 0xFFFFFFFFULL) {
+        ctx.SetReturn(kInvalidArgument);
+        return kInvalidArgument;
+    }
+    const bool first = UpdateState([](State& state) {
+        return state.loggedFirst.insert("sceAgcDriverInitResourceRegistration").second;
+    });
+    if (first) {
+        LOG_INFO("AGC", "sceAgcDriverInitResourceRegistration hit: memory=" +
+            Hex(memoryAddress) + " bytes=" + Hex(memorySize) +
+            " owners=" + std::to_string(ownerCount) + " -> 0");
+    }
+    ctx.SetReturn(kOk);
+    return kOk;
+}
+
 // ---------------------------------------------------------------------------
 // Submission shapes: counted no-ops returning 0.
 // ---------------------------------------------------------------------------
@@ -661,6 +686,7 @@ void AgcExports::RegisterExports(HLE::ModuleManager& manager) {
         {"D9sr1xGUriE", "sceAgcCreatePrimState", "libSceAgc", &CreatePrimState},
         {"dbOlWdppb4o", "sceAgcCreateInterpolantMapping2", "libSceAgc", &CreateInterpolantMapping2},
         // Driver context registration (libSceAgcDriver).
+        {"F0Y42t-3e18", "sceAgcDriverInitResourceRegistration", "libSceAgcDriver", &DriverInitResourceRegistration},
         {"X-Nm5KLREeg", "sceAgcDriverRegisterOwner", "libSceAgcDriver", &DriverRegisterOwner},
         {"W5z4eZrjEas", "sceAgcDriverRegisterResource", "libSceAgcDriver", &DriverRegisterResource},
         // Submission shapes: counted no-ops.

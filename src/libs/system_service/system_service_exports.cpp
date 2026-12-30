@@ -11,8 +11,11 @@ using namespace HLE;
 #define REG_EXP(nid, name, lib, gen, func) manager.RegisterExport({nid, name, lib, gen, func})
 
 void SystemServiceExports::RegisterExports(ModuleManager& manager) {
-    (void)manager;
-    LOG_WARNING("SYS_SERVICE", "Exports withheld: NIDs, guest ABI, or backend behavior are not verified.");
+    // KytyPS5 libSystemService.cpp, SharpEmu SystemServiceExports.cs and
+    // shadPS4 aerolib.inl agree on this NID and zero return. Other candidates
+    // stay withheld because their NIDs or guest ABI are not verified.
+    REG_EXP("Vo5V8KAwCmk", "sceSystemServiceHideSplashScreen", "libSceSystemService",
+        Generation::Gen4 | Generation::Gen5, SystemServiceHideSplashScreen);
 }
 
 int SystemServiceExports::SystemServiceGetInitialUser(CpuContext& ctx) {

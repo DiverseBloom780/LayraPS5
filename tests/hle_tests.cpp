@@ -17,6 +17,7 @@
 #include "libs/kernel/runtime_compat_exports.h"
 #include "libs/libc_internal/libc_internal_exports.h"
 #include "libs/stubs/game_service_stubs.h"
+#include "libs/system_service/system_service_exports.h"
 #include "libs/video_out/video_out_exports.h"
 #include "libs/agc/agc_exports.h"
 #include "logging/log.h"
@@ -2325,7 +2326,7 @@ void TestAgcExports() {
 
     for (const char* nid : {"23LRUSvYu1M", "2JtWUUiYBXs", "wRbq6ZjNop4", "BfBDZGbti7A",
                              "f3dg2CSgRKY", "dolOmWH+huQ", "D9sr1xGUriE", "dbOlWdppb4o",
-                             "X-Nm5KLREeg", "W5z4eZrjEas", "UglJIZjGssM", "AhGvpITrf4M",
+                             "F0Y42t-3e18", "X-Nm5KLREeg", "W5z4eZrjEas", "UglJIZjGssM", "AhGvpITrf4M",
                              "gSRnr79F8tQ", "Yw0jKSqop+E", "B+aG9DUnTKA", "1q1titRBL6o",
                              "t1vNu082-jM", "k3GhuSNmBLU", "CtB+A9-VxO0", "j3EtxFkSIhQ",
                              "YUeqkyT7mEQ", "h9z6+0hEydk", "wr23dPKyWc0"}) {
@@ -2525,6 +2526,21 @@ void TestAgcExports() {
     stats = Libs::Agc::AgcExports::GetStats();
     Require(stats.releaseMemCalls == 1 && stats.labelsCompleted == 1,
         "release label completion was not counted");
+
+    // sceAgcDriverInitResourceRegistration validates its memory/owner args.
+    context.SetReg(HLE::CpuRegister::Rdi, 0x27B963020ULL);
+    context.SetReg(HLE::CpuRegister::Rsi, 0x200000);
+    context.SetReg(HLE::CpuRegister::Rdx, 0x20);
+    Require(invoke("F0Y42t-3e18") == 0,
+        "sceAgcDriverInitResourceRegistration failed for the PPSA03390 arguments");
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    Require(invoke("F0Y42t-3e18") == errorValue(invalidArgument),
+        "sceAgcDriverInitResourceRegistration accepted a null memory range");
+    context.SetReg(HLE::CpuRegister::Rdi, 0x27B963020ULL);
+    context.SetReg(HLE::CpuRegister::Rsi, 0x200000);
+    context.SetReg(HLE::CpuRegister::Rdx, 0);
+    Require(invoke("F0Y42t-3e18") == errorValue(invalidArgument),
+        "sceAgcDriverInitResourceRegistration accepted zero owners");
     Libs::Agc::AgcExports::ResetState();
 }
 
@@ -2997,8 +3013,160 @@ void TestKernelFileExports() {
     Require(invoke("E6ao34wPw+U") == static_cast<uint64_t>(-1) && readErrno() == ENOENT,
         "POSIX stat did not report ENOENT for a missing file");
 
+    // sceKernelAprResolveFilepathsToIdsAndFileSizes: resolves a mounted path
+    // to a synthetic stable id and the host file size.
+    const auto errorValue = [](int32_t code) {
+        return static_cast<uint64_t>(static_cast<int64_t>(code));
+    };
+    const uint64_t aprList = scratch + 0x500;
+    const uint64_t aprIds = scratch + 0x520;
+    const uint64_t aprSizes = scratch + 0x530;
+    const uint64_t aprErrorIndex = scratch + 0x540;
+    Require(memory->TryWrite(aprList,
+            reinterpret_cast<const uint8_t*>(&openPath), sizeof(openPath)),
+        "APR path list was not writable");
+    context.SetReg(HLE::CpuRegister::Rdi, aprList);
+    context.SetReg(HLE::CpuRegister::Rsi, 1);
+    context.SetReg(HLE::CpuRegister::Rdx, aprIds);
+    context.SetReg(HLE::CpuRegister::Rcx, aprSizes);
+    context.SetReg(HLE::CpuRegister::R8, aprErrorIndex);
+    Require(invoke("gEpBkcwxUjw") == 0, "APR resolve failed for an existing file");
+    uint32_t aprId = 0xFFFFFFFFu;
+    uint64_t aprSize = 0;
+    Require(memory->TryRead(aprIds, reinterpret_cast<uint8_t*>(&aprId), sizeof(aprId)) &&
+            aprId != 0xFFFFFFFFu,
+        "APR resolve did not return a file id");
+    Require(memory->TryRead(aprSizes, reinterpret_cast<uint8_t*>(&aprSize), sizeof(aprSize)) &&
+            aprSize == 5,
+        "APR resolve did not return the file size");
+    context.SetReg(HLE::CpuRegister::Rdi, aprList);
+    context.SetReg(HLE::CpuRegister::Rsi, 1);
+    context.SetReg(HLE::CpuRegister::Rdx, aprIds);
+    context.SetReg(HLE::CpuRegister::Rcx, aprSizes);
+    context.SetReg(HLE::CpuRegister::R8, aprErrorIndex);
+    Require(invoke("gEpBkcwxUjw") == 0, "APR resolve failed on the second call");
+    uint32_t secondAprId = 0;
+    Require(memory->TryRead(aprIds, reinterpret_cast<uint8_t*>(&secondAprId), sizeof(secondAprId)) &&
+            secondAprId == aprId,
+        "APR resolve did not keep a stable file id for the same path");
+    const uint64_t missingPathAddress = scratch + 0x140;
+    Require(memory->TryWrite(aprList,
+            reinterpret_cast<const uint8_t*>(&missingPathAddress), sizeof(missingPathAddress)),
+        "APR missing path list was not writable");
+    context.SetReg(HLE::CpuRegister::Rdi, aprList);
+    context.SetReg(HLE::CpuRegister::Rsi, 1);
+    context.SetReg(HLE::CpuRegister::Rdx, aprIds);
+    context.SetReg(HLE::CpuRegister::Rcx, aprSizes);
+    context.SetReg(HLE::CpuRegister::R8, aprErrorIndex);
+    Require(invoke("gEpBkcwxUjw") == static_cast<uint64_t>(-1) && readErrno() == ENOENT,
+        "APR resolve did not report ENOENT for a missing path");
+    uint64_t missingSize = 1;
+    uint32_t missingIndex = 0xFFFFFFFFu;
+    uint32_t missingId = 0;
+    Require(memory->TryRead(aprSizes, reinterpret_cast<uint8_t*>(&missingSize), sizeof(missingSize)) &&
+            missingSize == 0 &&
+            memory->TryRead(aprErrorIndex, reinterpret_cast<uint8_t*>(&missingIndex), sizeof(missingIndex)) &&
+            missingIndex == 0 &&
+            memory->TryRead(aprIds, reinterpret_cast<uint8_t*>(&missingId), sizeof(missingId)) &&
+            missingId == 0xFFFFFFFFu,
+        "APR resolve did not write the miss shape (sentinel id, zero size, index 0)");
+    context.SetReg(HLE::CpuRegister::Rdi, aprList);
+    context.SetReg(HLE::CpuRegister::Rsi, 0);
+    Require(invoke("gEpBkcwxUjw") == errorValue(static_cast<int32_t>(
+            HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_INVALID_ARGUMENT)) && readErrno() == EINVAL,
+        "APR resolve did not reject a zero path count");
+
     files->CloseHandles();
     fs::remove_all(root, ignored);
+}
+
+void TestAioAndNpExports() {
+    HLE::ModuleManager manager;
+    Libs::Kernel::RuntimeCompat::Register(manager);
+    auto memory = std::make_shared<Core::Memory::NativeVirtualMemory>();
+    constexpr uint64_t scratch = 0x23000000;
+    const auto flags = Core::Loader::ProgramHeaderFlags::Read |
+        Core::Loader::ProgramHeaderFlags::Write;
+    memory->Map(scratch, 0x4000, 0, nullptr, 0, flags);
+    HLE::CpuContext context(*memory, HLE::Generation::Gen5);
+    const auto invoke = [&](const char* nid) {
+        HLE::ExportedFunction function;
+        Require(manager.TryGetExport(nid, HLE::Generation::Gen5, function),
+            std::string("missing export ") + nid);
+        const auto result = HLE::InvokeHleHandler(function, context);
+        Require(!result.threw, std::string("export threw: ") + nid);
+        return result.guestRax;
+    };
+    const auto errorValue = [](int32_t code) {
+        return static_cast<uint64_t>(static_cast<int64_t>(code));
+    };
+    const uint64_t invalidArgument = errorValue(
+        static_cast<int32_t>(HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_INVALID_ARGUMENT));
+    const uint64_t memoryFault = errorValue(
+        static_cast<int32_t>(HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT));
+
+    // sceKernelAioInitializeParam zeroes the 0x3C-byte init block.
+    const uint64_t aioParam = scratch + 0x100;
+    uint8_t aioBytes[0x3C];
+    std::memset(aioBytes, 0xAA, sizeof(aioBytes));
+    Require(memory->TryWrite(aioParam, aioBytes, sizeof(aioBytes)),
+        "AIO parameter block was not writable");
+    context.SetReg(HLE::CpuRegister::Rdi, aioParam);
+    Require(invoke("nu4a0-arQis") == 0, "sceKernelAioInitializeParam failed");
+    bool aioZeroed = memory->TryRead(aioParam, aioBytes, sizeof(aioBytes));
+    for (const uint8_t byte : aioBytes) aioZeroed = aioZeroed && byte == 0;
+    Require(aioZeroed,
+        "sceKernelAioInitializeParam did not zero the 0x3C-byte init block");
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    Require(invoke("nu4a0-arQis") == invalidArgument,
+        "sceKernelAioInitializeParam accepted a null parameter");
+    context.SetReg(HLE::CpuRegister::Rdi, scratch + 0x8000);
+    Require(invoke("nu4a0-arQis") == memoryFault,
+        "sceKernelAioInitializeParam did not report an unwritable parameter");
+
+    // sceKernelAioInitializeImpl validates (param, size=0x3C).
+    context.SetReg(HLE::CpuRegister::Rdi, aioParam);
+    context.SetReg(HLE::CpuRegister::Rsi, 0x3C);
+    Require(invoke("vYU8P9Td2Zo") == 0,
+        "sceKernelAioInitializeImpl rejected the 0x3C-byte parameter size");
+    context.SetReg(HLE::CpuRegister::Rsi, 0x3B);
+    Require(invoke("vYU8P9Td2Zo") == invalidArgument,
+        "sceKernelAioInitializeImpl accepted a short parameter block");
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    context.SetReg(HLE::CpuRegister::Rsi, 0x3C);
+    Require(invoke("vYU8P9Td2Zo") == invalidArgument,
+        "sceKernelAioInitializeImpl accepted a null parameter");
+
+    // sceNpDeleteRequest forgets a recorded async result and returns 0.
+    context.SetReg(HLE::CpuRegister::Rdi, 1);
+    context.SetReg(HLE::CpuRegister::Rsi, 0x10000000);
+    Require(invoke("KfGZg2y73oM") != 0,
+        "sceNpCheckNpReachability unexpectedly succeeded for the delete fixture");
+    context.SetReg(HLE::CpuRegister::Rdi, 1);
+    Require(invoke("S7QTn72PrDw") == 0,
+        "sceNpDeleteRequest did not return success");
+    const uint64_t pollResult = scratch + 0x200;
+    context.SetReg(HLE::CpuRegister::Rdi, 1);
+    context.SetReg(HLE::CpuRegister::Rsi, pollResult);
+    Require(invoke("uqcPJLWL08M") == 0,
+        "sceNpPollAsync failed after request deletion");
+    int32_t storedResult = -1;
+    Require(memory->TryRead(pollResult, reinterpret_cast<uint8_t*>(&storedResult), sizeof(storedResult)) &&
+            storedResult == 0,
+        "sceNpDeleteRequest did not clear the stored async request result");
+}
+
+void TestSystemServiceExport() {
+    HLE::ModuleManager manager;
+    Libs::SystemService::SystemServiceExports::RegisterExports(manager);
+    auto memory = std::make_shared<Core::Memory::NativeVirtualMemory>();
+    HLE::CpuContext context(*memory, HLE::Generation::Gen5);
+    HLE::ExportedFunction function;
+    Require(manager.TryGetExport("Vo5V8KAwCmk", HLE::Generation::Gen5, function),
+        "sceSystemServiceHideSplashScreen (Vo5V8KAwCmk) was not registered");
+    const auto result = HLE::InvokeHleHandler(function, context);
+    Require(!result.threw && result.guestRax == 0,
+        "sceSystemServiceHideSplashScreen did not return 0");
 }
 
 void TestPthreadAttrGet() {
@@ -6560,6 +6728,8 @@ int main(int argc, char** argv) {
         if (selected == "all" || selected == "logging") TestLogRepeatSuppression();
         if (selected == "all" || selected == "abi") TestAbiAndGuestMemory();
         if (selected == "all" || selected == "exports") TestRegisteredExports();
+        if (selected == "all" || selected == "exports") TestAioAndNpExports();
+        if (selected == "all" || selected == "exports") TestSystemServiceExport();
         if (selected == "all" || selected == "exports") TestInitClusterHandlers();
         if (selected == "all" || selected == "exports") TestProcessStateReset();
         if (selected == "all" || selected == "exports") TestAgcExports();

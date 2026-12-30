@@ -1711,6 +1711,31 @@ inline int SaveDataInitialize3(CpuContext& ctx) {
     return 0;
 }
 
+inline int KernelAioInitializeParam(CpuContext& ctx) {
+    // SharpEmu KernelRuntimeCompatExports.cs: zero the 0x3C-byte init block.
+    // KytyPS5 KernelAioInitializeParam is a logging no-op returning void.
+    constexpr size_t kAioInitializeParamSize = 0x3C;
+    const uint64_t paramAddress = ctx[CpuRegister::Rdi];
+    if (paramAddress == 0)
+        return ctx.SetReturn(OrbisGen2Result::ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+    uint8_t zero[kAioInitializeParamSize]{};
+    if (!Detail::Write(ctx, paramAddress, zero, sizeof(zero)))
+        return ctx.SetReturn(OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    ctx.SetReg(CpuRegister::Rax, 0);
+    return 0;
+}
+
+inline int KernelAioInitializeImpl(CpuContext& ctx) {
+    // SharpEmu validates the 0x3C-byte parameter block; KytyPS5 returns OK.
+    constexpr int32_t kAioInitializeParamSize = 0x3C;
+    const uint64_t paramAddress = ctx[CpuRegister::Rdi];
+    const int32_t size = static_cast<int32_t>(ctx[CpuRegister::Rsi]);
+    if (paramAddress == 0 || size < kAioInitializeParamSize)
+        return ctx.SetReturn(OrbisGen2Result::ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+    ctx.SetReg(CpuRegister::Rax, 0);
+    return 0;
+}
+
 inline int RtcGetCurrentTick(CpuContext& ctx) {
     constexpr uint64_t kUnixEpochTicks = 0xDCBFFEFF2BC000ULL;
     constexpr int32_t kRtcErrorInvalidPointer = static_cast<int32_t>(0x80B50002u);
@@ -2551,6 +2576,20 @@ inline int NpPollAsync(CpuContext& ctx) {
     }
     if (!Detail::Write(ctx, resultAddress, &result, sizeof(result)))
         return ctx.SetReturn(OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    ctx.SetReg(CpuRegister::Rax, 0);
+    return 0;
+}
+
+inline int NpDeleteRequest(CpuContext& ctx) {
+    // SharpEmu NpManagerExports.cs: forget any stored async result and report
+    // success even for an unknown request id. KytyPS5 and shadPS4 return
+    // REQUEST_NOT_FOUND for ids they never created; the guest reaches this
+    // right after Layra's synthetic NpCreateAsyncRequest ids.
+    const int32_t requestId = static_cast<int32_t>(ctx[CpuRegister::Rdi]);
+    {
+        std::lock_guard<std::mutex> lock(NpRequestResultMutex());
+        NpRequestResults().erase(requestId);
+    }
     ctx.SetReg(CpuRegister::Rax, 0);
     return 0;
 }
@@ -6731,6 +6770,10 @@ inline void Register(ModuleManager& manager) {
     // NP signed-out/offline shapes.
     manager.RegisterExport({"eQH7nWPcAgc", "sceNpGetState", "libSceNpManager", gen, NpGetState});
     manager.RegisterExport({"JT+t00a3TxA", "sceNpGetAccountCountryA", "libSceNpManager", gen, NpGetAccountCountryA});
+    manager.RegisterExport({"S7QTn72PrDw", "sceNpDeleteRequest", "libSceNpManager", gen, NpDeleteRequest});
+    // Reached AIO init pair from PPSA07426 and PPSA02113.
+    manager.RegisterExport({"nu4a0-arQis", "sceKernelAioInitializeParam", "libKernel", gen, KernelAioInitializeParam});
+    manager.RegisterExport({"vYU8P9Td2Zo", "sceKernelAioInitializeImpl", "libKernel", gen, KernelAioInitializeImpl});
 }
 
 } // namespace Layra::Libs::Kernel::RuntimeCompat
