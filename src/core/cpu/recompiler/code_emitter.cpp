@@ -4411,6 +4411,18 @@ bool EmitOne(Assembler& a, const DecodedInstruction& ins, std::string& error) {
         // CWDE writes EAX, which zero-extends into RAX.
         EmitWriteGuestReg(a, 0, 32, rax);
         return true;
+    case GuestOpcode::Cdq:
+        EmitReadGuestReg(a, 0, rax);
+        a.cdq();
+        // CDQ writes EDX, which zero-extends into RDX.
+        EmitWriteGuestReg(a, 2, 32, rdx);
+        return true;
+    case GuestOpcode::Cwd:
+        EmitReadGuestReg(a, 0, rax);
+        a.cwd();
+        // CWD writes DX only and keeps the upper 48 bits of RDX.
+        EmitWriteGuestReg(a, 2, 16, rdx);
+        return true;
     case GuestOpcode::Cqo:
         EmitReadGuestReg(a, 0, rax);
         a.cqo();

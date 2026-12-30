@@ -1257,6 +1257,47 @@ void TestCwde() {
         Require(f.context.GetReg(CpuRegister::Rax) == 0x00000000FFFFDEF0ULL,
             "CWDE did not extend a negative AX word correctly");
     }
+    {
+        Fixture f;
+        f.context.SetReg(CpuRegister::Rdx, 0x1111111122222222ULL);
+        f.context.SetReg(CpuRegister::Rax, 0x1234567880000000ULL);
+        f.WriteCode({0x99, 0xC3}); // cdq; ret
+        f.Run();
+        Require(f.context.GetReg(CpuRegister::Rdx) == 0x00000000FFFFFFFFULL,
+            "CDQ did not sign-extend EAX into EDX and zero the upper half");
+        Require(f.context.GetReg(CpuRegister::Rax) == 0x1234567880000000ULL,
+            "CDQ changed RAX");
+        InstructionDecoder decoder;
+        DecodedInstruction ins;
+        std::string error;
+        Require(decoder.DecodeOne(*f.memory, kCode, ins, error) &&
+                ins.opcode == GuestOpcode::Cdq && ins.operandCount == 0 && ins.length == 1,
+            "CDQ did not decode as a one-byte operand-less operation: " + error);
+    }
+    {
+        Fixture f;
+        f.context.SetReg(CpuRegister::Rax, 0x0000000012345678ULL);
+        f.context.SetReg(CpuRegister::Rdx, 0xABABABABABABABABULL);
+        f.WriteCode({0x99, 0xC3}); // cdq; ret
+        f.Run();
+        Require(f.context.GetReg(CpuRegister::Rdx) == 0,
+            "CDQ did not clear EDX for a positive EAX and the upper half");
+    }
+    {
+        Fixture f;
+        f.context.SetReg(CpuRegister::Rax, 0x123456789ABCDEF0ULL);
+        f.context.SetReg(CpuRegister::Rdx, 0x1111222233330000ULL);
+        f.WriteCode({0x66,0x99,0xC3}); // cwd; ret
+        f.Run();
+        Require(f.context.GetReg(CpuRegister::Rdx) == 0x111122223333FFFFULL,
+            "CWD did not sign-extend AX into DX and keep the upper RDX bits");
+        InstructionDecoder decoder;
+        DecodedInstruction ins;
+        std::string error;
+        Require(decoder.DecodeOne(*f.memory, kCode, ins, error) &&
+                ins.opcode == GuestOpcode::Cwd && ins.operandCount == 0 && ins.length == 2,
+            "CWD did not decode as an operand-less operation: " + error);
+    }
 }
 
 void TestMovbe() {
@@ -5620,6 +5661,80 @@ void TestVexGaps() {
                 upperLow == Dwords(FloatBits(5.0f), FloatBits(6.0f)) &&
                 upperHigh == Dwords(FloatBits(7.0f), FloatBits(8.0f)),
                 "VCVTDQ2PS VEX.256 did not convert all eight lanes");
+    }
+    // vpmaxuw VEX.256 (exact PPSA02113 encoding; 0x75 carries VEX.L=1).
+    {
+        auto Words4 = [](uint16_t a, uint16_t b, uint16_t c, uint16_t d) {
+            return static_cast<uint64_t>(a) | (static_cast<uint64_t>(b) << 16) |
+                (static_cast<uint64_t>(c) << 32) | (static_cast<uint64_t>(d) << 48);
+        };
+        Fixture f;
+        InstructionDecoder decoder;
+        DecodedInstruction ins;
+        std::string error;
+        f.WriteCode({0xC4,0xE2,0x75,0x3E,0xD5}); // vpmaxuw ymm2,ymm1,ymm5
+        Require(decoder.DecodeOne(*f.memory, kCode, ins, error),
+                "vpmaxuw decode failed: " + error);
+        Require(ins.opcode == GuestOpcode::VectorMisc && ins.vex &&
+                ins.vectorMisc == VectorMiscOp::PMax && ins.vectorUnsigned &&
+                ins.vectorElementBits == 16 && ins.vectorWidth == 256 &&
+                ins.operandCount == 3 &&
+                ins.operands[0].kind == OperandKind::Ymm && ins.operands[0].reg == 2 &&
+                ins.operands[1].kind == OperandKind::Ymm && ins.operands[1].reg == 1 &&
+                ins.operands[2].kind == OperandKind::Ymm && ins.operands[2].reg == 5,
+                "vpmaxuw decoded wrong metadata");
+        f.context.SetXmmRegister(1, Words4(0x0001, 0xFFFF, 0x7FFF, 0x8000),
+            Words4(10, 20, 30, 40));
+        f.context.SetYmmUpper(1, Words4(50, 60, 70, 80),
+            Words4(0x8000, 0x7FFF, 0xFFFF, 0x0001));
+        f.context.SetXmmRegister(5, Words4(2, 1, 0x8000, 0x7FFF),
+            Words4(40, 30, 20, 10));
+        f.context.SetYmmUpper(5, Words4(80, 70, 60, 50),
+            Words4(0x7FFF, 0x8000, 0x0001, 0xFFFF));
+        f.context.SetXmmRegister(2, 0x1111111111111111ULL, 0x2222222222222222ULL);
+        f.context.SetYmmUpper(2, 0xAAAAAAAAAAAAAAAAULL, 0xBBBBBBBBBBBBBBBBULL);
+        f.WriteCode({0xC4,0xE2,0x75,0x3E,0xD5,0xC3}); // vpmaxuw ymm2,ymm1,ymm5; ret
+        f.Run();
+        uint64_t low = 0, high = 0, upperLow = 0, upperHigh = 0;
+        f.context.GetXmmRegister(2, low, high);
+        f.context.GetYmmUpper(2, upperLow, upperHigh);
+        Require(low == Words4(2, 0xFFFF, 0x8000, 0x8000) &&
+                high == Words4(40, 30, 30, 40) &&
+                upperLow == Words4(80, 70, 70, 80) &&
+                upperHigh == Words4(0x8000, 0x8000, 0xFFFF, 0xFFFF),
+                "VPMAXUW did not compute the unsigned 16-bit maximum across all lanes");
+    }
+    // vpminsd VEX.128 (exact PPSA07426 encoding).
+    {
+        Fixture f;
+        InstructionDecoder decoder;
+        DecodedInstruction ins;
+        std::string error;
+        f.WriteCode({0xC4,0xC2,0x79,0x39,0xC5}); // vpminsd xmm0,xmm0,xmm13
+        Require(decoder.DecodeOne(*f.memory, kCode, ins, error),
+                "vpminsd decode failed: " + error);
+        Require(ins.opcode == GuestOpcode::VectorMisc && ins.vex &&
+                ins.vectorMisc == VectorMiscOp::PMin && !ins.vectorUnsigned &&
+                ins.vectorElementBits == 32 && ins.vectorWidth == 128 &&
+                ins.operandCount == 3 &&
+                ins.operands[0].kind == OperandKind::Xmm && ins.operands[0].reg == 0 &&
+                ins.operands[1].kind == OperandKind::Xmm && ins.operands[1].reg == 0 &&
+                ins.operands[2].kind == OperandKind::Xmm && ins.operands[2].reg == 13,
+                "vpminsd decoded wrong metadata");
+        f.context.SetXmmRegister(0, Dwords(0xFFFFFFFBu, 10u),
+            Dwords(0x80000000u, 0x7FFFFFFFu));
+        f.context.SetXmmRegister(13, Dwords(3u, 0xFFFFFFECu),
+            Dwords(0xFFFFFFFFu, 0x7FFFFFFFu));
+        f.context.SetYmmUpper(0, 0xAAAAAAAAAAAAAAAAULL, 0xBBBBBBBBBBBBBBBBULL);
+        f.WriteCode({0xC4,0xC2,0x79,0x39,0xC5,0xC3}); // vpminsd xmm0,xmm0,xmm13; ret
+        f.Run();
+        uint64_t low = 0, high = 0, upperLow = 0, upperHigh = 0;
+        f.context.GetXmmRegister(0, low, high);
+        f.context.GetYmmUpper(0, upperLow, upperHigh);
+        Require(low == Dwords(0xFFFFFFFBu, 0xFFFFFFECu) &&
+                high == Dwords(0x80000000u, 0x7FFFFFFFu) &&
+                upperLow == 0 && upperHigh == 0,
+                "VPMINSD did not compute the signed 32-bit minimum or clear upper lanes");
     }
 }
 

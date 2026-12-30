@@ -1834,6 +1834,63 @@ inline int RtcGetTick(CpuContext& ctx) {
     return 0;
 }
 
+inline int RtcSetTick(CpuContext& ctx) {
+    // KytyPS5, shadPS4 and SharpEmu share this inverse conversion from
+    // microseconds since 0001-01-01 into the 16-byte calendar date. KytyPS5
+    // returns INVALID_VALUE when the converted year is outside 1..9999.
+    constexpr int32_t kRtcErrorInvalidPointer = static_cast<int32_t>(0x80B50002u);
+    constexpr int32_t kRtcErrorInvalidValue = static_cast<int32_t>(0x80B50003u);
+    const uint64_t timeAddress = ctx[CpuRegister::Rdi];
+    const uint64_t tickAddress = ctx[CpuRegister::Rsi];
+    if (timeAddress == 0 || tickAddress == 0) return ctx.SetReturn(kRtcErrorInvalidPointer);
+    uint64_t tick = 0;
+    if (!Detail::Read(ctx, tickAddress, &tick, sizeof(tick)))
+        return ctx.SetReturn(OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    uint64_t days = tick / 86400000000ull;
+    uint64_t usec = tick % 86400000000ull;
+    days += 307;
+    uint64_t j = (days << 2) - 1;
+    uint64_t ly = j / 146097;
+    j -= 146097 * ly;
+    uint64_t ld = j >> 2;
+    j = ((ld << 2) + 3) / 1461;
+    ld = (((ld << 2) + 7) - 1461 * j) >> 2;
+    uint64_t lm = (5 * ld - 3) / 153;
+    ld = (5 * ld + 2 - 153 * lm) / 5;
+    ly = 100 * ly + j;
+    if (lm < 10) {
+        lm += 3;
+    } else {
+        lm -= 9;
+        ly += 1;
+    }
+    if (ly == 0 || ly > 9999) return ctx.SetReturn(kRtcErrorInvalidValue);
+    struct RtcDateTime {
+        uint16_t year;
+        uint16_t month;
+        uint16_t day;
+        uint16_t hour;
+        uint16_t minute;
+        uint16_t second;
+        uint32_t microsecond;
+    };
+    static_assert(sizeof(RtcDateTime) == 16, "RTC date time must be 16 bytes");
+    RtcDateTime time{};
+    time.year = static_cast<uint16_t>(ly);
+    time.month = static_cast<uint16_t>(lm);
+    time.day = static_cast<uint16_t>(ld);
+    time.hour = static_cast<uint16_t>(usec / 3600000000ull);
+    usec %= 3600000000ull;
+    time.minute = static_cast<uint16_t>(usec / 60000000ull);
+    usec %= 60000000ull;
+    time.second = static_cast<uint16_t>(usec / 1000000ull);
+    time.microsecond = static_cast<uint32_t>(usec % 1000000ull);
+    if (!Detail::Write(ctx, timeAddress, &time, sizeof(time)))
+        return ctx.SetReturn(OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    ctx.SetReg(CpuRegister::Rax, 0);
+    return 0;
+}
+
 inline int UltInitialize(CpuContext& ctx) {
     // SharpEmu and KytyPS5 take no arguments and return 0; Wild Hearts passes
     // stale register values, so every argument register is ignored.
@@ -6669,6 +6726,7 @@ inline void Register(ModuleManager& manager) {
     manager.RegisterExport({"18B2NS1y9UU", "sceRtcGetCurrentTick", "libSceRtc", gen, RtcGetCurrentTick});
     manager.RegisterExport({"ZPD1YOKI+Kw", "sceRtcGetCurrentClockLocalTime", "libSceRtc", gen, RtcGetCurrentClockLocalTime});
     manager.RegisterExport({"8w-H19ip48I", "sceRtcGetTick", "libSceRtc", gen, RtcGetTick});
+    manager.RegisterExport({"ueega6v3GUw", "sceRtcSetTick", "libSceRtc", gen, RtcSetTick});
     manager.RegisterExport({"hZIg1EWGsHM", "sceUltInitialize", "libSceUlt", gen, UltInitialize});
     // NP signed-out/offline shapes.
     manager.RegisterExport({"eQH7nWPcAgc", "sceNpGetState", "libSceNpManager", gen, NpGetState});

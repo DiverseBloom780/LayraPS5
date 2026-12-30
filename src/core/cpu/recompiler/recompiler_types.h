@@ -141,6 +141,8 @@ enum class GuestOpcode : uint8_t {
     Leave,
     Cdqe,
     Cwde,
+    Cdq,
+    Cwd,
     Cqo,
     Trap,
     Int,

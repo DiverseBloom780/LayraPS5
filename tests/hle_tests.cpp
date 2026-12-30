@@ -1721,6 +1721,57 @@ void TestInitClusterHandlers() {
     Require(invoke("8w-H19ip48I") == errorValue(memoryFault),
         "sceRtcGetTick did not return memory fault for an unwritable tick pointer");
 
+    // sceRtcSetTick: KytyPS5, shadPS4 and SharpEmu share this inverse
+    // conversion from microseconds since 0001-01-01 into the 16-byte date.
+    const uint64_t rtcSetDate = scratch + 0x220;
+    const uint64_t rtcSetTick = scratch + 0x230;
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    context.SetReg(HLE::CpuRegister::Rsi, rtcSetTick);
+    Require(invoke("ueega6v3GUw") == errorValue(static_cast<int32_t>(0x80B50002u)),
+        "sceRtcSetTick(null time) did not return INVALID_POINTER");
+    context.SetReg(HLE::CpuRegister::Rdi, rtcSetDate);
+    context.SetReg(HLE::CpuRegister::Rsi, 0);
+    Require(invoke("ueega6v3GUw") == errorValue(static_cast<int32_t>(0x80B50002u)),
+        "sceRtcSetTick(null tick) did not return INVALID_POINTER");
+    writeU64(rtcSetTick, 0xDCBFFEFF2BC000ULL);
+    context.SetReg(HLE::CpuRegister::Rdi, rtcSetDate);
+    context.SetReg(HLE::CpuRegister::Rsi, rtcSetTick);
+    Require(invoke("ueega6v3GUw") == 0 &&
+            readU64(rtcSetDate) == (1970ULL | (1ULL << 16) | (1ULL << 32)) &&
+            readU64(rtcSetDate + 8) == 0,
+        "sceRtcSetTick did not convert the Unix epoch to 1970-01-01");
+    writeU64(rtcSetTick, 0xDCBFFEFF2BC000ULL + 86400000000ULL +
+        2ULL * 3600000000ULL + 3ULL * 60000000ULL + 4ULL * 1000000ULL + 500000ULL);
+    Require(invoke("ueega6v3GUw") == 0 &&
+            readU64(rtcSetDate) ==
+                (1970ULL | (1ULL << 16) | (2ULL << 32) | (2ULL << 48)) &&
+            readU64(rtcSetDate + 8) ==
+                (3ULL | (4ULL << 16) | (500000ULL << 32)),
+        "sceRtcSetTick did not split days, hours, minutes, seconds and microseconds");
+    writeRtcDate(2024, 2, 29, 23, 59, 59, 999999);
+    context.SetReg(HLE::CpuRegister::Rdi, rtcTickDate);
+    context.SetReg(HLE::CpuRegister::Rsi, rtcTickOut);
+    Require(invoke("8w-H19ip48I") == 0,
+        "sceRtcGetTick failed before the SetTick round trip");
+    writeU64(rtcSetTick, readU64(rtcTickOut));
+    context.SetReg(HLE::CpuRegister::Rdi, rtcSetDate);
+    context.SetReg(HLE::CpuRegister::Rsi, rtcSetTick);
+    Require(invoke("ueega6v3GUw") == 0 &&
+            readU64(rtcSetDate) ==
+                (2024ULL | (2ULL << 16) | (29ULL << 32) | (23ULL << 48)) &&
+            readU64(rtcSetDate + 8) ==
+                (59ULL | (59ULL << 16) | (999999ULL << 32)),
+        "sceRtcSetTick did not round-trip a leap-day timestamp");
+    context.SetReg(HLE::CpuRegister::Rdi, rtcSetDate);
+    context.SetReg(HLE::CpuRegister::Rsi, scratch + 0x8000);
+    Require(invoke("ueega6v3GUw") == errorValue(memoryFault),
+        "sceRtcSetTick did not return memory fault for an unreadable tick pointer");
+    writeU64(rtcSetTick, 0xDCBFFEFF2BC000ULL);
+    context.SetReg(HLE::CpuRegister::Rdi, scratch + 0x8000);
+    context.SetReg(HLE::CpuRegister::Rsi, rtcSetTick);
+    Require(invoke("ueega6v3GUw") == errorValue(memoryFault),
+        "sceRtcSetTick did not return memory fault for an unwritable date pointer");
+
     // CommonDialogInitialize: no arguments and idempotent.
     Require(invoke("uoUpLGNkygk") == 0 && invoke("uoUpLGNkygk") == 0,
         "CommonDialogInitialize was not idempotent");

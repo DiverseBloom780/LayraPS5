@@ -255,6 +255,8 @@ bool MapOpcode(ZydisMnemonic mnemonic, GuestOpcode& opcode, Condition& condition
     case ZYDIS_MNEMONIC_LEAVE: opcode = GuestOpcode::Leave; return true;
     case ZYDIS_MNEMONIC_CDQE: opcode = GuestOpcode::Cdqe; return true;
     case ZYDIS_MNEMONIC_CWDE: opcode = GuestOpcode::Cwde; return true;
+    case ZYDIS_MNEMONIC_CDQ: opcode = GuestOpcode::Cdq; return true;
+    case ZYDIS_MNEMONIC_CWD: opcode = GuestOpcode::Cwd; return true;
     case ZYDIS_MNEMONIC_CQO: opcode = GuestOpcode::Cqo; return true;
     case ZYDIS_MNEMONIC_SETO: opcode = GuestOpcode::Setcc; condition = Condition::Overflow; return true;
     case ZYDIS_MNEMONIC_SETNO: opcode = GuestOpcode::Setcc; condition = Condition::NoOverflow; return true;
@@ -709,16 +711,27 @@ bool MapOpcode(ZydisMnemonic mnemonic, GuestOpcode& opcode, Condition& condition
     case ZYDIS_MNEMONIC_VUNPCKLPD:
     case ZYDIS_MNEMONIC_VUNPCKHPD:
     case ZYDIS_MNEMONIC_PMINSB:
+    case ZYDIS_MNEMONIC_VPMINSB:
     case ZYDIS_MNEMONIC_PMINSW:
+    case ZYDIS_MNEMONIC_VPMINSW:
+    case ZYDIS_MNEMONIC_VPMINSD:
     case ZYDIS_MNEMONIC_PMINUB:
+    case ZYDIS_MNEMONIC_VPMINUB:
     case ZYDIS_MNEMONIC_PMINUW:
+    case ZYDIS_MNEMONIC_VPMINUW:
     case ZYDIS_MNEMONIC_PMINUD:
     case ZYDIS_MNEMONIC_VPMINUD:
     case ZYDIS_MNEMONIC_PMAXSB:
+    case ZYDIS_MNEMONIC_VPMAXSB:
     case ZYDIS_MNEMONIC_PMAXSW:
+    case ZYDIS_MNEMONIC_VPMAXSW:
+    case ZYDIS_MNEMONIC_VPMAXSD:
     case ZYDIS_MNEMONIC_PMAXUB:
+    case ZYDIS_MNEMONIC_VPMAXUB:
     case ZYDIS_MNEMONIC_PMAXUW:
+    case ZYDIS_MNEMONIC_VPMAXUW:
     case ZYDIS_MNEMONIC_PMAXUD:
+    case ZYDIS_MNEMONIC_VPMAXUD:
     case ZYDIS_MNEMONIC_PMOVSXBW:
     case ZYDIS_MNEMONIC_VPMOVSXBW:
     case ZYDIS_MNEMONIC_PMOVSXBD:
@@ -1067,13 +1080,19 @@ void ApplyVectorMetadata(ZydisMnemonic mnemonic, DecodedInstruction& decoded) {
     case ZYDIS_MNEMONIC_VUNPCKHPD:
         decoded.vectorMisc = VectorMiscOp::PunpackHigh; decoded.vectorElementBits = 64; break;
     case ZYDIS_MNEMONIC_PMINSB:
+    case ZYDIS_MNEMONIC_VPMINSB:
         decoded.vectorMisc = VectorMiscOp::PMin; decoded.vectorElementBits = 8; break;
     case ZYDIS_MNEMONIC_PMINSW:
+    case ZYDIS_MNEMONIC_VPMINSW:
         decoded.vectorMisc = VectorMiscOp::PMin; decoded.vectorElementBits = 16; break;
+    case ZYDIS_MNEMONIC_VPMINSD:
+        decoded.vectorMisc = VectorMiscOp::PMin; decoded.vectorElementBits = 32; break;
     case ZYDIS_MNEMONIC_PMINUB:
+    case ZYDIS_MNEMONIC_VPMINUB:
         decoded.vectorMisc = VectorMiscOp::PMin; decoded.vectorElementBits = 8;
         decoded.vectorUnsigned = true; break;
     case ZYDIS_MNEMONIC_PMINUW:
+    case ZYDIS_MNEMONIC_VPMINUW:
         decoded.vectorMisc = VectorMiscOp::PMin; decoded.vectorElementBits = 16;
         decoded.vectorUnsigned = true; break;
     case ZYDIS_MNEMONIC_PMINUD:
@@ -1081,16 +1100,23 @@ void ApplyVectorMetadata(ZydisMnemonic mnemonic, DecodedInstruction& decoded) {
         decoded.vectorMisc = VectorMiscOp::PMin; decoded.vectorElementBits = 32;
         decoded.vectorUnsigned = true; break;
     case ZYDIS_MNEMONIC_PMAXSB:
+    case ZYDIS_MNEMONIC_VPMAXSB:
         decoded.vectorMisc = VectorMiscOp::PMax; decoded.vectorElementBits = 8; break;
     case ZYDIS_MNEMONIC_PMAXSW:
+    case ZYDIS_MNEMONIC_VPMAXSW:
         decoded.vectorMisc = VectorMiscOp::PMax; decoded.vectorElementBits = 16; break;
+    case ZYDIS_MNEMONIC_VPMAXSD:
+        decoded.vectorMisc = VectorMiscOp::PMax; decoded.vectorElementBits = 32; break;
     case ZYDIS_MNEMONIC_PMAXUB:
+    case ZYDIS_MNEMONIC_VPMAXUB:
         decoded.vectorMisc = VectorMiscOp::PMax; decoded.vectorElementBits = 8;
         decoded.vectorUnsigned = true; break;
     case ZYDIS_MNEMONIC_PMAXUW:
+    case ZYDIS_MNEMONIC_VPMAXUW:
         decoded.vectorMisc = VectorMiscOp::PMax; decoded.vectorElementBits = 16;
         decoded.vectorUnsigned = true; break;
     case ZYDIS_MNEMONIC_PMAXUD:
+    case ZYDIS_MNEMONIC_VPMAXUD:
         decoded.vectorMisc = VectorMiscOp::PMax; decoded.vectorElementBits = 32;
         decoded.vectorUnsigned = true; break;
     case ZYDIS_MNEMONIC_PMOVSXBW:

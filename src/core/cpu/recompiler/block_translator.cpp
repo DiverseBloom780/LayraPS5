@@ -75,6 +75,8 @@ bool IsSupportedForm(const DecodedInstruction& ins, std::string& why) {
     case GuestOpcode::Leave:
     case GuestOpcode::Cdqe:
     case GuestOpcode::Cwde:
+    case GuestOpcode::Cdq:
+    case GuestOpcode::Cwd:
     case GuestOpcode::Cqo:
         if (ins.operandCount == 0) return true;
         why = "operand-less guest instruction reported operands"; return false;
