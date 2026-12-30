@@ -2508,8 +2508,16 @@ bool ExecuteStack(ExecutionState* state, const DecodedInstruction* ins) {
     const auto rspIndex = static_cast<unsigned>(HLE::CpuRegister::Rsp);
     const uint64_t oldRsp = state->gpr[rspIndex];
     if (ins->opcode == GuestOpcode::Push) {
-        const uint64_t value = operand.kind == OperandKind::Register
-            ? state->gpr[operand.reg] : operand.immediate;
+        uint64_t value = 0;
+        if (operand.kind == OperandKind::Register) {
+            value = state->gpr[operand.reg];
+        } else if (operand.kind == OperandKind::Memory) {
+            const uint64_t address = CalculateEffectiveAddress(state, ins, operand, true);
+            if (!LoadGuestValue(state, address, 64)) return false;
+            value = state->scratch;
+        } else {
+            value = operand.immediate;
+        }
         if (oldRsp < sizeof(uint64_t)) {
             state->faultAddress = oldRsp;
             state->memoryFault = true;

@@ -1131,8 +1131,8 @@ void TestInitClusterHandlers() {
     const int32_t sysmoduleInvalidValue = static_cast<int32_t>(0x805A1000u);
 
     // sceSysmoduleLoadModule: all 26 observed module IDs plus the two earlier
-    // baseline IDs succeed, unknown IDs still fail with NOT_FOUND, and known
-    // module exports exist as success stubs.
+    // baseline IDs succeed, unknown Gen5 IDs succeed as synthetic stubs like
+    // SharpEmu/KytyPS5, and known module exports exist as success stubs.
     for (uint64_t moduleId : {uint64_t{0x06}, uint64_t{0x07}, uint64_t{0x0b}, uint64_t{0x17},
                               uint64_t{0x19}, uint64_t{0x1a}, uint64_t{0x1b}, uint64_t{0x1c},
                               uint64_t{0x83}, uint64_t{0x88}, uint64_t{0x8e}, uint64_t{0x95},
@@ -1172,9 +1172,19 @@ void TestInitClusterHandlers() {
     context.SetReg(HLE::CpuRegister::Rdi, 0x07);
     Require(invoke("g8cM39EUZ6o") == 0,
         "sceSysmoduleLoadModule rejected libSceUlt (0x07)");
+    // Wild Hearts (PPSA07837) loads module ID 0x132, which is not in the
+    // PS4-era public table. SharpEmu and KytyPS5 accept unknown PS5 IDs as
+    // synthetic stubs instead of failing and letting the title abort.
+    context.SetReg(HLE::CpuRegister::Rdi, 0x132);
+    Require(invoke("g8cM39EUZ6o") == 0,
+        "sceSysmoduleLoadModule rejected PPSA07837 module ID 0x132");
+    Require(Core::Loader::ModuleRegistry::Instance().IsSysmoduleLoaded(0x132),
+        "sceSysmoduleLoadModule did not mark module 0x132 loaded");
     context.SetReg(HLE::CpuRegister::Rdi, 0x1234);
-    Require(invoke("g8cM39EUZ6o") == errorValue(notFound),
-        "sceSysmoduleLoadModule did not return NOT_FOUND for an unknown module ID");
+    Require(invoke("g8cM39EUZ6o") == 0,
+        "sceSysmoduleLoadModule did not accept an unknown Gen5 module ID");
+    Require(Core::Loader::ModuleRegistry::Instance().IsSysmoduleLoaded(0x1234),
+        "sceSysmoduleLoadModule did not mark an unknown Gen5 module loaded");
     // sceSysmoduleLoadModuleInternal (39iV5E1HoCk): AnyPS5 libSceSysmodule
     // Export.cpp returns SCE_SYSMODULE_ERROR_INVALID_VALUE for an empty index,
     // accepts internal bit-31 IDs and known public IDs, and rejects others.
@@ -1211,7 +1221,7 @@ void TestInitClusterHandlers() {
     context.SetReg(HLE::CpuRegister::Rdi, 0);
     Require(invoke("eR2bZFAAU0Q") == errorValue(sysmoduleInvalidValue),
         "sceSysmoduleUnloadModule accepted id 0");
-    context.SetReg(HLE::CpuRegister::Rdi, 0x1234);
+    context.SetReg(HLE::CpuRegister::Rdi, 0x4321);
     Require(invoke("eR2bZFAAU0Q") == errorValue(sysmoduleInvalidValue),
         "sceSysmoduleUnloadModule did not return INVALID_VALUE for an unknown id");
     Require(Core::Loader::ModuleRegistry::Instance().IsSysmoduleLoaded(0x83),

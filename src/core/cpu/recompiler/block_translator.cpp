@@ -80,9 +80,10 @@ bool IsSupportedForm(const DecodedInstruction& ins, std::string& why) {
         why = "operand-less guest instruction reported operands"; return false;
     case GuestOpcode::Push:
         if (ins.operandCount == 1 && IsRegister(ins.operands[0]) && ins.operands[0].width == 64) return true;
+        if (ins.operandCount == 1 && IsMemory(ins.operands[0]) && ins.operands[0].width == 64) return true;
         if (ins.operandCount == 1 && IsImmediate(ins.operands[0]) &&
             (ins.operands[0].width == 8 || ins.operands[0].width == 32)) return true;
-        why = "PUSH supports 64-bit registers and sign-extended 8/32-bit immediates only";
+        why = "PUSH supports 64-bit registers, 64-bit memory sources and sign-extended 8/32-bit immediates only";
         return false;
     case GuestOpcode::Pop:
         if (ins.operandCount == 1 && IsRegister(ins.operands[0]) && ins.operands[0].width == 64) return true;

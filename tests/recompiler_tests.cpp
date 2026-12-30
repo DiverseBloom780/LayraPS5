@@ -632,6 +632,40 @@ void TestStackOps() {
     }
     {
         Fixture f;
+        // push qword ptr [rip+disp32]; pop rax; ret (Hello Neighbor 2 and
+        // Werewolf Earthblood use this RIP-relative memory-source form).
+        const uint64_t source = kCode + 0x8000;
+        const uint32_t displacement = static_cast<uint32_t>(source - (kCode + 6));
+        const uint64_t value = 0x1122334455667788ULL;
+        f.WriteCode({0xFF, 0x35,
+            static_cast<uint8_t>(displacement),
+            static_cast<uint8_t>(displacement >> 8),
+            static_cast<uint8_t>(displacement >> 16),
+            static_cast<uint8_t>(displacement >> 24),
+            0x58, 0xC3});
+        Require(f.context.TryWriteUInt64(source, value),
+                "could not write the PUSH memory source");
+        const uint64_t initialRsp = f.context.GetReg(CpuRegister::Rsp);
+        f.Run();
+        Require(f.context.GetReg(CpuRegister::Rax) == value &&
+                f.context.GetReg(CpuRegister::Rsp) == initialRsp + 8,
+                "PUSH qword [rip+disp32] did not push the loaded memory value");
+    }
+    {
+        Fixture f;
+        const uint64_t initialRsp = f.context.GetReg(CpuRegister::Rsp);
+        f.WriteCode({0xFF, 0x33, 0xC3}); // push qword ptr [rbx]; ret
+        f.context.SetReg(CpuRegister::Rbx, 0x77700000ULL);
+        HLE::OrbisGen2Result result{};
+        Require(f.backend.TryExecute(f.context, kCode, Generation::Gen5, {}, {}, {}, result),
+                "faulting PUSH qword [rbx] did not return a guest memory fault result");
+        Require(result == HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT &&
+                f.context.GetReg(CpuRegister::Rsp) == initialRsp &&
+                f.backend.LastError().find("Checked guest memory access failed") != std::string::npos,
+                "faulting PUSH qword [rbx] modified RSP or lacked a clear memory fault");
+    }
+    {
+        Fixture f;
         // PUSH RSP writes the pre-decrement value; POP RAX observes it.
         f.WriteCode({0x54,0x58,0xC3});
         const uint64_t initialRsp = f.context.GetReg(CpuRegister::Rsp);
@@ -5044,6 +5078,36 @@ void TestVexGaps() {
         Require(low == Dwords(1u, 20u) && high == Dwords(3u, 4u) &&
                 upperLow == Dwords(5u, 6u) && upperHigh == Dwords(7u, 80u),
                 "VBLENDPS 256-bit imm8 lane selection was wrong");
+    }
+    // vblendpd VEX.256 register form (exact PPSA04610 encoding at 0x801079fb4).
+    {
+        Fixture f;
+        InstructionDecoder decoder;
+        DecodedInstruction ins;
+        std::string error;
+        f.WriteCode({0xC4,0xE3,0x7D,0x0D,0xC3,0x04, 0xC3}); // vblendpd ymm0,ymm0,ymm3,4; ret
+        Require(decoder.DecodeOne(*f.memory, kCode, ins, error),
+                "vblendpd decode failed: " + error);
+        Require(ins.opcode == GuestOpcode::VectorMisc && ins.vex &&
+                ins.vectorMisc == VectorMiscOp::Blend && ins.vectorElementBits == 64 &&
+                ins.operandCount == 4 &&
+                ins.operands[0].kind == OperandKind::Ymm && ins.operands[0].reg == 0 &&
+                ins.operands[1].kind == OperandKind::Ymm && ins.operands[1].reg == 0 &&
+                ins.operands[2].kind == OperandKind::Ymm && ins.operands[2].reg == 3 &&
+                ins.operands[3].kind == OperandKind::Immediate &&
+                ins.operands[3].immediate == 4,
+                "vblendpd decoded wrong metadata");
+        f.context.SetXmmRegister(0, 0x1111111111111111ULL, 0x2222222222222222ULL);
+        f.context.SetYmmUpper(0, 0x3333333333333333ULL, 0x4444444444444444ULL);
+        f.context.SetXmmRegister(3, 0xAAAAAAAAAAAAAAAAULL, 0xBBBBBBBBBBBBBBBBULL);
+        f.context.SetYmmUpper(3, 0xCCCCCCCCCCCCCCCCULL, 0xDDDDDDDDDDDDDDDDULL);
+        f.Run();
+        uint64_t low = 0, high = 0, upperLow = 0, upperHigh = 0;
+        f.context.GetXmmRegister(0, low, high);
+        f.context.GetYmmUpper(0, upperLow, upperHigh);
+        Require(low == 0x1111111111111111ULL && high == 0x2222222222222222ULL &&
+                upperLow == 0xCCCCCCCCCCCCCCCCULL && upperHigh == 0x4444444444444444ULL,
+                "VBLENDPD imm8 lane selection was wrong");
     }
     // vinsertf128 VEX.256 register form (exact PPSA07426 encoding).
     {

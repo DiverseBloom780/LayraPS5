@@ -1189,6 +1189,12 @@ int KernelExports::SysmoduleLoadModule(HLE::CpuContext& ctx) {
     (void)ctx.TryReadUInt64(ctx[HLE::CpuRegister::Rsp], caller);
     const char* moduleName = FindSysmoduleName(publicId);
     const bool known = moduleName != nullptr;
+    // SharpEmu and KytyPS5 accept unknown PS5 sysmodule IDs and register a
+    // synthetic module. PS5 titles request modules missing from the PS4-era
+    // public table (Wild Hearts PPSA07837 asks for 0x132). Keep PS4 unknown
+    // IDs strict to match shadPS4.
+    const bool synthetic = !known && ctx.TargetGeneration() == HLE::Generation::Gen5;
+    const bool accepted = known || synthetic;
     std::ostringstream message;
     message << "sceSysmoduleLoadModule hit (NID g8cM39EUZ6o): module_id=0x"
             << std::hex << publicId << " name=" << (known ? moduleName : "(unknown)")
@@ -1196,9 +1202,10 @@ int KernelExports::SysmoduleLoadModule(HLE::CpuContext& ctx) {
             << ctx[HLE::CpuRegister::Rdi] << "," << ctx[HLE::CpuRegister::Rsi] << ","
             << ctx[HLE::CpuRegister::Rdx] << "," << ctx[HLE::CpuRegister::Rcx] << ","
             << ctx[HLE::CpuRegister::R8] << "," << ctx[HLE::CpuRegister::R9]
-            << " caller=0x" << caller << (known ? " -> OK (stub)" : " -> NOT_FOUND");
+            << " caller=0x" << caller
+            << (known ? " -> OK (stub)" : synthetic ? " -> OK (synthetic stub)" : " -> NOT_FOUND");
     HLE::HleDiagnostics::WriteInfo(HLE::HleDiagnostic::ImportResolution, message.str());
-    if (known) {
+    if (accepted) {
         Core::Loader::ModuleRegistry::Instance().MarkSysmoduleLoaded(
             static_cast<int32_t>(publicId));
         ctx.SetReg(HLE::CpuRegister::Rax, 0);
