@@ -1770,6 +1770,70 @@ inline int RtcGetCurrentClockLocalTime(CpuContext& ctx) {
     return 0;
 }
 
+inline int RtcGetTick(CpuContext& ctx) {
+    // KytyPS5, shadPS4 and SharpEmu share this validation order and these
+    // error codes. SharpEmu/Kyty convert the 16-byte calendar date to
+    // microseconds since 0001-01-01 without modifying the input struct.
+    constexpr int32_t kRtcErrorInvalidPointer = static_cast<int32_t>(0x80B50002u);
+    constexpr int32_t kRtcErrorInvalidYear = static_cast<int32_t>(0x80B50008u);
+    constexpr int32_t kRtcErrorInvalidMonth = static_cast<int32_t>(0x80B50009u);
+    constexpr int32_t kRtcErrorInvalidDay = static_cast<int32_t>(0x80B5000Au);
+    constexpr int32_t kRtcErrorInvalidHour = static_cast<int32_t>(0x80B5000Bu);
+    constexpr int32_t kRtcErrorInvalidMinute = static_cast<int32_t>(0x80B5000Cu);
+    constexpr int32_t kRtcErrorInvalidSecond = static_cast<int32_t>(0x80B5000Du);
+    constexpr int32_t kRtcErrorInvalidMicrosecond = static_cast<int32_t>(0x80B5000Eu);
+    const uint64_t timeAddress = ctx[CpuRegister::Rdi];
+    const uint64_t tickAddress = ctx[CpuRegister::Rsi];
+    if (timeAddress == 0 || tickAddress == 0) return ctx.SetReturn(kRtcErrorInvalidPointer);
+    struct RtcDateTime {
+        uint16_t year;
+        uint16_t month;
+        uint16_t day;
+        uint16_t hour;
+        uint16_t minute;
+        uint16_t second;
+        uint32_t microsecond;
+    };
+    static_assert(sizeof(RtcDateTime) == 16, "RTC date time must be 16 bytes");
+    RtcDateTime time{};
+    if (!Detail::Read(ctx, timeAddress, &time, sizeof(time)))
+        return ctx.SetReturn(OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    if (time.year == 0 || time.year > 9999) return ctx.SetReturn(kRtcErrorInvalidYear);
+    if (time.month == 0 || time.month > 12) return ctx.SetReturn(kRtcErrorInvalidMonth);
+    static constexpr uint16_t kDaysInMonth[12] = {
+        31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    uint16_t maxDay = kDaysInMonth[time.month - 1];
+    const bool leap = time.year % 4 == 0 && (time.year % 100 != 0 || time.year % 400 == 0);
+    if (time.month == 2 && leap) maxDay = 29;
+    if (time.day == 0 || time.day > maxDay) return ctx.SetReturn(kRtcErrorInvalidDay);
+    if (time.hour >= 24) return ctx.SetReturn(kRtcErrorInvalidHour);
+    if (time.minute >= 60) return ctx.SetReturn(kRtcErrorInvalidMinute);
+    if (time.second >= 60) return ctx.SetReturn(kRtcErrorInvalidSecond);
+    if (time.microsecond >= 1000000) return ctx.SetReturn(kRtcErrorInvalidMicrosecond);
+    uint64_t year = time.year;
+    uint64_t month = time.month;
+    if (month > 2) {
+        month -= 3;
+    } else {
+        month += 9;
+        year -= 1;
+    }
+    const uint64_t century = year / 100;
+    const uint64_t yearOfCentury = year - 100 * century;
+    uint64_t days = ((146097ull * century) >> 2) +
+        ((1461ull * yearOfCentury) >> 2) + (153ull * month + 2ull) / 5ull + time.day;
+    days -= 307ull;
+    days *= 86400000000ull;
+    const uint64_t usec = static_cast<uint64_t>(time.hour) * 3600000000ull +
+        static_cast<uint64_t>(time.minute) * 60000000ull +
+        static_cast<uint64_t>(time.second) * 1000000ull + time.microsecond;
+    const uint64_t tick = days + usec;
+    if (!Detail::Write(ctx, tickAddress, &tick, sizeof(tick)))
+        return ctx.SetReturn(OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    ctx.SetReg(CpuRegister::Rax, 0);
+    return 0;
+}
+
 inline int UltInitialize(CpuContext& ctx) {
     // SharpEmu and KytyPS5 take no arguments and return 0; Wild Hearts passes
     // stale register values, so every argument register is ignored.
@@ -6604,6 +6668,7 @@ inline void Register(ModuleManager& manager) {
     manager.RegisterExport({"N-FSPA4S3nI", "sceAmprCommandBufferSetBuffer", "libSceAmpr", Generation::Gen5, AmprCommandBufferSetBuffer});
     manager.RegisterExport({"18B2NS1y9UU", "sceRtcGetCurrentTick", "libSceRtc", gen, RtcGetCurrentTick});
     manager.RegisterExport({"ZPD1YOKI+Kw", "sceRtcGetCurrentClockLocalTime", "libSceRtc", gen, RtcGetCurrentClockLocalTime});
+    manager.RegisterExport({"8w-H19ip48I", "sceRtcGetTick", "libSceRtc", gen, RtcGetTick});
     manager.RegisterExport({"hZIg1EWGsHM", "sceUltInitialize", "libSceUlt", gen, UltInitialize});
     // NP signed-out/offline shapes.
     manager.RegisterExport({"eQH7nWPcAgc", "sceNpGetState", "libSceNpManager", gen, NpGetState});

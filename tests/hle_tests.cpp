@@ -1668,6 +1668,59 @@ void TestInitClusterHandlers() {
     Require(invoke("ZPD1YOKI+Kw") == errorValue(memoryFault),
         "sceRtcGetCurrentClockLocalTime did not return memory fault for an unmapped pointer");
 
+    // sceRtcGetTick: KytyPS5, shadPS4 and SharpEmu validate the 16-byte
+    // calendar date with the shared RTC error codes and write microseconds
+    // since 0001-01-01. The Unix epoch equals 0xDCBFFEFF2BC000 ticks.
+    const uint64_t rtcTickDate = scratch + 0x1E0;
+    const uint64_t rtcTickOut = scratch + 0x1F0;
+    const auto writeRtcDate = [&](uint16_t year, uint16_t month, uint16_t day,
+                                  uint16_t hour, uint16_t minute, uint16_t second,
+                                  uint32_t microsecond) {
+        writeU64(rtcTickDate, static_cast<uint64_t>(year) |
+            (static_cast<uint64_t>(month) << 16) |
+            (static_cast<uint64_t>(day) << 32) |
+            (static_cast<uint64_t>(hour) << 48));
+        writeU64(rtcTickDate + 8, static_cast<uint64_t>(minute) |
+            (static_cast<uint64_t>(second) << 16) |
+            (static_cast<uint64_t>(microsecond) << 32));
+    };
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    context.SetReg(HLE::CpuRegister::Rsi, rtcTickOut);
+    Require(invoke("8w-H19ip48I") == errorValue(static_cast<int32_t>(0x80B50002u)),
+        "sceRtcGetTick(null time) did not return INVALID_POINTER");
+    context.SetReg(HLE::CpuRegister::Rdi, rtcTickDate);
+    context.SetReg(HLE::CpuRegister::Rsi, 0);
+    Require(invoke("8w-H19ip48I") == errorValue(static_cast<int32_t>(0x80B50002u)),
+        "sceRtcGetTick(null tick) did not return INVALID_POINTER");
+    writeRtcDate(1970, 1, 1, 0, 0, 0, 0);
+    context.SetReg(HLE::CpuRegister::Rdi, rtcTickDate);
+    context.SetReg(HLE::CpuRegister::Rsi, rtcTickOut);
+    Require(invoke("8w-H19ip48I") == 0 &&
+            readU64(rtcTickOut) == 0xDCBFFEFF2BC000ULL,
+        "sceRtcGetTick did not convert the Unix epoch to RTC ticks");
+    writeRtcDate(1970, 1, 1, 0, 0, 1, 500000);
+    Require(invoke("8w-H19ip48I") == 0 &&
+            readU64(rtcTickOut) == 0xDCBFFEFF2BC000ULL + 1500000ULL,
+        "sceRtcGetTick lost microseconds");
+    writeRtcDate(2024, 2, 29, 23, 59, 59, 999999);
+    Require(invoke("8w-H19ip48I") == 0,
+        "sceRtcGetTick rejected a valid leap day");
+    writeRtcDate(2024, 13, 1, 0, 0, 0, 0);
+    Require(invoke("8w-H19ip48I") == errorValue(static_cast<int32_t>(0x80B50009u)),
+        "sceRtcGetTick did not return INVALID_MONTH");
+    writeRtcDate(2023, 2, 29, 0, 0, 0, 0);
+    Require(invoke("8w-H19ip48I") == errorValue(static_cast<int32_t>(0x80B5000Au)),
+        "sceRtcGetTick did not return INVALID_DAY for a non-leap February 29");
+    context.SetReg(HLE::CpuRegister::Rdi, scratch + 0x8000);
+    context.SetReg(HLE::CpuRegister::Rsi, rtcTickOut);
+    Require(invoke("8w-H19ip48I") == errorValue(memoryFault),
+        "sceRtcGetTick did not return memory fault for an unreadable time pointer");
+    writeRtcDate(1970, 1, 1, 0, 0, 0, 0);
+    context.SetReg(HLE::CpuRegister::Rdi, rtcTickDate);
+    context.SetReg(HLE::CpuRegister::Rsi, scratch + 0x8000);
+    Require(invoke("8w-H19ip48I") == errorValue(memoryFault),
+        "sceRtcGetTick did not return memory fault for an unwritable tick pointer");
+
     // CommonDialogInitialize: no arguments and idempotent.
     Require(invoke("uoUpLGNkygk") == 0 && invoke("uoUpLGNkygk") == 0,
         "CommonDialogInitialize was not idempotent");
@@ -2135,6 +2188,35 @@ void TestInitClusterHandlers() {
     context.SetReg(HLE::CpuRegister::Rsi, 0x600000000000ULL);
     Require(invoke("8+s5BzZjxSg") == errorValue(memoryFault),
         "PthreadAttrGetaffinity accepted an unwritable mask pointer");
+
+    // scePthreadGetprio: SharpEmu validates the handle/output pointer and
+    // reports the stored per-thread priority (default 700); Layra records
+    // scePthreadSetprio values per handle.
+    const uint64_t pthreadPriorityOut = scratch + 0x200;
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    context.SetReg(HLE::CpuRegister::Rsi, pthreadPriorityOut);
+    Require(invoke("1tKyG7RlMJo") == errorValue(invalidArgument),
+        "scePthreadGetprio accepted a null thread handle");
+    context.SetReg(HLE::CpuRegister::Rdi, 0x1234);
+    context.SetReg(HLE::CpuRegister::Rsi, 0);
+    Require(invoke("1tKyG7RlMJo") == errorValue(invalidArgument),
+        "scePthreadGetprio accepted a null priority pointer");
+    writeI32(pthreadPriorityOut, 0);
+    context.SetReg(HLE::CpuRegister::Rdi, 0x1234);
+    context.SetReg(HLE::CpuRegister::Rsi, pthreadPriorityOut);
+    Require(invoke("1tKyG7RlMJo") == 0 && readU32(pthreadPriorityOut) == 700,
+        "scePthreadGetprio did not return the default priority 700");
+    context.SetReg(HLE::CpuRegister::Rdi, 0x1234);
+    context.SetReg(HLE::CpuRegister::Rsi, 651);
+    Require(invoke("W0Hpm2X0uPE") == 0, "scePthreadSetprio failed");
+    context.SetReg(HLE::CpuRegister::Rdi, 0x1234);
+    context.SetReg(HLE::CpuRegister::Rsi, pthreadPriorityOut);
+    Require(invoke("1tKyG7RlMJo") == 0 && readU32(pthreadPriorityOut) == 651,
+        "scePthreadGetprio did not return the stored priority");
+    context.SetReg(HLE::CpuRegister::Rdi, 0x1234);
+    context.SetReg(HLE::CpuRegister::Rsi, 0x600000000000ULL);
+    Require(invoke("1tKyG7RlMJo") == errorValue(memoryFault),
+        "scePthreadGetprio did not return memory fault for an unwritable pointer");
 }
 
 void TestAgcExports() {

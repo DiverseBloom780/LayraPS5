@@ -88,6 +88,7 @@ private:
     static int PthreadCreate(HLE::CpuContext& ctx);
     static int PthreadCreateNameNp(HLE::CpuContext& ctx);
     static int PthreadSetprio(HLE::CpuContext& ctx);
+    static int PthreadGetprio(HLE::CpuContext& ctx);
     static int PthreadSetaffinity(HLE::CpuContext& ctx);
     static int Dlsym(HLE::CpuContext& ctx);
     static int StartPthread(HLE::CpuContext& ctx, uint64_t nameAddress);

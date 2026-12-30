@@ -536,6 +536,10 @@ bool MapOpcode(ZydisMnemonic mnemonic, GuestOpcode& opcode, Condition& condition
     case ZYDIS_MNEMONIC_VCVTTSS2SI: opcode = GuestOpcode::Cvttss2si; return true;
     case ZYDIS_MNEMONIC_CVTTSD2SI:
     case ZYDIS_MNEMONIC_VCVTTSD2SI: opcode = GuestOpcode::Cvttsd2si; return true;
+    case ZYDIS_MNEMONIC_CVTSS2SI:
+    case ZYDIS_MNEMONIC_VCVTSS2SI: opcode = GuestOpcode::Cvtss2si; return true;
+    case ZYDIS_MNEMONIC_CVTSD2SI:
+    case ZYDIS_MNEMONIC_VCVTSD2SI: opcode = GuestOpcode::Cvtsd2si; return true;
     case ZYDIS_MNEMONIC_CVTSS2SD:
     case ZYDIS_MNEMONIC_VCVTSS2SD: opcode = GuestOpcode::Cvtss2sd; return true;
     case ZYDIS_MNEMONIC_CVTSD2SS:
@@ -550,8 +554,10 @@ bool MapOpcode(ZydisMnemonic mnemonic, GuestOpcode& opcode, Condition& condition
     case ZYDIS_MNEMONIC_VCVTPS2PD: opcode = GuestOpcode::Cvtps2pd; return true;
     case ZYDIS_MNEMONIC_CVTPD2PS:
     case ZYDIS_MNEMONIC_VCVTPD2PS: opcode = GuestOpcode::Cvtpd2ps; return true;
-    case ZYDIS_MNEMONIC_LDMXCSR: opcode = GuestOpcode::Ldmxcsr; return true;
-    case ZYDIS_MNEMONIC_STMXCSR: opcode = GuestOpcode::Stmxcsr; return true;
+    case ZYDIS_MNEMONIC_LDMXCSR:
+    case ZYDIS_MNEMONIC_VLDMXCSR: opcode = GuestOpcode::Ldmxcsr; return true;
+    case ZYDIS_MNEMONIC_STMXCSR:
+    case ZYDIS_MNEMONIC_VSTMXCSR: opcode = GuestOpcode::Stmxcsr; return true;
     case ZYDIS_MNEMONIC_MUL: opcode = GuestOpcode::Mul; return true;
     case ZYDIS_MNEMONIC_DIV: opcode = GuestOpcode::Div; return true;
     case ZYDIS_MNEMONIC_IDIV: opcode = GuestOpcode::Idiv; return true;

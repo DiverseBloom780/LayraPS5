@@ -860,6 +860,7 @@ void KernelExports::RegisterExports(HLE::ModuleManager& manager) {
     manager.RegisterExport({"6UgtwV+0zb4", "scePthreadCreate", "libKernel", Generation::Gen4 | Generation::Gen5, PthreadCreate});
     manager.RegisterExport({"Jmi+9w9u0E4", "pthread_create_name_np", "libKernel", Generation::Gen4 | Generation::Gen5, PthreadCreateNameNp});
     manager.RegisterExport({"W0Hpm2X0uPE", "scePthreadSetprio", "libKernel", Generation::Gen4 | Generation::Gen5, PthreadSetprio});
+    manager.RegisterExport({"1tKyG7RlMJo", "scePthreadGetprio", "libKernel", Generation::Gen4 | Generation::Gen5, PthreadGetprio});
     manager.RegisterExport({"bt3CTBKmGyI", "scePthreadSetaffinity", "libKernel", Generation::Gen4 | Generation::Gen5, PthreadSetaffinity});
     manager.RegisterExport({"LwG8g3niqwA", "sceKernelDlsym", "libKernel", Generation::Gen4 | Generation::Gen5, Dlsym});
     manager.RegisterExport({"wzvqT4UqKX8", "sceKernelLoadStartModule", "libKernel", Generation::Gen4 | Generation::Gen5, LoadStartModule});
@@ -1353,6 +1354,26 @@ int KernelExports::PthreadSetprio(HLE::CpuContext& ctx) {
     {
         std::lock_guard<std::mutex> lock(g_dynamicSymbolMutex);
         g_threadPriorities[handle] = priority;
+    }
+    return ReturnOk(ctx);
+}
+
+int KernelExports::PthreadGetprio(HLE::CpuContext& ctx) {
+    const uint64_t handle = ctx[HLE::CpuRegister::Rdi];
+    const uint64_t priorityAddress = ctx[HLE::CpuRegister::Rsi];
+    if (handle == 0 || priorityAddress == 0) {
+        return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+    }
+    // SharpEmu stores a per-thread priority with a default of 700; Layra
+    // records requested values in g_threadPriorities from scePthreadSetprio.
+    int32_t priority = 700;
+    {
+        std::lock_guard<std::mutex> lock(g_dynamicSymbolMutex);
+        const auto found = g_threadPriorities.find(handle);
+        if (found != g_threadPriorities.end()) priority = found->second;
+    }
+    if (!ctx.TryWriteUInt32(priorityAddress, static_cast<uint32_t>(priority))) {
+        return ReturnError(ctx, HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
     }
     return ReturnOk(ctx);
 }

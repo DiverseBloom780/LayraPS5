@@ -5488,6 +5488,139 @@ void TestVexGaps() {
         Require(low == 30 && high == 40 && upperLow == 10 && upperHigh == 20,
                 "VPERMPD memory source did not select the requested qwords");
     }
+    // vstmxcsr VEX.128 (exact PPSA04610 encoding).
+    {
+        Fixture f;
+        InstructionDecoder decoder;
+        DecodedInstruction ins;
+        std::string error;
+        f.WriteCode({0xC5,0xF8,0xAE,0x5D,0xF4}); // vstmxcsr [rbp-0xc]
+        Require(decoder.DecodeOne(*f.memory, kCode, ins, error),
+                "vstmxcsr decode failed: " + error);
+        Require(ins.opcode == GuestOpcode::Stmxcsr && ins.vex &&
+                ins.operandCount == 1 &&
+                ins.operands[0].kind == OperandKind::Memory &&
+                ins.operands[0].width == 32,
+                "vstmxcsr decoded wrong metadata");
+    }
+    {
+        Fixture f;
+        f.context.mxcsr = 0x7F80;
+        std::vector<uint8_t> code;
+        WriteU64Imm(code, 0xB8, kData + 0x200);
+        code.insert(code.end(), {0xC5,0xF8,0xAE,0x18, 0xC3}); // vstmxcsr [rax]; ret
+        f.WriteCode(code);
+        f.Run();
+        uint32_t stored = 0;
+        Require(f.context.TryReadUInt32(kData + 0x200, stored) && stored == 0x7F80,
+                "VSTMXCSR did not store the guest control word");
+        Require(f.context.mxcsr == 0x7F80,
+                "VSTMXCSR changed the guest MXCSR");
+    }
+    {
+        Fixture f;
+        f.context.mxcsr = 0x1F80;
+        Require(f.context.TryWriteUInt32(kData + 0x200, 0x5F80),
+                "could not write VLDMXCSR source");
+        std::vector<uint8_t> code;
+        WriteU64Imm(code, 0xB8, kData + 0x200);
+        code.insert(code.end(), {0xC5,0xF8,0xAE,0x10, 0xC3}); // vldmxcsr [rax]; ret
+        f.WriteCode(code);
+        f.Run();
+        Require(f.context.mxcsr == 0x5F80,
+                "VLDMXCSR did not load the guest MXCSR");
+    }
+    // vcvtss2si VEX.128 (exact PPSA07426/PPSA02113 encodings).
+    {
+        Fixture f;
+        InstructionDecoder decoder;
+        DecodedInstruction ins;
+        std::string error;
+        f.WriteCode({0xC5,0xFA,0x2D,0x1D,0x9A,0x27,0xF1,0x03});
+        Require(decoder.DecodeOne(*f.memory, kCode, ins, error),
+                "vcvtss2si decode failed: " + error);
+        Require(ins.opcode == GuestOpcode::Cvtss2si && ins.vex &&
+                ins.operandCount == 2 &&
+                ins.operands[0].kind == OperandKind::Register &&
+                ins.operands[0].width == 32 &&
+                ins.operands[1].kind == OperandKind::Memory &&
+                ins.operands[1].width == 32,
+                "vcvtss2si memory form decoded wrong metadata");
+        f.WriteCode({0xC5,0x7A,0x2D,0x2D,0xE1,0x7F,0x8A,0x02});
+        Require(decoder.DecodeOne(*f.memory, kCode, ins, error),
+                "vcvtss2si second decode failed: " + error);
+        Require(ins.opcode == GuestOpcode::Cvtss2si && ins.vex &&
+                ins.operandCount == 2 &&
+                ins.operands[0].kind == OperandKind::Register &&
+                ins.operands[0].width == 32 &&
+                ins.operands[1].kind == OperandKind::Memory &&
+                ins.operands[1].width == 32,
+                "vcvtss2si second memory form decoded wrong metadata");
+    }
+    {
+        Fixture f;
+        f.context.mxcsr = 0x1F80;
+        f.context.SetXmmRegister(1, FloatBits(2.5f), 0);
+        f.WriteCode({0xC5,0xFA,0x2D,0xC1, 0xC3}); // vcvtss2si eax,xmm1; ret
+        f.Run();
+        Require(static_cast<int32_t>(f.context.GetReg(CpuRegister::Rax)) == 2,
+                "VCVTSS2SI nearest-even 2.5 did not round to 2");
+    }
+    {
+        Fixture f;
+        f.context.mxcsr = 0x5F80; // guest round toward +infinity
+        f.context.SetXmmRegister(1, FloatBits(2.1f), 0);
+        f.WriteCode({0xC5,0xFA,0x2D,0xC1, 0xC3}); // vcvtss2si eax,xmm1; ret
+        f.Run();
+        Require(static_cast<int32_t>(f.context.GetReg(CpuRegister::Rax)) == 3,
+                "VCVTSS2SI did not apply the guest MXCSR rounding mode");
+    }
+    {
+        Fixture f;
+        f.context.mxcsr = 0x1F80;
+        Require(f.context.TryWriteUInt32(kData + 0x300, FloatBits(3.5f)),
+                "could not write VCVTSS2SI source");
+        f.context.SetReg(CpuRegister::Rcx, kData + 0x300);
+        f.WriteCode({0xC5,0xFA,0x2D,0x01, 0xC3}); // vcvtss2si eax,[rcx]; ret
+        f.Run();
+        Require(static_cast<int32_t>(f.context.GetReg(CpuRegister::Rax)) == 4,
+                "VCVTSS2SI memory source did not round 3.5 to 4");
+    }
+    {
+        Fixture f;
+        f.context.mxcsr = 0x1F80;
+        f.context.SetXmmRegister(1, DoubleBits(4.5), 0);
+        f.WriteCode({0xF2,0x48,0x0F,0x2D,0xC1, 0xC3}); // cvtsd2si rax,xmm1; ret
+        f.Run();
+        Require(f.context.GetReg(CpuRegister::Rax) == 4,
+                "CVTSD2SI did not round 4.5 to the nearest even value");
+    }
+    // vcvtdq2ps VEX.256 YMM (exact PPSA03016 encoding).
+    {
+        Fixture f;
+        InstructionDecoder decoder;
+        DecodedInstruction ins;
+        std::string error;
+        f.WriteCode({0xC4,0x41,0x7C,0x5B,0xD9, 0xC3}); // vcvtdq2ps ymm11,ymm9; ret
+        Require(decoder.DecodeOne(*f.memory, kCode, ins, error),
+                "vcvtdq2ps ymm decode failed: " + error);
+        Require(ins.opcode == GuestOpcode::Cvtdq2ps && ins.vex &&
+                ins.vectorWidth == 256 && ins.operandCount == 2 &&
+                ins.operands[0].kind == OperandKind::Ymm && ins.operands[0].reg == 11 &&
+                ins.operands[1].kind == OperandKind::Ymm && ins.operands[1].reg == 9,
+                "vcvtdq2ps ymm decoded wrong metadata");
+        f.context.SetXmmRegister(9, Dwords(1, 2), Dwords(3, 4));
+        f.context.SetYmmUpper(9, Dwords(5, 6), Dwords(7, 8));
+        f.Run();
+        uint64_t low = 0, high = 0, upperLow = 0, upperHigh = 0;
+        f.context.GetXmmRegister(11, low, high);
+        f.context.GetYmmUpper(11, upperLow, upperHigh);
+        Require(low == Dwords(FloatBits(1.0f), FloatBits(2.0f)) &&
+                high == Dwords(FloatBits(3.0f), FloatBits(4.0f)) &&
+                upperLow == Dwords(FloatBits(5.0f), FloatBits(6.0f)) &&
+                upperHigh == Dwords(FloatBits(7.0f), FloatBits(8.0f)),
+                "VCVTDQ2PS VEX.256 did not convert all eight lanes");
+    }
 }
 
 void TestBls() {

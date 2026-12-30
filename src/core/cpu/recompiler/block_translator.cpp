@@ -401,10 +401,15 @@ bool IsSupportedForm(const DecodedInstruction& ins, std::string& why) {
     case GuestOpcode::Cvtdq2ps:
     case GuestOpcode::Cvttps2dq:
     case GuestOpcode::Cvtps2dq:
-        if (ins.operandCount == 2 && IsXmm(ins.operands[0]) &&
-            (IsXmm(ins.operands[1]) ||
-             (IsMemory(ins.operands[1]) && ins.operands[1].width == 128))) return true;
-        why = "CVTDQ2PS/CVTTPS2DQ/CVTPS2DQ take an XMM register or 128-bit memory source";
+        if (ins.operandCount == 2) {
+            if (IsXmm(ins.operands[0]) &&
+                (IsXmm(ins.operands[1]) ||
+                 (IsMemory(ins.operands[1]) && ins.operands[1].width == 128))) return true;
+            if (ins.vex && IsYmm(ins.operands[0]) &&
+                (IsYmm(ins.operands[1]) ||
+                 (IsMemory(ins.operands[1]) && ins.operands[1].width == 256))) return true;
+        }
+        why = "CVTDQ2PS/CVTTPS2DQ/CVTPS2DQ take an XMM/YMM register or a matching 128/256-bit memory source";
         return false;
     case GuestOpcode::Cvtps2pd: {
         if (ins.operandCount == 2) {
@@ -448,11 +453,14 @@ bool IsSupportedForm(const DecodedInstruction& ins, std::string& why) {
         return false;
     case GuestOpcode::Cvttss2si:
     case GuestOpcode::Cvttsd2si:
+    case GuestOpcode::Cvtss2si:
+    case GuestOpcode::Cvtsd2si:
         if (ins.operandCount == 2 && IsRegister(ins.operands[0]) &&
             (ins.operands[0].width == 32 || ins.operands[0].width == 64) &&
             (IsXmm(ins.operands[1]) || (IsMemory(ins.operands[1]) &&
-             ins.operands[1].width == (ins.opcode == GuestOpcode::Cvttss2si ? 32 : 64)))) return true;
-        why = "CVTTSS2SI/CVTTSD2SI take an XMM or memory source and a GPR destination";
+             ins.operands[1].width == ((ins.opcode == GuestOpcode::Cvttss2si ||
+                 ins.opcode == GuestOpcode::Cvtss2si) ? 32 : 64)))) return true;
+        why = "CVTTSS2SI/CVTTSD2SI/CVTSS2SI/CVTSD2SI take an XMM or memory source and a GPR destination";
         return false;
     case GuestOpcode::Cvtss2sd:
     case GuestOpcode::Cvtsd2ss: {

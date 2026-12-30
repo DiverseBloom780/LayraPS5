@@ -3793,15 +3793,33 @@ bool EmitVectorConvert(Assembler& a, const DecodedInstruction& ins, std::string&
         return true;
     }
     case GuestOpcode::Cvttss2si:
-    case GuestOpcode::Cvttsd2si: {
-        EmitLoadVectorSource(a, ins, src, ins.opcode == GuestOpcode::Cvttss2si ? 32u : 64u);
+    case GuestOpcode::Cvttsd2si:
+    case GuestOpcode::Cvtss2si:
+    case GuestOpcode::Cvtsd2si: {
+        const bool single = ins.opcode == GuestOpcode::Cvttss2si ||
+            ins.opcode == GuestOpcode::Cvtss2si;
+        const bool truncate = ins.opcode == GuestOpcode::Cvttss2si ||
+            ins.opcode == GuestOpcode::Cvttsd2si;
+        EmitLoadVectorSource(a, ins, src, single ? 32u : 64u);
+        // The active host MXCSR carries the guest rounding mode, so the
+        // rounding forms use the host conversion directly. VEX destinations
+        // are GPRs, so no vector register state needs an upper-half clear.
         if (dst.width == 32) {
-            if (ins.opcode == GuestOpcode::Cvttss2si) a.cvttss2si(eax, xmm1);
-            else a.cvttsd2si(eax, xmm1);
-        } else if (ins.opcode == GuestOpcode::Cvttss2si) {
-            a.cvttss2si(rax, xmm1);
+            if (truncate) {
+                if (single) a.cvttss2si(eax, xmm1);
+                else a.cvttsd2si(eax, xmm1);
+            } else if (single) {
+                a.cvtss2si(eax, xmm1);
+            } else {
+                a.cvtsd2si(eax, xmm1);
+            }
+        } else if (truncate) {
+            if (single) a.cvttss2si(rax, xmm1);
+            else a.cvttsd2si(rax, xmm1);
+        } else if (single) {
+            a.cvtss2si(rax, xmm1);
         } else {
-            a.cvttsd2si(rax, xmm1);
+            a.cvtsd2si(rax, xmm1);
         }
         EmitWriteGuestReg(a, dst.reg, dst.width, rax);
         return true;
@@ -3834,11 +3852,21 @@ bool EmitVectorConvert(Assembler& a, const DecodedInstruction& ins, std::string&
     case GuestOpcode::Cvttps2dq:
     case GuestOpcode::Cvtps2dq:
         if (ins.vex) {
-            EmitVexLoadTo(a, ins, src, 128, xmm0, ymm0);
-            if (ins.opcode == GuestOpcode::Cvtdq2ps) a.vcvtdq2ps(xmm0, xmm0);
-            else if (ins.opcode == GuestOpcode::Cvttps2dq) a.vcvttps2dq(xmm0, xmm0);
-            else a.vcvtps2dq(xmm0, xmm0);
-            EmitVexStoreVector(a, dst.reg, 128);
+            const uint16_t width = dst.width;
+            const bool wide = width == 256;
+            EmitVexLoadTo(a, ins, src, width, xmm0, ymm0);
+            if (ins.opcode == GuestOpcode::Cvtdq2ps) {
+                if (wide) a.vcvtdq2ps(ymm0, ymm0);
+                else a.vcvtdq2ps(xmm0, xmm0);
+            } else if (ins.opcode == GuestOpcode::Cvttps2dq) {
+                if (wide) a.vcvttps2dq(ymm0, ymm0);
+                else a.vcvttps2dq(xmm0, xmm0);
+            } else if (wide) {
+                a.vcvtps2dq(ymm0, ymm0);
+            } else {
+                a.vcvtps2dq(xmm0, xmm0);
+            }
+            EmitVexStoreVector(a, dst.reg, width);
             return true;
         }
         EmitLoadVectorSource(a, ins, src, 128);
@@ -4222,15 +4250,22 @@ bool EmitOne(Assembler& a, const DecodedInstruction& ins, std::string& error) {
     case GuestOpcode::Cvtsi2sd:
     case GuestOpcode::Cvttss2si:
     case GuestOpcode::Cvttsd2si:
+    case GuestOpcode::Cvtss2si:
+    case GuestOpcode::Cvtsd2si:
     case GuestOpcode::Cvtss2sd:
     case GuestOpcode::Cvtsd2ss:
     case GuestOpcode::Cvtdq2ps:
     case GuestOpcode::Cvttps2dq:
+    case GuestOpcode::Cvtps2dq:
     case GuestOpcode::Cvtps2pd:
     case GuestOpcode::Cvtpd2ps:
         return EmitVectorConvert(a, ins, error);
     case GuestOpcode::Ldmxcsr:
     case GuestOpcode::Stmxcsr:
+        if (ins.vex && !HostHasAvx()) {
+            error = "VEX/AVX instructions require AVX on the host CPU";
+            return false;
+        }
         return EmitMxcsr(a, ins);
     case GuestOpcode::BitScan: {
         EmitCheckedHelper(a, &ExecuteBitScan, ins);

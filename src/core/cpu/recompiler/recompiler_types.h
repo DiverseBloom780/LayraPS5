@@ -80,6 +80,8 @@ enum class GuestOpcode : uint8_t {
     Cvtsi2sd,
     Cvttss2si,
     Cvttsd2si,
+    Cvtss2si,
+    Cvtsd2si,
     Cvtss2sd,
     Cvtsd2ss,
     Cvtdq2ps,
