@@ -141,6 +141,7 @@ private:
     void OpenConnectedGamepads();
     void CloseGamepad();
     void PollGamepadState();
+    void PollGamepadMenuInput();
     void PumpAudio();
     bool OpenAudioStream();
     void CloseAudioStream();
@@ -184,6 +185,8 @@ private:
     std::array<bool, 2> touchContactActive_{};
     uint8_t nextTouchContactId_ = 1;
     SDL_AudioStream* audioStream_ = nullptr;
+    int stickNavDirection_ = 0;
+    uint64_t stickNavNextTick_ = 0;
     std::mutex audioMutex_;
     bool sdlInitialized_ = false;
     bool imguiInitialized_ = false;

@@ -735,7 +735,7 @@ bool IsSupportedForm(const DecodedInstruction& ins, std::string& why) {
             if (ins.operandCount == 4 && IsYmm(dst) && IsYmm(src1) &&
                 (IsYmm(ins.operands[2]) || (IsMemory(ins.operands[2]) &&
                  ins.operands[2].width == 256)) && IsImmediate(ins.operands[3])) return true;
-            why = "VPERM2I128 takes two YMM sources and imm8";
+            why = "VPERM2I128/VPERM2F128 take two YMM sources and imm8";
             return false;
         case VectorMiscOp::Vbroadcast:
             // VEX.128 forms (for example vpbroadcastq xmm0, xmm0) replicate

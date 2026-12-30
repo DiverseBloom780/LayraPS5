@@ -817,6 +817,7 @@ bool MapOpcode(ZydisMnemonic mnemonic, GuestOpcode& opcode, Condition& condition
     case ZYDIS_MNEMONIC_VINSERTF128:
     case ZYDIS_MNEMONIC_VEXTRACTI128:
     case ZYDIS_MNEMONIC_VPERM2I128:
+    case ZYDIS_MNEMONIC_VPERM2F128:
         opcode = GuestOpcode::VectorMisc;
         return true;
     default: break;
@@ -1290,7 +1291,8 @@ void ApplyVectorMetadata(ZydisMnemonic mnemonic, DecodedInstruction& decoded) {
     case ZYDIS_MNEMONIC_VINSERTI128:
     case ZYDIS_MNEMONIC_VINSERTF128: decoded.vectorMisc = VectorMiscOp::VinsertI128; break;
     case ZYDIS_MNEMONIC_VEXTRACTI128: decoded.vectorMisc = VectorMiscOp::VextractI128; break;
-    case ZYDIS_MNEMONIC_VPERM2I128: decoded.vectorMisc = VectorMiscOp::Vperm2I128; break;
+    case ZYDIS_MNEMONIC_VPERM2I128:
+    case ZYDIS_MNEMONIC_VPERM2F128: decoded.vectorMisc = VectorMiscOp::Vperm2I128; break;
     default: break;
     }
     if (mnemonic == ZYDIS_MNEMONIC_COMISS || mnemonic == ZYDIS_MNEMONIC_COMISD)

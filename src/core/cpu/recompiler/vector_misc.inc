@@ -973,6 +973,7 @@ bool ExecuteVectorMisc(ExecutionState* state, const DecodedInstruction* ins) {
         }
         return false;
     case VectorMiscOp::Vperm2I128: {
+        // VPERM2I128 and VPERM2F128 share the same 128-bit lane selection.
         if (ins->operandCount < 4 || !readFirst(1) || !readSecond(2, 32)) return false;
         const bool zeroLow = (imm & 0x08u) != 0;
         const bool zeroHigh = (imm & 0x80u) != 0;

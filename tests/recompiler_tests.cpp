@@ -5073,6 +5073,37 @@ void TestVexGaps() {
                 upperLow == 0xAAAAAAAAAAAAAAAAULL && upperHigh == 0xBBBBBBBBBBBBBBBBULL,
                 "VINSERTF128 lane insertion was wrong");
     }
+    // vperm2f128 VEX.256 register form (exact PPSA04610 encoding at 0x801079fae).
+    {
+        Fixture f;
+        InstructionDecoder decoder;
+        DecodedInstruction ins;
+        std::string error;
+        f.WriteCode({0xC4,0xE3,0x7D,0x06,0xE3,0x31, 0xC3}); // vperm2f128 ymm4,ymm0,ymm3,0x31; ret
+        Require(decoder.DecodeOne(*f.memory, kCode, ins, error),
+                "vperm2f128 decode failed: " + error);
+        Require(ins.opcode == GuestOpcode::VectorMisc && ins.vex &&
+                ins.vectorMisc == VectorMiscOp::Vperm2I128 && ins.operandCount == 4 &&
+                ins.operands[0].kind == OperandKind::Ymm && ins.operands[0].reg == 4 &&
+                ins.operands[1].kind == OperandKind::Ymm && ins.operands[1].reg == 0 &&
+                ins.operands[2].kind == OperandKind::Ymm && ins.operands[2].reg == 3 &&
+                ins.operands[3].kind == OperandKind::Immediate &&
+                ins.operands[3].immediate == 0x31,
+                "vperm2f128 decoded wrong metadata");
+        f.context.SetXmmRegister(0, 0x1111111111111111ULL, 0x2222222222222222ULL);
+        f.context.SetYmmUpper(0, 0x3333333333333333ULL, 0x4444444444444444ULL);
+        f.context.SetXmmRegister(3, 0xAAAAAAAAAAAAAAAAULL, 0xBBBBBBBBBBBBBBBBULL);
+        f.context.SetYmmUpper(3, 0xCCCCCCCCCCCCCCCCULL, 0xDDDDDDDDDDDDDDDDULL);
+        f.context.SetXmmRegister(4, 0xDEADBEEFDEADBEEFULL, 0xDEADBEEFDEADBEEFULL);
+        f.context.SetYmmUpper(4, 0xDEADBEEFDEADBEEFULL, 0xDEADBEEFDEADBEEFULL);
+        f.Run();
+        uint64_t low = 0, high = 0, upperLow = 0, upperHigh = 0;
+        f.context.GetXmmRegister(4, low, high);
+        f.context.GetYmmUpper(4, upperLow, upperHigh);
+        Require(low == 0x3333333333333333ULL && high == 0x4444444444444444ULL &&
+                upperLow == 0xCCCCCCCCCCCCCCCCULL && upperHigh == 0xDDDDDDDDDDDDDDDDULL,
+                "VPERM2F128 0x31 lane selection was wrong");
+    }
     // vhaddpd VEX.128 register form (exact PPSA02113 encoding).
     {
         Fixture f;

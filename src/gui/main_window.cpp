@@ -372,6 +372,56 @@ void MainWindow::PollGamepadState() {
     pad->SetControllerState(0, state, error);
 }
 
+void MainWindow::PollGamepadMenuInput() {
+    constexpr int kStickThreshold = 18000;
+    constexpr uint64_t kInitialDelayMs = 380;
+    constexpr uint64_t kRepeatDelayMs = 140;
+    if (!gamepad_ || closeRequested_ || showConsole_ ||
+        ImGui::GetIO().WantTextInput) {
+        stickNavDirection_ = 0;
+        stickNavNextTick_ = 0;
+        return;
+    }
+
+    const int x = SDL_GetGamepadAxis(gamepad_, SDL_GAMEPAD_AXIS_LEFTX);
+    const int y = SDL_GetGamepadAxis(gamepad_, SDL_GAMEPAD_AXIS_LEFTY);
+    const int absX = x < 0 ? -x : x;
+    const int absY = y < 0 ? -y : y;
+    int direction = 0;
+    if (absX >= kStickThreshold || absY >= kStickThreshold) {
+        if (absX >= absY) direction = x < 0 ? 1 : 2;
+        else direction = y < 0 ? 3 : 4;
+    }
+
+    const uint64_t now = SDL_GetTicks();
+    if (direction == 0) {
+        stickNavDirection_ = 0;
+        stickNavNextTick_ = 0;
+        return;
+    }
+    if (direction == stickNavDirection_ && now < stickNavNextTick_) return;
+    stickNavNextTick_ = now + (direction == stickNavDirection_
+        ? kRepeatDelayMs : kInitialDelayMs);
+    stickNavDirection_ = direction;
+
+    if (screen_ == Screen::Boot || screen_ == Screen::HealthWarning) return;
+    if (direction == 1 || direction == 2) {
+        const int delta = direction == 1 ? -1 : 1;
+        if (screen_ == Screen::Welcome) SelectProfile(delta);
+        else if (overlay_ != Overlay::None) Navigate(delta);
+        else if (screen_ == Screen::Settings) ChangeSettingsPage(delta);
+        else Navigate(delta);
+        return;
+    }
+    if (overlay_ != Overlay::None) {
+        Navigate(direction == 3 ? -1 : 1);
+    } else if (screen_ == Screen::Library) {
+        Navigate(direction == 3 ? -libraryColumns_ : libraryColumns_);
+    } else if (screen_ == Screen::Settings) {
+        Navigate(direction == 3 ? -1 : 1);
+    }
+}
+
 void MainWindow::RunLoop() {
     isRunning_ = true;
     while (isRunning_) {
@@ -411,6 +461,8 @@ void MainWindow::RunLoop() {
         ImGui_ImplSDLRenderer3_NewFrame();
         ImGui_ImplSDL3_NewFrame();
         ImGui::NewFrame();
+
+        PollGamepadMenuInput();
 
         const float dt = (std::min)(ImGui::GetIO().DeltaTime, 0.05f);
         RenderShell(dt);
@@ -3087,6 +3139,8 @@ void MainWindow::CloseGamepad() {
     }
     SDL_SetGamepadLED(gamepad_, 0, 0, 0);
     touchContactActive_ = {};
+    stickNavDirection_ = 0;
+    stickNavNextTick_ = 0;
     SDL_CloseGamepad(gamepad_);
     gamepad_ = nullptr;
 }
