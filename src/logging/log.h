@@ -70,7 +70,8 @@ public:
         lastKey_ = std::move(key);
     }
 
-    /// Open a log file and truncate it. Pass an empty path to close the file.
+    /// Open the base log file and truncate it. Pass an empty path to close
+    /// the file. Title run logs are written next to this file.
     void SetFile(const std::string& path) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (suppressedRepeats_ != 0) {
@@ -81,6 +82,12 @@ public:
         if (file_.is_open()) file_.close();
         file_.clear();
         filePath_.clear();
+        basePath_.clear();
+        pendingLines_.clear();
+        pendingBytes_ = 0;
+        pendingFallbackLabel_.clear();
+        pendingRunLog_ = false;
+        runLogActive_ = false;
         if (path.empty()) return;
         file_.open(path, std::ios::out | std::ios::trunc);
         if (!file_.is_open()) {
@@ -88,7 +95,24 @@ public:
             return;
         }
         filePath_ = path;
+        basePath_ = path;
     }
+
+    /// Start a per-title run log. Entries written before SetRunTitle() are
+    /// held in memory and then written into the title log file. Does nothing
+    /// when no base log file is open.
+    void BeginRunLog(const std::string& fallbackLabel);
+
+    /// Name the active run log after the loaded title. The file is
+    /// LayraPS5-<titleId>.log next to the base log file and is truncated for
+    /// the run. Empty titleId and title use the fallback label from
+    /// BeginRunLog().
+    void SetRunTitle(const std::string& titleId, const std::string& title);
+
+    /// Finish the active run log. If no title log was opened (load failure),
+    /// buffered entries go back to the base log. An opened title log stays
+    /// active so late run messages still reach it.
+    void EndRunLog();
 
     /// Path of the active log file, or empty when file output is disabled.
     std::string FilePath() const {
@@ -160,7 +184,17 @@ private:
 
         fprintf(stderr, "%s", text.c_str());
         fflush(stderr);
-        if (file_.is_open()) {
+        if (pendingRunLog_) {
+            pendingLines_.push_back(text);
+            pendingBytes_ += text.size();
+            if (pendingBytes_ > kMaxPendingRunLogBytes) {
+                // The title is still unknown. Keep the entries in a
+                // fallback-named title log instead of buffering forever.
+                if (!OpenTitleLogLocked(pendingFallbackLabel_)) {
+                    CommitPendingToBaseLocked();
+                }
+            }
+        } else if (file_.is_open()) {
             file_ << text;
             file_.flush();
         }
@@ -170,13 +204,30 @@ private:
         }
     }
 
+    void FlushRepeatsLocked() {
+        if (suppressedRepeats_ == 0) return;
+        EmitLocked(LogLevel::Info, "LOG", RepeatSummary(suppressedRepeats_));
+        suppressedRepeats_ = 0;
+    }
+
+    bool OpenTitleLogLocked(const std::string& label);
+    void RestoreBaseLogLocked();
+    void CommitPendingToBaseLocked();
+
     Log() = default;
     mutable std::mutex mutex_;
     std::vector<LogEntry> ring_;
     std::ofstream file_;
     std::string filePath_;
+    std::string basePath_;
     std::string lastKey_;
     uint64_t suppressedRepeats_ = 0;
+    std::vector<std::string> pendingLines_;
+    size_t pendingBytes_ = 0;
+    std::string pendingFallbackLabel_;
+    bool pendingRunLog_ = false;
+    bool runLogActive_ = false;
+    static constexpr size_t kMaxPendingRunLogBytes = 32 * 1024 * 1024;
 };
 
 /// Default log file path next to the running executable.

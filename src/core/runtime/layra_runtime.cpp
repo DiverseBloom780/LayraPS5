@@ -50,6 +50,15 @@ std::string Hex(uint64_t value) {
     return out.str();
 }
 
+// Fallback title-log label for runs that fail before param.json gives a
+// title ID. The title folder name is the closest stable name.
+std::string TitleLogFallbackLabel(const std::string& ebootPath) {
+    const std::filesystem::path path(ebootPath);
+    std::string label = path.parent_path().filename().string();
+    if (label.empty()) label = path.stem().string();
+    return label;
+}
+
 const char* CpuExitReasonName(Cpu::CpuExitReason reason) {
     switch (reason) {
     case Cpu::CpuExitReason::None: return "None";
@@ -1132,6 +1141,11 @@ RuntimeExecutionResult LayraRuntime::ExecuteReserved(
     const std::string& ebootPath,
     const std::shared_ptr<std::atomic_bool>& cancellationToken)
 {
+    // Every exit path closes the per-title run log. Load failures before the
+    // title is known return buffered entries to the base log.
+    struct RunLogGuard {
+        ~RunLogGuard() { Logging::Log::Instance().EndRunLog(); }
+    } runLogGuard;
     RuntimeExecutionResult result;
     bool stillLoading = true;
     auto cancelled = [&] {
@@ -1154,6 +1168,7 @@ RuntimeExecutionResult LayraRuntime::ExecuteReserved(
             {{"path", ebootPath}});
         auto process = LoadImage(ebootPath);
         auto image = process.mainImage;
+        Logging::Log::Instance().SetRunTitle(image->TitleId(), image->Title());
         Libs::Kernel::RuntimeCompat::DirectV2::ConfigureTitleBudget(image->SupportsPs5Pro());
         stillLoading = false;
         // Bind the main image's real proc_param block for this run before any
@@ -1591,7 +1606,9 @@ RuntimeExecutionResult LayraRuntime::ExecuteReserved(
 }
 
 RuntimeExecutionResult LayraRuntime::RunDetailed(const std::string& ebootPath) {
-    return ExecuteReserved(ebootPath, BeginRun());
+    auto cancellationToken = BeginRun();
+    Logging::Log::Instance().BeginRunLog(TitleLogFallbackLabel(ebootPath));
+    return ExecuteReserved(ebootPath, cancellationToken);
 }
 
 HLE::OrbisGen2Result LayraRuntime::Run(const std::string& ebootPath) {
@@ -1605,6 +1622,7 @@ HLE::OrbisGen2Result LayraRuntime::Run(const std::string& ebootPath) {
 std::shared_ptr<RuntimeExecutionTask> LayraRuntime::StartAsync(const std::string& ebootPath) {
     auto self = shared_from_this();
     auto cancellationToken = BeginRun();
+    Logging::Log::Instance().BeginRunLog(TitleLogFallbackLabel(ebootPath));
     auto state = std::make_shared<AsyncExecutionState>();
     auto weakSelf = std::weak_ptr<LayraRuntime>(self);
     auto task = std::shared_ptr<RuntimeExecutionTask>(
@@ -1625,6 +1643,7 @@ std::shared_ptr<RuntimeExecutionTask> LayraRuntime::StartAsync(const std::string
         RuntimeExecutionResult failure{ExecutionOutcome::HostBackendFailure,
             HLE::OrbisGen2Result::ORBIS_GEN2_ERROR_CPU_TRAP,
             std::string("Could not start runtime worker: ") + error.what()};
+        Logging::Log::Instance().EndRunLog();
         Complete(failure);
         throw;
     }

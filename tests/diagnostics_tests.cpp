@@ -13,6 +13,7 @@
 #include "core/loader/program_header.h"
 #include "core/runtime/diagnostic_runner.h"
 #include "core/runtime/layra_runtime.h"
+#include "logging/log.h"
 
 #include <nlohmann/json.hpp>
 
@@ -23,6 +24,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -634,6 +636,69 @@ void TestProgressLoopAndRequiredStop() {
         "required import stop was not classified as unsupported");
 }
 
+void TestTitleLogFiles() {
+    auto& log = Layra::Logging::Log::Instance();
+    const fs::path dir = TestRoot() / "title-log";
+    std::error_code ignored;
+    fs::remove_all(dir, ignored);
+    fs::create_directories(dir);
+    const fs::path base = dir / "LayraPS5.log";
+    log.SetFile(base.string());
+    LOG_INFO("TITLELOG", "base-startup-line");
+
+    log.BeginRunLog("FallbackTitle");
+    LOG_INFO("RUNTIME", "Loading: synthetic title");
+    log.SetRunTitle("PPSA00001", "Synthetic Title");
+    const fs::path titleFile(log.FilePath());
+    Require(titleFile.filename().string() == "LayraPS5-PPSA00001.log",
+        "title log has an unexpected name: " + titleFile.filename().string());
+    Require(titleFile.parent_path() == dir,
+        "title log is not next to the base log");
+    LOG_INFO("RUNTIME", "Running: synthetic title");
+    log.EndRunLog();
+    LOG_INFO("RUNTIME", "Execution finished: GuestReturned");
+    Require(fs::path(log.FilePath()) == titleFile,
+        "title log did not stay active after the run");
+
+    auto readText = [](const fs::path& path) {
+        std::ifstream file(path, std::ios::binary);
+        Require(file.is_open(), "could not open log file: " + path.string());
+        std::ostringstream text;
+        text << file.rdbuf();
+        return text.str();
+    };
+    const std::string baseText = readText(base);
+    const std::string titleText = readText(titleFile);
+    Require(baseText.find("base-startup-line") != std::string::npos,
+        "base log lost its startup line");
+    Require(baseText.find("Loading: synthetic title") == std::string::npos,
+        "run entries leaked into the base log");
+    Require(titleText.find("Loading: synthetic title") != std::string::npos,
+        "buffered loading line was not flushed into the title log");
+    Require(titleText.find("Running: synthetic title") != std::string::npos,
+        "running line was not written to the title log");
+    Require(titleText.find("Execution finished: GuestReturned") != std::string::npos,
+        "run result line was not written to the title log");
+
+    log.BeginRunLog("BrokenTitle");
+    LOG_INFO("RUNTIME", "Loading: broken title");
+    log.EndRunLog();
+    const fs::path brokenFile = dir / "LayraPS5-BrokenTitle.log";
+    Require(fs::path(log.FilePath()) == brokenFile,
+        "failed load did not open its fallback title log");
+    Require(fs::exists(brokenFile),
+        "failed-load fallback title log is missing");
+    const std::string brokenText = readText(brokenFile);
+    Require(brokenText.find("Loading: broken title") != std::string::npos,
+        "failed-load entries were not written to the fallback title log");
+    log.SetFile("");
+    const std::string baseAfter = readText(base);
+    Require(baseAfter.find("base-startup-line") != std::string::npos,
+        "failed-load fallback dropped earlier base log entries");
+    Require(baseAfter.find("Loading: broken title") == std::string::npos,
+        "failed-load entries leaked into the base log");
+}
+
 void TestTimeoutSubprocess() {
     const auto fixtureDir = TestRoot() / "timeout-fixtures";
     const auto fixture = fixtureDir / "eboot.bin";
@@ -717,6 +782,7 @@ int main() {
         TestGpuRejectionSnapshot();
         TestWatchXrefAndProgress();
         TestProgressLoopAndRequiredStop();
+        TestTitleLogFiles();
         TestTimeoutSubprocess();
         std::cout << "PASS: diagnostic trace and bounded session harness\n";
         return 0;
