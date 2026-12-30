@@ -642,6 +642,8 @@ bool MapOpcode(ZydisMnemonic mnemonic, GuestOpcode& opcode, Condition& condition
     case ZYDIS_MNEMONIC_VPCMPISTRI: opcode = GuestOpcode::VectorMisc; return true;
     case ZYDIS_MNEMONIC_ROUNDPS:
     case ZYDIS_MNEMONIC_VROUNDPS: opcode = GuestOpcode::Roundps; return true;
+    case ZYDIS_MNEMONIC_ROUNDPD:
+    case ZYDIS_MNEMONIC_VROUNDPD: opcode = GuestOpcode::Roundpd; return true;
     case ZYDIS_MNEMONIC_ROUNDSS:
     case ZYDIS_MNEMONIC_VROUNDSS: opcode = GuestOpcode::Roundss; return true;
     case ZYDIS_MNEMONIC_ADDSUBPS:

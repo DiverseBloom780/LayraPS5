@@ -120,6 +120,7 @@ enum class GuestOpcode : uint8_t {
     Pmaxsd,
     Ptest,
     Roundps,
+    Roundpd,
     Roundss,
     Pshufd,
     VectorMisc,

@@ -1982,6 +1982,13 @@ void TestInitClusterHandlers() {
     context.SetReg(HLE::CpuRegister::Rdi, 0);
     Require(invoke("nBDD66kiFW8") == errorValue(invalidArgument),
         "ShareInitialize accepted zero heap size");
+    // sceShareSetScreenshotOverlayImage: KytyPS5 and SharpEmu return OK.
+    context.SetReg(HLE::CpuRegister::Rdi, scratch + 0x4A0);
+    context.SetReg(HLE::CpuRegister::Rsi, 0x2e);
+    context.SetReg(HLE::CpuRegister::Rdx, 0x3f8);
+    context.SetReg(HLE::CpuRegister::Rcx, 1);
+    Require(invoke("T64o-315wbg") == 0,
+        "sceShareSetScreenshotOverlayImage did not return 0");
 
     const uint64_t resolverNameAddress = scratch + 0x480;
     const char resolverName[] = "SonyResolver";
@@ -4054,6 +4061,32 @@ void TestKernelCompatAdditions() {
     setFlexibleArgs(flexibleOut0, 0x10000, 3, 0, overlongNameAddress);
     Require(invoke("mL8NDH86iQI") == Flex::kNameTooLong,
         "overlong flexible name did not return ENAMETOOLONG");
+    // sceKernelMapFlexibleMemory (IWIBBdTHit4) and 4h6F1LLbTiw use the same
+    // flexible-pool core without a name argument (KytyPS5 and SharpEmu).
+    Require(memory->TryWrite(flexibleOut0, reinterpret_cast<const uint8_t*>(&zero64), 8) &&
+            memory->TryWrite(flexibleOut1, reinterpret_cast<const uint8_t*>(&zero64), 8),
+        "unnamed flexible out slots were not writable");
+    setFlexibleArgs(flexibleOut0, 0x10000, 3, 0, 0);
+    Require(invoke("IWIBBdTHit4") == 0, "sceKernelMapFlexibleMemory failed");
+    uint64_t flexibleAddress3 = 0;
+    Require(memory->TryRead(flexibleOut0, reinterpret_cast<uint8_t*>(&flexibleAddress3), 8) &&
+            flexibleAddress3 != 0 && (flexibleAddress3 & 0x3FFF) == 0 &&
+            flexibleAddress3 != flexibleAddress0 && flexibleAddress3 != flexibleAddress1,
+        "sceKernelMapFlexibleMemory returned an invalid address");
+    Require(memory->TryWrite(flexibleAddress3, flexiblePattern.data(), flexiblePattern.size()) &&
+            memory->TryRead(flexibleAddress3, flexibleReadback.data(), flexibleReadback.size()) &&
+            flexibleReadback == flexiblePattern,
+        "unnamed flexible mapping did not permit guest read/write");
+    setFlexibleArgs(flexibleOut1, 0x10000, 3, 0x8000, 0x600000000000ull);
+    Require(invoke("4h6F1LLbTiw") == 0,
+        "sceKernelMapNamedFlexibleMemoryInternal failed with a name-free ABI");
+    uint64_t flexibleAddress4 = 0;
+    Require(memory->TryRead(flexibleOut1, reinterpret_cast<uint8_t*>(&flexibleAddress4), 8) &&
+            flexibleAddress4 != 0 && flexibleAddress4 != flexibleAddress3,
+        "4h6F1LLbTiw returned an invalid address");
+    setFlexibleArgs(flexibleOut0, 0x100, 3, 0, 0);
+    Require(invoke("IWIBBdTHit4") == Flex::kInvalidArgument,
+        "unnamed flexible mapping accepted an unaligned length");
 }
 
 void TestKernelRuntimeCompatExports() {

@@ -5481,6 +5481,15 @@ inline int MapNamedFlexibleMemory(CpuContext& ctx) {
         ctx[CpuRegister::R8], true);
 }
 
+// sceKernelMapFlexibleMemory (IWIBBdTHit4): four-argument form without a name.
+// KytyPS5 maps IWIBBdTHit4 and 4h6F1LLbTiw to Memory::KernelMapFlexibleMemory;
+// SharpEmu maps them to the same flexible-pool core without reading a name.
+inline int MapFlexibleMemory(CpuContext& ctx) {
+    return MapFlexibleMemoryCore(ctx, ctx[CpuRegister::Rdi], ctx[CpuRegister::Rsi],
+        ctx[CpuRegister::Rdx], static_cast<uint32_t>(ctx[CpuRegister::Rcx]),
+        0, false);
+}
+
 inline void RemoveViewsForPhysical(uint64_t physical, uint64_t length,
                                    std::vector<View>& removed) {
     auto& views = PoolState().views;
@@ -6476,6 +6485,10 @@ inline void Register(ModuleManager& manager) {
         DirectV2::ConfiguredFlexible});
     manager.RegisterExport({"mL8NDH86iQI", "sceKernelMapNamedFlexibleMemory", "libKernel", gen,
         DirectV2::MapNamedFlexibleMemory});
+    manager.RegisterExport({"IWIBBdTHit4", "sceKernelMapFlexibleMemory", "libKernel", gen,
+        DirectV2::MapFlexibleMemory});
+    manager.RegisterExport({"4h6F1LLbTiw", "sceKernelMapNamedFlexibleMemoryInternal", "libKernel", gen,
+        DirectV2::MapFlexibleMemory});
     manager.RegisterExport({"OMDRKKAZ8I4", "sceKernelDebugRaiseException", "libKernel", gen,
         DebugRaiseException});
     manager.RegisterExport({"zE-wXIZjLoM", "sceKernelDebugRaiseExceptionOnReleaseMode", "libKernel", gen,

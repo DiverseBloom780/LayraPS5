@@ -33,6 +33,10 @@ static int GameLiveStreamingInitialize(CpuContext& ctx) { return Unsupported(ctx
 static int SharePlayInitialize(CpuContext& ctx) { return Unsupported(ctx); }
 static int ShareTerminate(CpuContext& ctx) { return Unsupported(ctx); }
 static int ShareFeaturePermit(CpuContext& ctx) { return Unsupported(ctx); }
+// KytyPS5 and SharpEmu return OK for this screenshot-overlay setter.
+static int ShareSetScreenshotOverlayImage(CpuContext& ctx) {
+    return ctx.SetReturn(OrbisGen2Result::ORBIS_GEN2_OK);
+}
 
 // ---- Voice ----
 static int VoiceInit(CpuContext& ctx) { return Unsupported(ctx); }
@@ -68,6 +72,7 @@ void GameServiceStubs::RegisterExports(ModuleManager& manager) {
     REG_EXP("isruqthpYcw", "sceSharePlayInitialize", "libSceSharePlay", Generation::Gen5, SharePlayInitialize);
     REG_EXP("0IL1keINExQ", "sceShareTerminate", "libSceShareUtility", Generation::Gen5, ShareTerminate);
     REG_EXP("YBiIdcDPrxs", "sceShareFeaturePermit", "libSceShareUtility", Generation::Gen5, ShareFeaturePermit);
+    REG_EXP("T64o-315wbg", "sceShareSetScreenshotOverlayImage", "libSceShareUtility", Generation::Gen5, ShareSetScreenshotOverlayImage);
     
     REG_EXP("9TrhuGzberQ", "sceVoiceInit", "libSceVoice", Generation::Gen5, VoiceInit);
     REG_EXP("clyKUyi3RYU", "sceVoiceSetThreadsParams", "libSceVoice", Generation::Gen5, VoiceSetThreadsParams);

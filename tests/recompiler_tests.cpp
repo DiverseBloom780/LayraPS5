@@ -1842,6 +1842,26 @@ void TestSimdExtensions() {
                 (low >> 32) == 0xDEADBEEFULL,
                 "ROUNDSS did not preserve the upper 96 bits or round correctly");
     }
+    {
+        Fixture f;
+        const auto doubleBits = [](double value) {
+            uint64_t bits = 0;
+            std::memcpy(&bits, &value, sizeof(bits));
+            return bits;
+        };
+        f.context.SetXmmRegister(0, 0, 0);
+        f.context.SetYmmUpper(0, 0xCCCCCCCCCCCCCCCCULL, 0xDDDDDDDDDDDDDDDDULL);
+        f.context.SetXmmRegister(1, doubleBits(1.9), doubleBits(-1.9));
+        f.WriteCode({0x66,0x0F,0x3A,0x09,0xC1,0x01, 0xC3}); // roundpd xmm0,xmm1,1
+        f.Run();
+        uint64_t low = 0, high = 0, upperLow = 0, upperHigh = 0;
+        f.context.GetXmmRegister(0, low, high);
+        f.context.GetYmmUpper(0, upperLow, upperHigh);
+        Require(low == doubleBits(1.0) && high == doubleBits(-2.0),
+                "ROUNDPD floor control produced incorrect lanes");
+        Require(upperLow == 0xCCCCCCCCCCCCCCCCULL && upperHigh == 0xDDDDDDDDDDDDDDDDULL,
+                "legacy ROUNDPD changed the upper YMM half");
+    }
 }
 
 void SetXmmBytes(CpuContext& context, uint8_t reg, const std::array<uint8_t, 16>& bytes) {
@@ -5355,6 +5375,61 @@ void TestVexGaps() {
         Require(low == Dwords(FloatBits(2.0f), FloatBits(-1.0f)) &&
                 high == Dwords(FloatBits(2.0f), FloatBits(3.0f)),
                 "VROUNDPS memory upward rounding was wrong");
+    }
+    // vroundpd VEX.128 floor rounding (exact PPSA07426/PPSA02113 encoding).
+    {
+        Fixture f;
+        InstructionDecoder decoder;
+        DecodedInstruction ins;
+        std::string error;
+        f.WriteCode({0xC4,0xE3,0x79,0x09,0xC0,0x01, 0xC3}); // vroundpd xmm0,xmm0,1; ret
+        Require(decoder.DecodeOne(*f.memory, kCode, ins, error),
+                "vroundpd decode failed: " + error);
+        Require(ins.opcode == GuestOpcode::Roundpd && ins.vex && ins.operandCount == 3 &&
+                ins.operands[0].kind == OperandKind::Xmm && ins.operands[0].reg == 0 &&
+                ins.operands[1].kind == OperandKind::Xmm && ins.operands[1].reg == 0 &&
+                ins.operands[2].kind == OperandKind::Immediate &&
+                ins.operands[2].immediate == 1,
+                "vroundpd decoded wrong metadata");
+        f.context.SetXmmRegister(0, DoubleBits(1.9), DoubleBits(-1.9));
+        f.context.SetYmmUpper(0, 0xCCCCCCCCCCCCCCCCULL, 0xDDDDDDDDDDDDDDDDULL);
+        f.Run();
+        uint64_t low = 0, high = 0, upperLow = 0, upperHigh = 0;
+        f.context.GetXmmRegister(0, low, high);
+        f.context.GetYmmUpper(0, upperLow, upperHigh);
+        Require(low == DoubleBits(1.0) && high == DoubleBits(-2.0),
+                "VROUNDPD imm8 floor rounding was wrong");
+        Require(upperLow == 0 && upperHigh == 0,
+                "VROUNDPD VEX.128 did not clear the upper YMM half");
+    }
+    // vroundpd VEX.256 nearest-even immediate mode.
+    {
+        Fixture f;
+        f.context.SetXmmRegister(1, DoubleBits(2.5), DoubleBits(3.5));
+        f.context.SetYmmUpper(1, DoubleBits(-2.5), DoubleBits(-3.5));
+        f.WriteCode({0xC4,0xE3,0x7D,0x09,0xC9,0x08, 0xC3}); // vroundpd ymm1,ymm1,8; ret
+        f.Run();
+        uint64_t low = 0, high = 0, upperLow = 0, upperHigh = 0;
+        f.context.GetXmmRegister(1, low, high);
+        f.context.GetYmmUpper(1, upperLow, upperHigh);
+        Require(low == DoubleBits(2.0) && high == DoubleBits(4.0) &&
+                upperLow == DoubleBits(-2.0) && upperHigh == DoubleBits(-4.0),
+                "VROUNDPD VEX.256 nearest-even rounding was wrong");
+    }
+    // vroundpd memory source form with ceiling immediate mode.
+    {
+        Fixture f;
+        const double source[2] = {1.1, -1.1};
+        Require(f.memory->TryWrite(kData, reinterpret_cast<const uint8_t*>(source),
+                    sizeof(source)), "could not write VROUNDPD source");
+        f.context.SetReg(CpuRegister::Rax, kData);
+        f.context.SetXmmRegister(1, 0, 0);
+        f.WriteCode({0xC4,0xE3,0x79,0x09,0x08,0x0A, 0xC3}); // vroundpd xmm1,[rax],0x0a; ret
+        f.Run();
+        uint64_t low = 0, high = 0;
+        f.context.GetXmmRegister(1, low, high);
+        Require(low == DoubleBits(2.0) && high == DoubleBits(-1.0),
+                "VROUNDPD memory ceiling rounding was wrong");
     }
     // vpermpd VEX.256 register form (exact PPSA07426 encoding). It aliases
     // VPERMQ with 64-bit elements.

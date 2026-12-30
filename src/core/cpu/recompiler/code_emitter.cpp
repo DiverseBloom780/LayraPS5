@@ -3373,9 +3373,11 @@ bool EmitVexAlu(Assembler& a, const DecodedInstruction& ins, std::string& error)
     }
     const Vec v0 = width == 256 ? Vec::make_ymm(0) : Vec::make_xmm(0);
     const Vec v1 = width == 256 ? Vec::make_ymm(1) : Vec::make_xmm(1);
-    if (ins.opcode == GuestOpcode::Roundps) {
+    if (ins.opcode == GuestOpcode::Roundps || ins.opcode == GuestOpcode::Roundpd) {
         EmitVexLoadTo(a, ins, src1, width, xmm0, ymm0);
-        a.vroundps(v0, v0, imm(static_cast<int32_t>(ins.operands[2].immediate & 0xFF)));
+        const int32_t control = static_cast<int32_t>(ins.operands[2].immediate & 0xFF);
+        if (ins.opcode == GuestOpcode::Roundps) a.vroundps(v0, v0, imm(control));
+        else a.vroundpd(v0, v0, imm(control));
         EmitVexStoreVector(a, dst.reg, width);
         return true;
     }
@@ -3998,7 +4000,8 @@ bool EmitVectorExtension(Assembler& a, const DecodedInstruction& ins, std::strin
     const bool ssse3 = ins.opcode == GuestOpcode::Pshufb;
     const bool sse41 = ins.opcode == GuestOpcode::Pmulld || ins.opcode == GuestOpcode::Pminsd ||
         ins.opcode == GuestOpcode::Pmaxsd || ins.opcode == GuestOpcode::Ptest ||
-        ins.opcode == GuestOpcode::Roundps || ins.opcode == GuestOpcode::Roundss;
+        ins.opcode == GuestOpcode::Roundps || ins.opcode == GuestOpcode::Roundpd ||
+        ins.opcode == GuestOpcode::Roundss;
     if ((ins.opcode == GuestOpcode::Movddup || ins.opcode == GuestOpcode::Lddqu) &&
         !HostHasFeature(1, 0, 2, 0)) {
         error = "MOVDDUP/LDDQU require SSE3 on the host CPU";
@@ -4033,16 +4036,19 @@ bool EmitVectorExtension(Assembler& a, const DecodedInstruction& ins, std::strin
         a.movups(ptr(r12, XmmOffset(dst.reg)), xmm0);
         return true;
     }
-    if (ins.opcode == GuestOpcode::Roundps || ins.opcode == GuestOpcode::Roundss) {
+    if (ins.opcode == GuestOpcode::Roundps || ins.opcode == GuestOpcode::Roundpd ||
+        ins.opcode == GuestOpcode::Roundss) {
         const bool vexScalar = ins.vex && ins.operandCount == 4;
         const auto& roundSource = vexScalar ? ins.operands[2] : src;
-        const unsigned memBits = ins.opcode == GuestOpcode::Roundps ? 128u : 32u;
+        const unsigned memBits = (ins.opcode == GuestOpcode::Roundps ||
+                                  ins.opcode == GuestOpcode::Roundpd) ? 128u : 32u;
         EmitLoadVectorSource(a, ins, roundSource, memBits);
         const uint8_t mergeReg = vexScalar ? ins.operands[1].reg : dst.reg;
         a.movups(xmm0, ptr(r12, XmmOffset(mergeReg)));
         const int32_t control = static_cast<int32_t>(
             ins.operands[vexScalar ? 3 : 2].immediate & 0xFF);
         if (ins.opcode == GuestOpcode::Roundps) a.roundps(xmm0, xmm1, imm(control));
+        else if (ins.opcode == GuestOpcode::Roundpd) a.roundpd(xmm0, xmm1, imm(control));
         else a.roundss(xmm0, xmm1, imm(control));
         a.movups(ptr(r12, XmmOffset(dst.reg)), xmm0);
         return true;
@@ -4318,6 +4324,7 @@ bool EmitOne(Assembler& a, const DecodedInstruction& ins, std::string& error) {
     case GuestOpcode::Pshufb:
     case GuestOpcode::Pmulld:
     case GuestOpcode::Roundps:
+    case GuestOpcode::Roundpd:
         if (ins.vex) return EmitVexAlu(a, ins, error);
         return EmitVectorExtension(a, ins, error);
     case GuestOpcode::VectorMisc:

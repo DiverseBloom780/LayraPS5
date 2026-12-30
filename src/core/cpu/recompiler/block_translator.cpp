@@ -836,6 +836,7 @@ bool IsSupportedForm(const DecodedInstruction& ins, std::string& why) {
         why = "VZEROUPPER/VZEROALL take no operands";
         return false;
     case GuestOpcode::Roundps:
+    case GuestOpcode::Roundpd:
     case GuestOpcode::Roundss:
         if (ins.opcode == GuestOpcode::Roundss && ins.vex && ins.operandCount == 4 &&
             IsXmm(ins.operands[0]) && IsXmm(ins.operands[1]) &&
@@ -845,8 +846,10 @@ bool IsSupportedForm(const DecodedInstruction& ins, std::string& why) {
         if (ins.operandCount == 3 && IsVector(ins.operands[0]) && IsImmediate(ins.operands[2]) &&
             ins.operands[2].width == 8 &&
             (IsVector(ins.operands[1]) || (IsMemory(ins.operands[1]) &&
-             ins.operands[1].width == (ins.opcode == GuestOpcode::Roundps ? ins.operands[0].width : 32)))) return true;
-        why = "ROUNDPS/ROUNDSS take a vector or memory source and an 8-bit immediate";
+             ins.operands[1].width == ((ins.opcode == GuestOpcode::Roundps ||
+                                        ins.opcode == GuestOpcode::Roundpd)
+                 ? ins.operands[0].width : 32)))) return true;
+        why = "ROUNDPS/ROUNDPD/ROUNDSS take a vector or memory source and an 8-bit immediate";
         return false;
     default:
         if (IsBinary(ins.opcode) && ins.operandCount == 2) {
