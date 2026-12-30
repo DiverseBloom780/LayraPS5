@@ -1116,6 +1116,12 @@ void TestInitClusterHandlers() {
         Require(memory->TryWrite(address, reinterpret_cast<const uint8_t*>(&value), sizeof(value)),
             "guest i32 write failed");
     };
+    const auto readU16 = [&](uint64_t address) {
+        uint16_t value = 0;
+        Require(memory->TryRead(address, reinterpret_cast<uint8_t*>(&value), sizeof(value)),
+            "guest u16 read failed");
+        return value;
+    };
     const auto readU32 = [&](uint64_t address) {
         uint32_t value = 0;
         Require(memory->TryRead(address, reinterpret_cast<uint8_t*>(&value), sizeof(value)),
@@ -1612,6 +1618,13 @@ void TestInitClusterHandlers() {
     context.SetReg(HLE::CpuRegister::Rdi, scratch + 0x100);
     Require(invoke("m87BHxt-H60") == 0, "NpGameIntentInitialize(init_param) failed");
 
+    // sceUltInitialize (libSceUlt): SharpEmu and KytyPS5 ignore the argument
+    // registers and return 0; Wild Hearts calls it with rdi=1, rsi=pointer.
+    context.SetReg(HLE::CpuRegister::Rdi, 1);
+    context.SetReg(HLE::CpuRegister::Rsi, scratch + 0x100);
+    Require(invoke("hZIg1EWGsHM") == 0, "sceUltInitialize failed");
+    Require(invoke("hZIg1EWGsHM") == 0, "sceUltInitialize was not repeatable");
+
     // sceRtcGetCurrentTick: Kyty and SharpEmu write UTC microseconds since
     // 0001-01-01; null returns 0x80B50002 and an unmapped pointer faults.
     context.SetReg(HLE::CpuRegister::Rdi, 0);
@@ -1628,6 +1641,32 @@ void TestInitClusterHandlers() {
     context.SetReg(HLE::CpuRegister::Rdi, scratch + 0x8000);
     Require(invoke("18B2NS1y9UU") == errorValue(memoryFault),
         "sceRtcGetCurrentTick did not return memory fault for an unmapped pointer");
+
+    // sceRtcGetCurrentClockLocalTime: SharpEmu, KytyPS5 and shadPS4 write a
+    // 16-byte local calendar time; null returns 0x80B50002 and an unmapped
+    // pointer returns memory fault.
+    context.SetReg(HLE::CpuRegister::Rdi, 0);
+    Require(invoke("ZPD1YOKI+Kw") == errorValue(static_cast<int32_t>(0x80B50002u)),
+        "sceRtcGetCurrentClockLocalTime(null) did not return INVALID_POINTER");
+    const uint64_t localClockAddress = scratch + 0x1A0;
+    writeU64(localClockAddress, 0);
+    writeU64(localClockAddress + 8, 0);
+    context.SetReg(HLE::CpuRegister::Rdi, localClockAddress);
+    Require(invoke("ZPD1YOKI+Kw") == 0, "sceRtcGetCurrentClockLocalTime failed");
+    const uint16_t clockYear = readU16(localClockAddress);
+    const uint16_t clockMonth = readU16(localClockAddress + 2);
+    const uint16_t clockDay = readU16(localClockAddress + 4);
+    const uint16_t clockHour = readU16(localClockAddress + 6);
+    const uint16_t clockMinute = readU16(localClockAddress + 8);
+    const uint16_t clockSecond = readU16(localClockAddress + 10);
+    const uint32_t clockMicrosecond = readU32(localClockAddress + 12);
+    Require(clockYear >= 2024 && clockYear <= 2100 && clockMonth >= 1 && clockMonth <= 12 &&
+            clockDay >= 1 && clockDay <= 31 && clockHour < 24 && clockMinute < 60 &&
+            clockSecond < 60 && clockMicrosecond < 1000000,
+        "sceRtcGetCurrentClockLocalTime did not write a valid local calendar time");
+    context.SetReg(HLE::CpuRegister::Rdi, scratch + 0x8000);
+    Require(invoke("ZPD1YOKI+Kw") == errorValue(memoryFault),
+        "sceRtcGetCurrentClockLocalTime did not return memory fault for an unmapped pointer");
 
     // CommonDialogInitialize: no arguments and idempotent.
     Require(invoke("uoUpLGNkygk") == 0 && invoke("uoUpLGNkygk") == 0,

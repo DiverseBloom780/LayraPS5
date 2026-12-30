@@ -1726,6 +1726,58 @@ inline int RtcGetCurrentTick(CpuContext& ctx) {
     return 0;
 }
 
+inline int RtcGetCurrentClockLocalTime(CpuContext& ctx) {
+    constexpr int32_t kRtcErrorInvalidPointer = static_cast<int32_t>(0x80B50002u);
+    constexpr int32_t kRtcErrorInvalidValue = static_cast<int32_t>(0x80B50003u);
+    const uint64_t timeAddress = ctx[CpuRegister::Rdi];
+    if (timeAddress == 0) return ctx.SetReturn(kRtcErrorInvalidPointer);
+    // Kyty and SharpEmu write the 16-byte local calendar time:
+    // u16 year, month, day, hour, minute, second; u32 microsecond.
+    const auto now = std::chrono::system_clock::now();
+    const std::time_t seconds = std::chrono::system_clock::to_time_t(now);
+    std::tm local{};
+#ifdef _WIN32
+    __time64_t value = static_cast<__time64_t>(seconds);
+    if (_localtime64_s(&local, &value) != 0) return ctx.SetReturn(kRtcErrorInvalidValue);
+#else
+    if (localtime_r(&seconds, &local) == nullptr) return ctx.SetReturn(kRtcErrorInvalidValue);
+#endif
+    struct RtcDateTime {
+        uint16_t year;
+        uint16_t month;
+        uint16_t day;
+        uint16_t hour;
+        uint16_t minute;
+        uint16_t second;
+        uint32_t microsecond;
+    };
+    static_assert(sizeof(RtcDateTime) == 16, "RTC date time must be 16 bytes");
+    const auto sinceEpoch = std::chrono::duration_cast<std::chrono::microseconds>(
+        now.time_since_epoch()).count();
+    const auto wholeSeconds = std::chrono::duration_cast<std::chrono::seconds>(
+        now.time_since_epoch()).count();
+    RtcDateTime time{};
+    time.year = static_cast<uint16_t>(local.tm_year + 1900);
+    time.month = static_cast<uint16_t>(local.tm_mon + 1);
+    time.day = static_cast<uint16_t>(local.tm_mday);
+    time.hour = static_cast<uint16_t>(local.tm_hour);
+    time.minute = static_cast<uint16_t>(local.tm_min);
+    time.second = static_cast<uint16_t>(local.tm_sec);
+    time.microsecond = static_cast<uint32_t>(sinceEpoch - wholeSeconds * 1000000LL);
+    if (!Detail::Write(ctx, timeAddress, &time, sizeof(time)))
+        return ctx.SetReturn(OrbisGen2Result::ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    ctx.SetReg(CpuRegister::Rax, 0);
+    return 0;
+}
+
+inline int UltInitialize(CpuContext& ctx) {
+    // SharpEmu and KytyPS5 take no arguments and return 0; Wild Hearts passes
+    // stale register values, so every argument register is ignored.
+    (void)ctx[CpuRegister::Rdi];
+    ctx.SetReg(CpuRegister::Rax, 0);
+    return 0;
+}
+
 inline int UserServiceInitialize(CpuContext& ctx) {
     // Kyty and SharpEmu accept a null or non-null parameter pointer.
     (void)ctx[CpuRegister::Rdi];
@@ -6538,6 +6590,8 @@ inline void Register(ModuleManager& manager) {
     manager.RegisterExport({"a8uLzYY--tM", "sceAmprAprCommandBufferConstructor", "libSceAmpr", Generation::Gen5, AmprAprCommandBufferConstructor});
     manager.RegisterExport({"N-FSPA4S3nI", "sceAmprCommandBufferSetBuffer", "libSceAmpr", Generation::Gen5, AmprCommandBufferSetBuffer});
     manager.RegisterExport({"18B2NS1y9UU", "sceRtcGetCurrentTick", "libSceRtc", gen, RtcGetCurrentTick});
+    manager.RegisterExport({"ZPD1YOKI+Kw", "sceRtcGetCurrentClockLocalTime", "libSceRtc", gen, RtcGetCurrentClockLocalTime});
+    manager.RegisterExport({"hZIg1EWGsHM", "sceUltInitialize", "libSceUlt", gen, UltInitialize});
     // NP signed-out/offline shapes.
     manager.RegisterExport({"eQH7nWPcAgc", "sceNpGetState", "libSceNpManager", gen, NpGetState});
     manager.RegisterExport({"JT+t00a3TxA", "sceNpGetAccountCountryA", "libSceNpManager", gen, NpGetAccountCountryA});
