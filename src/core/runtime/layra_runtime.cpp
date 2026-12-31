@@ -22,6 +22,8 @@
 #include "../pad/pad_service.h"
 #include "../../libs/gpu/gpu_exports.h"
 #include "../gpu/gpu_service.h"
+#include "../diagnostics/mb3_canary_diag.h"
+#include "../diagnostics/mb3_canary_trap.h"
 #include "../../hle/hle_diagnostics.h"
 #include "../../hle/hle_trace_ring.h"
 #include "../../hle/guest_exception_handlers.h"
@@ -996,6 +998,8 @@ std::shared_ptr<std::atomic_bool> LayraRuntime::BeginRun() {
 }
 
 void LayraRuntime::ResetPerRunState() {
+    Diagnostics::Mb3Canary::Reset();
+    Diagnostics::Mb3CanaryTrap::Reset();
     HLE::HleTraceRing::Instance().Reset();
     if (virtualMemory_) virtualMemory_->ResetAllocationLedger();
     HLE::DynamicHleStubs::Instance().Reset();

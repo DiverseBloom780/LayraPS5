@@ -28,6 +28,7 @@ bool ReadVectorBytes(ExecutionState* state, const DecodedInstruction* ins,
         return true;
     }
     if (operand.kind != OperandKind::Memory) return false;
+    ::Layra::Core::Diagnostics::Mb3Canary::SetCurrentGuestPc(state->rip);
     const uint64_t address = CalculateEffectiveAddress(state, ins, operand, true);
     if (!state->context->Memory().TryRead(address, output.data(), bytes)) {
         state->memoryFault = true;
@@ -63,6 +64,7 @@ bool ReadScalarValue(ExecutionState* state, const DecodedInstruction* ins,
         return true;
     }
     if (operand.kind != OperandKind::Memory) return false;
+    ::Layra::Core::Diagnostics::Mb3Canary::SetCurrentGuestPc(state->rip);
     const uint64_t address = CalculateEffectiveAddress(state, ins, operand, true);
     uint8_t bytes[8]{};
     if (!state->context->Memory().TryRead(address, bytes, bits / 8)) {
@@ -91,6 +93,7 @@ bool WriteScalarValue(ExecutionState* state, const DecodedInstruction* ins,
         return true;
     }
     if (operand.kind != OperandKind::Memory) return false;
+    ::Layra::Core::Diagnostics::Mb3Canary::SetCurrentGuestPc(state->rip);
     const uint64_t address = CalculateEffectiveAddress(state, ins, operand, true);
     uint8_t bytes[8]{};
     for (size_t i = 0; i < bits / 8; ++i) bytes[i] = static_cast<uint8_t>(value >> (i * 8));
@@ -685,6 +688,7 @@ bool ExecuteVectorMisc(ExecutionState* state, const DecodedInstruction* ins) {
             // The memory form reads exactly one dword. Its source-select field
             // (imm8[7:6]) is architecturally ignored; reading 16 bytes here
             // would turn a valid end-of-page operand into a false fault.
+            ::Layra::Core::Diagnostics::Mb3Canary::SetCurrentGuestPc(state->rip);
             const uint64_t address = CalculateEffectiveAddress(state, ins, sourceOperand, true);
             uint8_t raw[sizeof(uint32_t)]{};
             if (!state->context->Memory().TryRead(address, raw, sizeof(raw))) {
@@ -807,8 +811,10 @@ bool ExecuteVectorMisc(ExecutionState* state, const DecodedInstruction* ins) {
     }
     case VectorMiscOp::Vbroadcast128:
         if (ins->operandCount < 2 || !readSecond(1, 16)) return false;
-        std::memcpy(result.data(), a.data(), 16);
-        std::memcpy(result.data() + 16, a.data(), 16);
+        std::memcpy(result.data(), b.data(), 16);
+        std::memcpy(result.data() + 16, b.data(), 16);
+        if (::Layra::Core::Diagnostics::Mb3Canary::Enabled())
+            ::Layra::Core::Diagnostics::Mb3Canary::NoteVectorBroadcast128(b.data(), result.data());
         break;
     case VectorMiscOp::VpermD: {
         if (ins->operandCount < 3 || !readFirst(1) || !readSecond(2, vectorBytes)) return false;
@@ -963,6 +969,7 @@ bool ExecuteVectorMisc(ExecutionState* state, const DecodedInstruction* ins) {
             return WriteVectorBytes(state, ins->operands[0].reg, 16, result, true);
         }
         if (ins->operands[0].kind == OperandKind::Memory) {
+            ::Layra::Core::Diagnostics::Mb3Canary::SetCurrentGuestPc(state->rip);
             const uint64_t address = CalculateEffectiveAddress(
                 state, ins, ins->operands[0], true);
             if (!state->context->Memory().TryWrite(address, result.data(), 16)) {

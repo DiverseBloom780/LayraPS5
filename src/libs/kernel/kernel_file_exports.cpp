@@ -3,6 +3,8 @@
 
 #include "kernel_file_exports.h"
 #include "guest_filesystem.h"
+#include "../../core/diagnostics/mb3_canary_diag.h"
+#include "../../core/diagnostics/mb3_canary_trap.h"
 #include "../../logging/log.h"
 
 #include <algorithm>
@@ -14,6 +16,7 @@
 #include <new>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -292,7 +295,7 @@ std::string EscapeGuestWriteText(const uint8_t* data, size_t count) {
     return escaped;
 }
 
-void LogGuestWrite(int32_t handle, const std::vector<uint8_t>& buffer, size_t count) {
+void LogGuestWrite(CpuContext& ctx, int32_t handle, const std::vector<uint8_t>& buffer, size_t count) {
     if (handle != 1 && handle != 2) return;
     const size_t shown = (std::min)(count, kMaxGuestWriteLogBytes);
     std::string message = "Guest write fd=" + std::to_string(handle) +
@@ -302,6 +305,14 @@ void LogGuestWrite(int32_t handle, const std::vector<uint8_t>& buffer, size_t co
         message += " truncated=1 shown_bytes=" + std::to_string(shown);
     }
     LOG_INFO("GUEST_WRITE", message);
+    static constexpr std::string_view kCanaryNeedle =
+        "MallocBinned3 Corruption Canary was 0x0, will be 0x17ea5678";
+    if (count >= kCanaryNeedle.size() &&
+        std::string_view(reinterpret_cast<const char*>(buffer.data()), count).find(kCanaryNeedle) !=
+            std::string_view::npos) {
+        ::Layra::Core::Diagnostics::Mb3Canary::Dump(ctx, "guest_write_canary_message");
+    }
+    ::Layra::Core::Diagnostics::Mb3CanaryTrap::CheckCanaryMessage(ctx, buffer.data(), count);
 }
 
 int WriteGuest(CpuContext& ctx, GuestFileSystem& files, bool consoleDescriptors) {
@@ -328,7 +339,7 @@ int WriteGuest(CpuContext& ctx, GuestFileSystem& files, bool consoleDescriptors)
     if (!ctx.Memory().TryRead(bufferAddress, buffer.data(), count)) {
         return Fail(ctx, EFAULT);
     }
-    LogGuestWrite(handle, buffer, count);
+    LogGuestWrite(ctx, handle, buffer, count);
     if (console) {
         // Guest stdout/stderr goes directly to the host streams so guest libc
         // messages are visible in the same output as emulator diagnostics.

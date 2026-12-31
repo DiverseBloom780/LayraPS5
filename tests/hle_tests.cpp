@@ -4388,6 +4388,25 @@ void TestKernelCompatAdditions() {
     setFlexibleArgs(flexibleOut0, 0x100, 3, 0, 0);
     Require(invoke("IWIBBdTHit4") == Flex::kInvalidArgument,
         "unnamed flexible mapping accepted an unaligned length");
+
+    // Flexible backing reused after munmap is zeroed before the new mapping,
+    // matching SharpEmu's FlexibleBackingPool clear-on-reuse.
+    context.SetReg(HLE::CpuRegister::Rdi, flexibleAddress3);
+    context.SetReg(HLE::CpuRegister::Rsi, 0x10000);
+    Require(invoke("cQke9UuBQOk") == 0, "flexible unmap before reuse failed");
+    Require(memory->TryWrite(flexibleOut0, reinterpret_cast<const uint8_t*>(&zero64), 8),
+        "reused flexible out slot was not writable");
+    setFlexibleArgs(flexibleOut0, 0x10000, 3, 0, 0);
+    Require(invoke("IWIBBdTHit4") == 0, "reused flexible mapping failed");
+    uint64_t flexibleAddress5 = 0;
+    Require(memory->TryRead(flexibleOut0, reinterpret_cast<uint8_t*>(&flexibleAddress5), 8) &&
+            flexibleAddress5 != 0,
+        "reused flexible mapping returned an invalid address");
+    std::array<uint8_t, 16> reusedReadback{};
+    reusedReadback.fill(0xFF);
+    Require(memory->TryRead(flexibleAddress5, reusedReadback.data(), reusedReadback.size()) &&
+            reusedReadback == std::array<uint8_t, 16>{},
+        "reused flexible backing was not zeroed");
 }
 
 void TestKernelRuntimeCompatExports() {

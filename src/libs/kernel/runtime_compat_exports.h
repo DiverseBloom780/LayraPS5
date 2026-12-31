@@ -4607,6 +4607,9 @@ struct Pool {
     std::vector<View> views;
     std::vector<FlexibleRegion> flexibleRegions;
     std::vector<std::pair<uint64_t, uint64_t>> flexibleFree;
+    // Parts of the flexible backing that no mapping has used yet. They are
+    // zero from MEM_COMMIT and need no clear on their first mapping.
+    std::vector<std::pair<uint64_t, uint64_t>> flexibleNeverMapped;
     std::vector<ReleasedDirectRange> releasedRanges;
     uint64_t flexibleUsed = 0;
     uint64_t nextFitCursor = 0; // diagnostic next-fit search position
@@ -4615,6 +4618,7 @@ struct Pool {
     Pool() {
         freeRanges.push_back({0, DirectBytes()});
         flexibleFree.push_back({0, kFlexibleBytes});
+        flexibleNeverMapped.push_back({0, kFlexibleBytes});
     }
 };
 
@@ -4707,6 +4711,51 @@ inline void AddFlexibleFreeLocked(uint64_t start, uint64_t length) {
         it = free.erase(it);
     }
     free.insert(it, {start, length});
+}
+
+// Clear the previously mapped parts of a flexible allocation before it is
+// mapped again. Never-mapped parts stay zero from MEM_COMMIT and are skipped.
+// Shape follows SharpEmu's FlexibleBackingPool.ClearMappedBefore.
+inline bool ClearFlexibleBackingBeforeMapLocked(
+    Layra::Core::Memory::IVirtualMemory& memory, uint64_t backingBase,
+    uint64_t start, uint64_t size) {
+    auto& pool = PoolState();
+    const uint64_t end = start + size;
+    uint64_t cursor = start;
+    for (const auto& range : pool.flexibleNeverMapped) {
+        const uint64_t neverStart = range.first;
+        const uint64_t neverSize = range.second;
+        if (neverSize == 0) continue;
+        const uint64_t neverEnd = neverStart + neverSize;
+        if (neverEnd <= cursor) continue;
+        if (neverStart >= end) break;
+        if (neverStart > cursor) {
+            if (!memory.ClearBacking(backingBase + cursor, neverStart - cursor)) return false;
+        }
+        cursor = neverEnd;
+        if (cursor >= end) return true;
+    }
+    if (cursor < end &&
+        !memory.ClearBacking(backingBase + cursor, end - cursor)) return false;
+    return true;
+}
+
+inline void RemoveFlexibleNeverMappedLocked(uint64_t start, uint64_t size) {
+    auto& never = PoolState().flexibleNeverMapped;
+    const uint64_t end = start + size;
+    std::vector<std::pair<uint64_t, uint64_t>> kept;
+    kept.reserve(never.size() + 2);
+    for (const auto& range : never) {
+        const uint64_t rangeStart = range.first;
+        const uint64_t rangeEnd = rangeStart + range.second;
+        if (rangeEnd <= start || rangeStart >= end) {
+            kept.push_back(range);
+            continue;
+        }
+        if (rangeStart < start) kept.push_back({rangeStart, start - rangeStart});
+        if (rangeEnd > end) kept.push_back({end, rangeEnd - end});
+    }
+    never.swap(kept);
 }
 
 inline bool TryAllocateFlexibleLocked(uint64_t length, uint64_t& offset) {
@@ -5616,6 +5665,14 @@ inline int MapFlexibleMemoryCore(CpuContext& ctx, uint64_t outPointer, uint64_t 
         rollbackBacking();
         return Fail(ctx, kNoSpace);
     }
+    {
+        std::lock_guard<std::mutex> lock(PoolMutex());
+        if (!ClearFlexibleBackingBeforeMapLocked(ctx.Memory(), DirectBytes(),
+                backingOffset, length)) {
+            FreeFlexibleBackingLocked(backingOffset, length);
+            return Fail(ctx, kNoSpace);
+        }
+    }
     if (!ctx.Memory().MapBackedSourced(selected, length, DirectBytes() + backingOffset,
             protection, static_cast<uint32_t>(protectionValue), memoryType, source)) {
         rollbackBacking();
@@ -5623,6 +5680,7 @@ inline int MapFlexibleMemoryCore(CpuContext& ctx, uint64_t outPointer, uint64_t 
     }
     {
         std::lock_guard<std::mutex> lock(PoolMutex());
+        RemoveFlexibleNeverMappedLocked(backingOffset, length);
         PoolState().flexibleRegions.push_back({selected, length, backingOffset});
     }
     if (!Detail::Write(ctx, outPointer, &selected, sizeof(selected))) {

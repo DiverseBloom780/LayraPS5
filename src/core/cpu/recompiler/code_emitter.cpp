@@ -18,6 +18,7 @@
 #include <thread>
 #include <utility>
 #include "../guest_cpuid.h"
+#include "../../diagnostics/mb3_canary_diag.h"
 #if defined(_MSC_VER)
 #include <intrin.h>
 #elif defined(__GNUC__)
@@ -168,6 +169,7 @@ void NotifyMemory(ExecutionState* state, uint64_t address, uint32_t bits, bool w
 /// the width here (instead of writing host words directly) means an unmapped
 /// guest address produces a guest fault instead of a host access violation.
 bool LoadGuestValue(ExecutionState* state, uint64_t address, uint32_t bits) {
+    ::Layra::Core::Diagnostics::Mb3Canary::SetCurrentGuestPc(state->rip);
     state->faultAddress = address;
     state->faultBits = bits;
     state->faultWrite = false;
@@ -212,6 +214,7 @@ bool LoadGuestValue(ExecutionState* state, uint64_t address, uint32_t bits) {
 }
 
 bool StoreGuestValue(ExecutionState* state, uint64_t address, uint32_t bits, uint64_t value) {
+    ::Layra::Core::Diagnostics::Mb3Canary::SetCurrentGuestPc(state->rip);
     state->faultAddress = address;
     state->faultBits = bits;
     state->faultWrite = true;
@@ -254,6 +257,7 @@ bool StoreGuestValue(ExecutionState* state, uint64_t address, uint32_t bits, uin
 /// Checked 16-byte guest reads/writes stage through ExecutionState so the
 /// emitted block never dereferences a guest address directly.
 bool LoadGuestVector(ExecutionState* state, uint64_t address) {
+    ::Layra::Core::Diagnostics::Mb3Canary::SetCurrentGuestPc(state->rip);
     state->faultAddress = address;
     state->faultBits = 128;
     state->faultWrite = false;
@@ -269,6 +273,7 @@ bool LoadGuestVector(ExecutionState* state, uint64_t address) {
 }
 
 bool LoadGuestVector256(ExecutionState* state, uint64_t address) {
+    ::Layra::Core::Diagnostics::Mb3Canary::SetCurrentGuestPc(state->rip);
     state->faultAddress = address;
     state->faultBits = 256;
     state->faultWrite = false;
@@ -293,6 +298,7 @@ bool CheckVectorAlignment(ExecutionState* state, uint64_t address, uint64_t mask
 }
 
 bool StoreGuestVector(ExecutionState* state, uint64_t address) {
+    ::Layra::Core::Diagnostics::Mb3Canary::SetCurrentGuestPc(state->rip);
     state->faultAddress = address;
     state->faultBits = 128;
     state->faultWrite = true;
@@ -310,6 +316,7 @@ bool StoreGuestVector(ExecutionState* state, uint64_t address) {
 }
 
 bool StoreGuestVector256(ExecutionState* state, uint64_t address) {
+    ::Layra::Core::Diagnostics::Mb3Canary::SetCurrentGuestPc(state->rip);
     state->faultAddress = address;
     state->faultBits = 256;
     state->faultWrite = true;
@@ -1116,7 +1123,8 @@ bool AtomicRmw(ExecutionState* state, uint64_t address, unsigned bits, uint64_t 
     const size_t bytes = bits / 8;
     uint8_t* host = nullptr;
     const bool aligned = bytes != 0 && (address % bytes) == 0;
-    if (aligned && state->context->Memory().TryGetHostPointer(address, bytes, true, host)) {
+    if (!::Layra::Core::Diagnostics::Mb3Canary::Enabled() && aligned &&
+        state->context->Memory().TryGetHostPointer(address, bytes, true, host)) {
         switch (bits) {
         case 8: { uint8_t old = 0; if (!HostAtomicRmw(host, static_cast<uint8_t>(operand), operation, old)) return false; oldValue = old; return true; }
         case 16: { uint16_t old = 0; if (!HostAtomicRmw(host, static_cast<uint16_t>(operand), operation, old)) return false; oldValue = old; return true; }
@@ -1232,7 +1240,8 @@ bool ExecuteCmpxchg(ExecutionState* state, const DecodedInstruction* ins) {
         const bool hostAccess = (bits == 8 || bits == 16 || bits == 32 || bits == 64) &&
             (address % (bits / 8) == 0);
         uint8_t* host = nullptr;
-        if (hostAccess && state->context->Memory().TryGetHostPointer(address, bits / 8, true, host)) {
+        if (!::Layra::Core::Diagnostics::Mb3Canary::Enabled() && hostAccess &&
+            state->context->Memory().TryGetHostPointer(address, bits / 8, true, host)) {
             switch (bits) {
             case 8: { uint8_t expected = static_cast<uint8_t>(compareAndSwap), value = static_cast<uint8_t>(desired);
                 equal = HostAtomicRmw(host, value, AtomicOperation::CompareExchange, expected);
@@ -1885,6 +1894,7 @@ double X87Extended80ToDouble(const uint8_t in[10]) {
 
 bool X87LoadMemoryBytes(ExecutionState* state, uint64_t address, uint8_t* out,
                         size_t bytes) {
+    ::Layra::Core::Diagnostics::Mb3Canary::SetCurrentGuestPc(state->rip);
     state->faultAddress = address;
     state->faultBits = static_cast<uint32_t>(bytes * 8);
     state->faultWrite = false;
@@ -1900,6 +1910,7 @@ bool X87LoadMemoryBytes(ExecutionState* state, uint64_t address, uint8_t* out,
 
 bool X87StoreMemoryBytes(ExecutionState* state, uint64_t address, const uint8_t* in,
                          size_t bytes) {
+    ::Layra::Core::Diagnostics::Mb3Canary::SetCurrentGuestPc(state->rip);
     state->faultAddress = address;
     state->faultBits = static_cast<uint32_t>(bytes * 8);
     state->faultWrite = true;

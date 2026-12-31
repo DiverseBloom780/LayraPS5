@@ -114,6 +114,11 @@ public:
     virtual bool InitializeDirectBacking(uint64_t memorySize) {
         (void)memorySize; return false;
     }
+    /// Zero a range of the direct backing store after committing it. Used to
+    /// clear flexible backing that a previous mapping released.
+    virtual bool ClearBacking(uint64_t offset, size_t length) {
+        (void)offset; (void)length; return false;
+    }
     /// Map a guest range that aliases bytes in the direct backing store.
     virtual bool MapBacked(uint64_t virtualAddress, uint64_t memorySize,
                            uint64_t backingOffset,
@@ -164,6 +169,7 @@ public:
     bool Unmap(uint64_t virtualAddress, uint64_t memorySize) override;
     bool Reserve(uint64_t virtualAddress, uint64_t memorySize) override;
     bool InitializeDirectBacking(uint64_t memorySize) override;
+    bool ClearBacking(uint64_t offset, size_t length) override;
     bool MapBacked(uint64_t virtualAddress, uint64_t memorySize,
                    uint64_t backingOffset,
                    Loader::ProgramHeaderFlags protection) override;

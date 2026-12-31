@@ -5736,6 +5736,40 @@ void TestVexGaps() {
                 upperLow == 0 && upperHigh == 0,
                 "VPMINSD did not compute the signed 32-bit minimum or clear upper lanes");
     }
+    // vbroadcastf128 ymm0, xmmword ptr [rax] must broadcast the loaded 16-byte
+    // memory source into both YMM lanes. The MallocBinned3 FPoolInfoLarge fill
+    // (PPSA29344/23226/16527/10053) stores this result over every pool header.
+    {
+        Fixture f;
+        InstructionDecoder decoder;
+        DecodedInstruction ins;
+        std::string error;
+        f.WriteCode({0xC4,0xE2,0x7D,0x1A,0x00}); // vbroadcastf128 ymm0,[rax]
+        Require(decoder.DecodeOne(*f.memory, kCode, ins, error),
+                "vbroadcastf128 decode failed: " + error);
+        Require(ins.opcode == GuestOpcode::VectorMisc && ins.vex &&
+                ins.vectorMisc == VectorMiscOp::Vbroadcast128 &&
+                ins.vectorWidth == 256 && ins.operandCount == 2 &&
+                ins.operands[0].kind == OperandKind::Ymm && ins.operands[0].reg == 0 &&
+                ins.operands[1].kind == OperandKind::Memory &&
+                ins.operands[1].width == 128,
+                "vbroadcastf128 decoded wrong metadata");
+        const std::array<uint8_t, 16> header = {
+            0x34,0x12,0x43,0x39, 0,0,0,0, 0,0,0,0, 0,0,0,0};
+        Require(f.memory->TryWrite(kData + 0x300, header.data(), header.size()),
+                "could not write vbroadcastf128 source");
+        f.context.SetReg(CpuRegister::Rax, kData + 0x300);
+        f.context.SetXmmRegister(0, 0x1111111111111111ULL, 0x2222222222222222ULL);
+        f.context.SetYmmUpper(0, 0x3333333333333333ULL, 0x4444444444444444ULL);
+        f.WriteCode({0xC4,0xE2,0x7D,0x1A,0x00, 0xC3}); // vbroadcastf128 ymm0,[rax]; ret
+        f.Run();
+        uint64_t low = 0, high = 0, upperLow = 0, upperHigh = 0;
+        f.context.GetXmmRegister(0, low, high);
+        f.context.GetYmmUpper(0, upperLow, upperHigh);
+        Require(low == 0x0000000039431234ULL && high == 0 &&
+                upperLow == 0x0000000039431234ULL && upperHigh == 0,
+                "VBROADCASTF128 did not broadcast the loaded 128-bit memory source");
+    }
 }
 
 void TestBls() {

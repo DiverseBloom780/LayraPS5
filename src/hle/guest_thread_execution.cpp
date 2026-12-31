@@ -3,6 +3,7 @@
 
 #include "guest_thread_execution.h"
 #include "guest_exception_handlers.h"
+#include "../core/diagnostics/mb3_canary_diag.h"
 #include "hle_diagnostics.h"
 #include "../core/cpu/recompiler/recompiler_backend.h"
 
@@ -337,6 +338,8 @@ bool GuestThreadScheduler::TryRunGuestExceptionHandler(
         outError = "guest exception handler address is invalid";
         return false;
     }
+    ::Layra::Core::Diagnostics::Mb3Canary::NoteMarker(
+        "guest_exception_handler", handler, static_cast<uint64_t>(signum));
     if (!TryMapExceptionStack(state, outError)) return false;
 
     const GuestExceptionContextSnapshot saved = CaptureContext(context);

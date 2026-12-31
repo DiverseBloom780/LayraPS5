@@ -8,6 +8,7 @@
 #include "../../../hle/guest_thread_execution.h"
 #include "../../../hle/dynamic_hle_stubs.h"
 #include "../../../logging/log.h"
+#include "../../diagnostics/mb3_canary_diag.h"
 
 #include <algorithm>
 #include <array>
@@ -124,6 +125,7 @@ bool RecompilerBackend::TryExecute(
     state.observer = executionOptions.observer.get();
     state.guestThreadId = context.guestThreadId != 0
         ? context.guestThreadId : HLE::GuestThreadExecution::CurrentGuestThreadHandle();
+    ::Layra::Core::Diagnostics::Mb3Canary::SetCurrentGuestThreadId(state.guestThreadId);
     SyncFromContext(context, state);
     HLE::HleTraceRing* traceRing = &HLE::HleTraceRing::Instance();
     std::unique_ptr<HLE::HleTraceRing::ThreadScope> liveThread;

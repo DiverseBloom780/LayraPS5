@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "gpu_memory.h"
+#include "../diagnostics/mb3_canary_diag.h"
 
 #include <iomanip>
 #include <sstream>
@@ -32,6 +33,8 @@ bool GuestGpuMemory::ReadBytes(uint64_t address, size_t byteCount,
         bytes.clear();
         return false;
     }
+    ::Layra::Core::Diagnostics::Mb3Canary::NoteGpuTracker(
+        "gpu_tracker_read", address, byteCount);
     return true;
 }
 
@@ -47,6 +50,8 @@ bool GuestGpuMemory::WriteBytes(uint64_t address,
         error = "GPU guest write failed at " + Hex(address) + ".";
         return false;
     }
+    ::Layra::Core::Diagnostics::Mb3Canary::NoteGpuTracker(
+        "gpu_tracker_write", address, bytes.size());
     return true;
 }
 

@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "virtual_memory.h"
+#include "../diagnostics/mb3_canary_diag.h"
+#include "../diagnostics/mb3_canary_trap.h"
 #include "../../logging/log.h"
 #include <algorithm>
 #include <chrono>
@@ -190,6 +192,8 @@ void NativeVirtualMemory::Clear() {
 #endif
     regions_.clear();
     ResetLedgerLocked();
+    ::Layra::Core::Diagnostics::Mb3Canary::Reset();
+    ::Layra::Core::Diagnostics::Mb3CanaryTrap::Reset();
 }
 
 const VirtualMemoryRegion* NativeVirtualMemory::FindRegionLocked(uint64_t virtualAddress,
@@ -403,6 +407,8 @@ bool NativeVirtualMemory::ReserveSourced(uint64_t virtualAddress, uint64_t memor
         }
     }
     RecordMapLocked(start, end - start, 0, 0, 0, true, source);
+    ::Layra::Core::Diagnostics::Mb3Canary::NoteVmemOp(
+        "reserve", start, end - start, 0, 0, 0, source);
     return true;
 }
 
@@ -425,6 +431,15 @@ bool NativeVirtualMemory::InitializeDirectBacking(uint64_t memorySize) {
     (void)memorySize;
     return false;
 #endif
+}
+
+bool NativeVirtualMemory::ClearBacking(uint64_t offset, size_t length) {
+    if (length == 0) return true;
+    if (length > UINT64_MAX - offset) return false;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!EnsureBackingCommittedLocked(offset, length)) return false;
+    std::memset(directBacking_ + offset, 0, length);
+    return true;
 }
 
 bool NativeVirtualMemory::EnsureBackingCommittedLocked(uint64_t offset, size_t length) const {
@@ -455,6 +470,8 @@ bool NativeVirtualMemory::EnsureBackingCommittedLocked(uint64_t offset, size_t l
                       " error=" + Hex(GetLastError()));
             return false;
         }
+        ::Layra::Core::Diagnostics::Mb3Canary::NoteVmemOp(
+            "commit", 0, chunkEnd - commitStart, commitStart, 0, 0, "DirectBacking");
         commitStart = chunkEnd;
     }
     // Merge the newly committed span into the interval map.
@@ -537,6 +554,9 @@ bool NativeVirtualMemory::MapBackedSourced(uint64_t virtualAddress, uint64_t mem
     regions_.insert_or_assign(start, MappedRegion{region});
     RecordMapLocked(requestStart, requestEnd - requestStart, requestPhysical,
                     protectionValue, memoryType, false, source);
+    ::Layra::Core::Diagnostics::Mb3Canary::NoteVmemOp(
+        "map_backed", requestStart, requestEnd - requestStart, requestPhysical,
+        protectionValue, memoryType, source);
     // A remap at the same virtual address replaces its previous view and is
     // not an alias. Trim that view first so only other live virtual addresses
     // can produce ALLOC_ALIAS.
@@ -593,6 +613,8 @@ bool NativeVirtualMemory::UnmapSourced(uint64_t virtualAddress, uint64_t memoryS
         TrimLedgerLocked(virtualAddress, virtualAddress + memorySize);
         TrimPhysicalLedgerLocked(virtualAddress, virtualAddress + memorySize);
         RecordHistoryUnmapLocked(virtualAddress, memorySize, source);
+        ::Layra::Core::Diagnostics::Mb3Canary::NoteVmemOp(
+            "unmap", virtualAddress, memorySize, 0, 0, 0, source);
         return true;
     }
 #ifdef _WIN32
@@ -617,6 +639,8 @@ bool NativeVirtualMemory::UnmapSourced(uint64_t virtualAddress, uint64_t memoryS
     TrimLedgerLocked(virtualAddress, unmappedEnd);
     TrimPhysicalLedgerLocked(virtualAddress, unmappedEnd);
     RecordHistoryUnmapLocked(virtualAddress, unmappedEnd - virtualAddress, source);
+    ::Layra::Core::Diagnostics::Mb3Canary::NoteVmemOp(
+        "unmap", virtualAddress, unmappedEnd - virtualAddress, 0, 0, 0, source);
     // Release complete reservations that no longer back any region.
     for (auto reservation = fixedGranuleReservations_.begin();
          reservation != fixedGranuleReservations_.end();) {
@@ -848,6 +872,9 @@ void NativeVirtualMemory::MapSourced(uint64_t virtualAddress, uint64_t memorySiz
     regions_.insert_or_assign(mergedStart, MappedRegion{region});
     RecordMapLocked(mapStart, mapEnd - mapStart, fileOffset, protectionValue,
                     memoryType, false, source);
+    ::Layra::Core::Diagnostics::Mb3Canary::NoteVmemOp(
+        "map", mapStart, mapEnd - mapStart, fileOffset, protectionValue,
+        memoryType, source);
 }
 
 std::vector<VirtualMemoryRegion> NativeVirtualMemory::SnapshotRegions() const {
@@ -864,43 +891,60 @@ std::vector<VirtualMemoryRegion> NativeVirtualMemory::SnapshotRegions() const {
 bool NativeVirtualMemory::TryRead(uint64_t virtualAddress, uint8_t* dest, size_t length) const {
     if (length == 0) return true;
     if (dest == nullptr) return false;
-    std::lock_guard<std::mutex> lock(mutex_);
-    const VirtualMemoryRegion* region = FindRegionLocked(virtualAddress, length);
-    if (region == nullptr || region->reserved) return false;
-    if (!HasFlag(region->protection, Loader::ProgramHeaderFlags::Read) &&
-        !HasFlag(region->protection, Loader::ProgramHeaderFlags::Execute)) return false;
+    ::Layra::Core::Diagnostics::Mb3Canary::PendingSnapshot pending;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const VirtualMemoryRegion* region = FindRegionLocked(virtualAddress, length);
+        if (region == nullptr || region->reserved) return false;
+        if (!HasFlag(region->protection, Loader::ProgramHeaderFlags::Read) &&
+            !HasFlag(region->protection, Loader::ProgramHeaderFlags::Execute)) return false;
 #ifdef _WIN32
-    if (ValidateNativeAccess() && !region->directBacked &&
-        !HasNativeAccess(virtualAddress, length, false)) return false;
+        if (ValidateNativeAccess() && !region->directBacked &&
+            !HasNativeAccess(virtualAddress, length, false)) return false;
 #endif
-    if (region->directBacked) {
-        const uint64_t offset = region->backingOffset + (virtualAddress - region->virtualAddress);
-        if (!EnsureBackingCommittedLocked(offset, length)) return false;
-        std::memcpy(dest, directBacking_ + offset, length);
-        return true;
+        if (region->directBacked) {
+            const uint64_t offset = region->backingOffset + (virtualAddress - region->virtualAddress);
+            if (!EnsureBackingCommittedLocked(offset, length)) return false;
+            std::memcpy(dest, directBacking_ + offset, length);
+        } else {
+            std::memcpy(dest, reinterpret_cast<const void*>(virtualAddress), length);
+        }
+        ::Layra::Core::Diagnostics::Mb3Canary::NoteMemoryAccess(
+            virtualAddress, length, dest, false, &pending);
+        ::Layra::Core::Diagnostics::Mb3CanaryTrap::NoteRead(virtualAddress, length, dest);
     }
-    std::memcpy(dest, reinterpret_cast<const void*>(virtualAddress), length);
+    ::Layra::Core::Diagnostics::Mb3Canary::FlushPendingSnapshot(*this, pending);
     return true;
 }
 
 bool NativeVirtualMemory::TryWrite(uint64_t virtualAddress, const uint8_t* src, size_t length) {
     if (length == 0) return true;
     if (src == nullptr) return false;
-    std::lock_guard<std::mutex> lock(mutex_);
-    const VirtualMemoryRegion* region = FindRegionLocked(virtualAddress, length);
-    if (region == nullptr || region->reserved) return false;
-    if (!HasFlag(region->protection, Loader::ProgramHeaderFlags::Write)) return false;
+    ::Layra::Core::Diagnostics::Mb3Canary::PendingSnapshot pending;
+    ::Layra::Core::Diagnostics::Mb3CanaryTrap::PendingWrite trapPending;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const VirtualMemoryRegion* region = FindRegionLocked(virtualAddress, length);
+        if (region == nullptr || region->reserved) return false;
+        if (!HasFlag(region->protection, Loader::ProgramHeaderFlags::Write)) return false;
 #ifdef _WIN32
-    if (ValidateNativeAccess() && !region->directBacked &&
-        !HasNativeAccess(virtualAddress, length, true)) return false;
+        if (ValidateNativeAccess() && !region->directBacked &&
+            !HasNativeAccess(virtualAddress, length, true)) return false;
 #endif
-    if (region->directBacked) {
-        const uint64_t offset = region->backingOffset + (virtualAddress - region->virtualAddress);
-        if (!EnsureBackingCommittedLocked(offset, length)) return false;
-        std::memcpy(directBacking_ + offset, src, length);
-        return true;
+        if (region->directBacked) {
+            const uint64_t offset = region->backingOffset + (virtualAddress - region->virtualAddress);
+            if (!EnsureBackingCommittedLocked(offset, length)) return false;
+            std::memcpy(directBacking_ + offset, src, length);
+        } else {
+            std::memcpy(reinterpret_cast<void*>(virtualAddress), src, length);
+        }
+        ::Layra::Core::Diagnostics::Mb3Canary::NoteMemoryAccess(
+            virtualAddress, length, src, true, &pending);
+        ::Layra::Core::Diagnostics::Mb3CanaryTrap::NoteWrite(
+            virtualAddress, length, src, &trapPending);
     }
-    std::memcpy(reinterpret_cast<void*>(virtualAddress), src, length);
+    ::Layra::Core::Diagnostics::Mb3Canary::FlushPendingSnapshot(*this, pending);
+    ::Layra::Core::Diagnostics::Mb3CanaryTrap::FlushWrite(*this, trapPending);
     return true;
 }
 
@@ -961,6 +1005,8 @@ bool NativeVirtualMemory::Protect(uint64_t virtualAddress, size_t size,
         page = region->virtualAddress + region->memorySize;
     }
     ApplyProtectionLocked(start, end, protection, true);
+    ::Layra::Core::Diagnostics::Mb3Canary::NoteVmemOp(
+        "protect", start, end - start, 0, static_cast<uint32_t>(protection), 0, "Protect");
     return true;
 }
 
